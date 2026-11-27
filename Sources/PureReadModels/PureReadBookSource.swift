@@ -1,0 +1,311 @@
+import Foundation
+#if SWIFT_PACKAGE
+import PureReadFoundation
+#endif
+
+/// 书源媒体类型（兼容公开书源 JSON 数值约定：0=文字、1=有声、2=图片/漫画）。
+public enum PureReadSourceMediaType: Int, Codable, CaseIterable, Hashable, Sendable {
+    case text = 0
+    case audio = 1
+    case image = 2
+}
+
+/// 搜索列表解析规则。
+public struct PureReadSearchRule: Codable, Hashable, Sendable {
+    public var bookList: String?
+    public var name: String?
+    public var author: String?
+    public var kind: String?
+    public var wordCount: String?
+    public var lastChapter: String?
+    public var intro: String?
+    public var coverUrl: String?
+    public var bookUrl: String?
+    public var checkKeyWord: String?
+
+    public init(
+        bookList: String? = nil,
+        name: String? = nil,
+        author: String? = nil,
+        kind: String? = nil,
+        wordCount: String? = nil,
+        lastChapter: String? = nil,
+        intro: String? = nil,
+        coverUrl: String? = nil,
+        bookUrl: String? = nil,
+        checkKeyWord: String? = nil
+    ) {
+        self.bookList = bookList
+        self.name = name
+        self.author = author
+        self.kind = kind
+        self.wordCount = wordCount
+        self.lastChapter = lastChapter
+        self.intro = intro
+        self.coverUrl = coverUrl
+        self.bookUrl = bookUrl
+        self.checkKeyWord = checkKeyWord
+    }
+}
+
+/// 书籍详情页解析规则。
+public struct PureReadBookInfoRule: Codable, Hashable, Sendable {
+    public var initializeRule: String?
+    public var name: String?
+    public var author: String?
+    public var kind: String?
+    public var wordCount: String?
+    public var lastChapter: String?
+    public var intro: String?
+    public var coverUrl: String?
+    public var tocUrl: String?
+
+    enum CodingKeys: String, CodingKey {
+        case initializeRule = "init"
+        case name, author, kind, wordCount, lastChapter, intro, coverUrl, tocUrl
+    }
+
+    public init(
+        initializeRule: String? = nil,
+        name: String? = nil,
+        author: String? = nil,
+        kind: String? = nil,
+        wordCount: String? = nil,
+        lastChapter: String? = nil,
+        intro: String? = nil,
+        coverUrl: String? = nil,
+        tocUrl: String? = nil
+    ) {
+        self.initializeRule = initializeRule
+        self.name = name
+        self.author = author
+        self.kind = kind
+        self.wordCount = wordCount
+        self.lastChapter = lastChapter
+        self.intro = intro
+        self.coverUrl = coverUrl
+        self.tocUrl = tocUrl
+    }
+}
+
+/// 目录页解析规则。
+public struct PureReadTocRule: Codable, Hashable, Sendable {
+    public var chapterList: String?
+    public var chapterName: String?
+    public var chapterUrl: String?
+    public var isVolume: String?
+    public var nextTocUrl: String?
+    public var formatJs: String?
+
+    public init(
+        chapterList: String? = nil,
+        chapterName: String? = nil,
+        chapterUrl: String? = nil,
+        isVolume: String? = nil,
+        nextTocUrl: String? = nil,
+        formatJs: String? = nil
+    ) {
+        self.chapterList = chapterList
+        self.chapterName = chapterName
+        self.chapterUrl = chapterUrl
+        self.isVolume = isVolume
+        self.nextTocUrl = nextTocUrl
+        self.formatJs = formatJs
+    }
+}
+
+/// 正文页解析规则。
+public struct PureReadContentRule: Codable, Hashable, Sendable {
+    public var content: String?
+    public var title: String?
+    public var nextContentUrl: String?
+    public var replaceRegex: String?
+    public var imageStyle: String?
+    public var sourceRegex: String?
+
+    public init(
+        content: String? = nil,
+        title: String? = nil,
+        nextContentUrl: String? = nil,
+        replaceRegex: String? = nil,
+        imageStyle: String? = nil,
+        sourceRegex: String? = nil
+    ) {
+        self.content = content
+        self.title = title
+        self.nextContentUrl = nextContentUrl
+        self.replaceRegex = replaceRegex
+        self.imageStyle = imageStyle
+        self.sourceRegex = sourceRegex
+    }
+}
+
+/// PureRead 原生书源模型：原生兼容公开书源 JSON 字段，同时保留扩展字段透传（`extraFields`）。
+public struct PureReadBookSource: PureReadSourceIdentity, Identifiable, Codable, Hashable, Sendable {
+    public var id: String { bookSourceUrl }
+
+    public var bookSourceUrl: String
+    public var bookSourceName: String
+    public var bookSourceGroup: String?
+    public var bookSourceType: PureReadSourceMediaType
+    public var bookSourceComment: String?
+    public var enabled: Bool
+    public var enabledExplore: Bool
+    public var customOrder: Int
+    public var weight: Int
+
+    public var header: String?
+    public var concurrentRate: String?
+    public var jsLib: String?
+    public var loginUrl: String?
+    public var loginCheckJs: String?
+    public var searchUrl: String?
+    public var exploreUrl: String?
+    public var bookUrlPattern: String?
+
+    public var ruleSearch: PureReadSearchRule?
+    public var ruleExplore: PureReadSearchRule?
+    public var ruleBookInfo: PureReadBookInfoRule?
+    public var ruleToc: PureReadTocRule?
+    public var ruleContent: PureReadContentRule?
+    public var extraFields: [String: PureJSONValue]
+
+    public init(
+        bookSourceUrl: String,
+        bookSourceName: String,
+        bookSourceGroup: String? = nil,
+        bookSourceType: PureReadSourceMediaType = .text,
+        bookSourceComment: String? = nil,
+        enabled: Bool = true,
+        enabledExplore: Bool = true,
+        customOrder: Int = 0,
+        weight: Int = 0,
+        header: String? = nil,
+        concurrentRate: String? = nil,
+        jsLib: String? = nil,
+        loginUrl: String? = nil,
+        loginCheckJs: String? = nil,
+        searchUrl: String? = nil,
+        exploreUrl: String? = nil,
+        bookUrlPattern: String? = nil,
+        ruleSearch: PureReadSearchRule? = nil,
+        ruleExplore: PureReadSearchRule? = nil,
+        ruleBookInfo: PureReadBookInfoRule? = nil,
+        ruleToc: PureReadTocRule? = nil,
+        ruleContent: PureReadContentRule? = nil,
+        extraFields: [String: PureJSONValue] = [:]
+    ) {
+        self.bookSourceUrl = bookSourceUrl
+        self.bookSourceName = bookSourceName
+        self.bookSourceGroup = bookSourceGroup
+        self.bookSourceType = bookSourceType
+        self.bookSourceComment = bookSourceComment
+        self.enabled = enabled
+        self.enabledExplore = enabledExplore
+        self.customOrder = customOrder
+        self.weight = weight
+        self.header = header
+        self.concurrentRate = concurrentRate
+        self.jsLib = jsLib
+        self.loginUrl = loginUrl
+        self.loginCheckJs = loginCheckJs
+        self.searchUrl = searchUrl
+        self.exploreUrl = exploreUrl
+        self.bookUrlPattern = bookUrlPattern
+        self.ruleSearch = ruleSearch
+        self.ruleExplore = ruleExplore
+        self.ruleBookInfo = ruleBookInfo
+        self.ruleToc = ruleToc
+        self.ruleContent = ruleContent
+        self.extraFields = extraFields
+    }
+
+    public var host: String {
+        URL(string: bookSourceUrl)?.host?.lowercased() ?? bookSourceUrl.lowercased()
+    }
+
+    public var groups: [String] {
+        guard let raw = bookSourceGroup else { return [] }
+        return raw.split { $0 == "," || $0 == "，" || $0 == ";" || $0 == "；" }
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    public var usesJavaScriptInSearch: Bool {
+        let fields = [
+            searchUrl,
+            ruleSearch?.bookList,
+            ruleSearch?.name,
+            ruleSearch?.bookUrl
+        ].compactMap { $0?.lowercased() }
+        return fields.contains { $0.contains("@js:") || $0.contains("<js>") }
+    }
+
+    private enum CodingKeys: String, CodingKey, CaseIterable {
+        case bookSourceUrl, bookSourceName, bookSourceGroup, bookSourceType, bookSourceComment
+        case enabled, enabledExplore, customOrder, weight
+        case header, concurrentRate, jsLib, loginUrl, loginCheckJs
+        case searchUrl, exploreUrl, bookUrlPattern
+        case ruleSearch, ruleExplore, ruleBookInfo, ruleToc, ruleContent
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        bookSourceUrl = try c.decode(String.self, forKey: .bookSourceUrl)
+        bookSourceName = try c.decodeIfPresent(String.self, forKey: .bookSourceName) ?? bookSourceUrl
+        bookSourceGroup = try c.decodeIfPresent(String.self, forKey: .bookSourceGroup)
+        let rawType = try c.decodeIfPresent(Int.self, forKey: .bookSourceType) ?? 0
+        bookSourceType = PureReadSourceMediaType(rawValue: rawType) ?? .text
+        bookSourceComment = try c.decodeIfPresent(String.self, forKey: .bookSourceComment)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        enabledExplore = try c.decodeIfPresent(Bool.self, forKey: .enabledExplore) ?? true
+        customOrder = try c.decodeIfPresent(Int.self, forKey: .customOrder) ?? 0
+        weight = try c.decodeIfPresent(Int.self, forKey: .weight) ?? 0
+        header = try c.decodeIfPresent(String.self, forKey: .header)
+        concurrentRate = try c.decodeIfPresent(String.self, forKey: .concurrentRate)
+        jsLib = try c.decodeIfPresent(String.self, forKey: .jsLib)
+        loginUrl = try c.decodeIfPresent(String.self, forKey: .loginUrl)
+        loginCheckJs = try c.decodeIfPresent(String.self, forKey: .loginCheckJs)
+        searchUrl = try c.decodeIfPresent(String.self, forKey: .searchUrl)
+        exploreUrl = try c.decodeIfPresent(String.self, forKey: .exploreUrl)
+        bookUrlPattern = try c.decodeIfPresent(String.self, forKey: .bookUrlPattern)
+        ruleSearch = try c.decodeIfPresent(PureReadSearchRule.self, forKey: .ruleSearch)
+        ruleExplore = try c.decodeIfPresent(PureReadSearchRule.self, forKey: .ruleExplore)
+        ruleBookInfo = try c.decodeIfPresent(PureReadBookInfoRule.self, forKey: .ruleBookInfo)
+        ruleToc = try c.decodeIfPresent(PureReadTocRule.self, forKey: .ruleToc)
+        ruleContent = try c.decodeIfPresent(PureReadContentRule.self, forKey: .ruleContent)
+
+        let known = Set(CodingKeys.allCases.map(\.rawValue))
+        if case .object(let dict) = try PureJSONValue(from: decoder) {
+            extraFields = dict.filter { !known.contains($0.key) }
+        } else {
+            extraFields = [:]
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(bookSourceUrl, forKey: .bookSourceUrl)
+        try c.encode(bookSourceName, forKey: .bookSourceName)
+        try c.encodeIfPresent(bookSourceGroup, forKey: .bookSourceGroup)
+        try c.encode(bookSourceType.rawValue, forKey: .bookSourceType)
+        try c.encodeIfPresent(bookSourceComment, forKey: .bookSourceComment)
+        try c.encode(enabled, forKey: .enabled)
+        try c.encode(enabledExplore, forKey: .enabledExplore)
+        try c.encode(customOrder, forKey: .customOrder)
+        try c.encode(weight, forKey: .weight)
+        try c.encodeIfPresent(header, forKey: .header)
+        try c.encodeIfPresent(concurrentRate, forKey: .concurrentRate)
+        try c.encodeIfPresent(jsLib, forKey: .jsLib)
+        try c.encodeIfPresent(loginUrl, forKey: .loginUrl)
+        try c.encodeIfPresent(loginCheckJs, forKey: .loginCheckJs)
+        try c.encodeIfPresent(searchUrl, forKey: .searchUrl)
+        try c.encodeIfPresent(exploreUrl, forKey: .exploreUrl)
+        try c.encodeIfPresent(bookUrlPattern, forKey: .bookUrlPattern)
+        try c.encodeIfPresent(ruleSearch, forKey: .ruleSearch)
+        try c.encodeIfPresent(ruleExplore, forKey: .ruleExplore)
+        try c.encodeIfPresent(ruleBookInfo, forKey: .ruleBookInfo)
+        try c.encodeIfPresent(ruleToc, forKey: .ruleToc)
+        try c.encodeIfPresent(ruleContent, forKey: .ruleContent)
+    }
+}
