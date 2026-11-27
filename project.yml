@@ -1,0 +1,58 @@
+name: PureRead
+options:
+  bundleIdPrefix: top.wmgx
+  deploymentTarget:
+    iOS: "15.0"
+  xcodeVersion: "16.0"
+  defaultConfig: Debug
+
+packages:
+  PureReadCore:
+    path: .
+
+targets:
+  PureRead:
+    type: application
+    platform: iOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: App
+        excludes:
+          - "Info.plist"
+    settings:
+      base:
+        PRODUCT_NAME: PureRead
+        PRODUCT_BUNDLE_IDENTIFIER: top.wmgx.purereader
+        MARKETING_VERSION: "1.0.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "6.0"
+        INFOPLIST_FILE: App/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CODE_SIGN_STYLE: Automatic
+        SUPPORTS_MACCATALYST: false
+    dependencies:
+      - package: PureReadCore
+        product: PureReadFoundation
+      - package: PureReadCore
+        product: PureReadStorage
+      - package: PureReadCore
+        product: PureReadNetwork
+      - package: PureReadCore
+        product: PureReadSearch
+      - package: PureReadCore
+        product: PureReadModels
+      - package: PureReadCore
+        product: PureReadLibrary
+      - package: PureReadCore
+        product: PureReadRuleEngine
+
+schemes:
+  PureRead:
+    build:
+      targets:
+        PureRead: all
+    run:
+      config: Debug
+    archive:
+      config: Release

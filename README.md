@@ -16,10 +16,31 @@ PureRead 采用零循环依赖的分层 Swift Package 架构，全部核心模�
 | `PureReadLibrary` | 结构化书架与书源仓储 | 基于 WAL 连接池的结构化索引表与细粒度单行进度更新 |
 | `PureReadRuleEngine` | 规则编译与执行引擎 | **AST 规则编译计划 LRU 缓存**、**可复用 `JSVirtualMachine` 池**、CSS/JSoup + XPath + JSONPath + Regex + JS 管道与 URL 模板构造器 |
 
+## iOS / iPadOS 客户端（`App/`）
+
+客户端工程由 [project.yml](project.yml) 经 XcodeGen 生成 [PureRead.xcodeproj](PureRead.xcodeproj)（Bundle ID `top.wmgx.purereader`，iOS / iPadOS 15.0+ Universal，Swift 6.0），包含：
+
+- **四标签主界面与阅读器**：书架（本地 TXT 自动分章导入 + WAL 书库持久化）、找书（多书源流式聚合搜索）、书源（JSON 导入、开关管理、规则调试台与 AST/JS 池遥测）、我的（WAL 健康透视、数据库压缩、正文净化规则、运行诊断日志）与阅读器（5 套主题、抽屉目录、章节内 FTS5 搜索、系统朗读）。
+- **独立自研原生引擎（`App/Engines/`）**：
+  - `MetalPageCurlRenderer` + `PageCurlShaders.metal`（Metal 3D 仿真翻页）
+  - `PDFVisionOCRService`（Vision 本地 PDF OCR 识别）
+  - `ComicPanelDetector`（漫画分格检测）
+  - `VoicePitchShifter` + `VoicePitchProfile`（Accelerate 实时变调与音高分析）
+  - `AmbientNoisePlayer`（本地实时合成背景氛围白噪音及混音面板）
+  - `ReaderVolumeKeyController`（硬件音量键翻页）
+
 ## 快速验证
 
 ```bash
+# 运行全部核心模块单元测试
 swift test
+
+# 编译 iOS 模拟器客户端（可选：修改 project.yml 后运行 xcodegen generate）
+xcodebuild -project PureRead.xcodeproj \
+  -scheme PureRead \
+  -sdk iphonesimulator \
+  -destination 'generic/platform=iOS Simulator' \
+  build CODE_SIGNING_ALLOWED=NO
 ```
 
 ## 依赖说明
