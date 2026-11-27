@@ -181,4 +181,103 @@ final class PureReadRuleEngineTests: XCTestCase {
         let restoredChapters = try await library.loadChapters(bookUrl: detailed.bookUrl)
         XCTAssertEqual(restoredChapters.count, 2)
     }
+
+    func testFlexibleBookSourceDecodingHandlesWildJSONVariations() throws {
+        let wildJSON = """
+        [
+          {
+            "bookSourceUrl": "https://wild.example.com",
+            "bookSourceName": "野生容错源",
+            "bookSourceType": "0",
+            "enabled": 1,
+            "customOrder": "12",
+            "concurrentRate": 500,
+            "ruleExplore": [],
+            "ruleSearch": {
+              "bookList": ".item",
+              "name": "a@text",
+              "bookUrl": "a@href"
+            }
+          }
+        ]
+        """
+        let decoded = try JSONDecoder().decode([PureReadBookSource].self, from: Data(wildJSON.utf8))
+        XCTAssertEqual(decoded.count, 1)
+        XCTAssertEqual(decoded[0].bookSourceType, .text)
+        XCTAssertTrue(decoded[0].enabled)
+        XCTAssertEqual(decoded[0].customOrder, 12)
+        XCTAssertEqual(decoded[0].concurrentRate, "500")
+        XCTAssertNil(decoded[0].ruleExplore)
+        XCTAssertEqual(decoded[0].ruleSearch?.bookList, ".item")
+    }
+
+    /// 端到端真实书源联调测试（仅在 `PUREREAD_LIVE_TEST=1` 时执行）。
+    func testLiveRealBookSourceSearchDetailTocAndContent() async throws {
+        guard ProcessInfo.processInfo.environment["PUREREAD_LIVE_TEST"] == "1" else {
+            return
+        }
+        let path = ProcessInfo.processInfo.environment["PUREREAD_LIVE_SOURCES_PATH"]
+            ?? "/Users/bytedance/code/PureRead/artifacts/test-data/full.json"
+        let data = try Data(contentsOf: URL(fileURLWithPath: path))
+        let allSources = try JSONDecoder().decode([PureReadBookSource].self, from: data)
+        print("[LIVE] Decoded real sources from full.json: \(allSources.count)")
+        XCTAssertGreaterThan(allSources.count, 300)
+
+        let candidates = allSources.filter { src in
+            src.enabled
+                && src.bookSourceType == .text
+                && (src.searchUrl?.isEmpty == false)
+                && !src.usesJavaScriptInSearch
+                && (src.ruleSearch?.bookList?.isEmpty == false)
+                && (src.ruleToc?.chapterList?.isEmpty == false)
+                && (src.ruleContent?.content?.isEmpty == false)
+        }
+        print("[LIVE] Eligible real non-JS text sources: \(candidates.count)")
+
+        let stack = PureReadNetworkStack()
+        let scheduler = PureReadAdaptiveSearchScheduler()
+        let service = PureReadBookSourceService(
+            transport: stack.pipeline,
+            ruleEngine: PureReadRuleEngine(),
+            scheduler: scheduler
+        )
+
+        let subset = Array(candidates.prefix(40))
+        let hits = await service.searchAll(keyword: "家父汉高祖", page: 1, sources: subset)
+        print("[LIVE] Search hits for 《家父汉高祖》: \(hits.count)")
+        for h in hits.prefix(6) {
+            print("  - hit: \(h.title) / \(h.author) | source=\(h.sourceName) | origins=\(h.originCount) | url=\(h.bookUrl)")
+        }
+
+        let targetHits = hits.filter { $0.title.contains("家父汉高祖") }
+        XCTAssertFalse(targetHits.isEmpty, "应从真实书源搜到《家父汉高祖》")
+
+        var fetchedBody: String?
+        var fetchedChapterTitle: String?
+        var fetchedSourceName: String?
+        var chapterTotal = 0
+
+        for hit in targetHits.prefix(8) {
+            guard let source = allSources.first(where: { $0.bookSourceUrl == hit.sourceID }) else { continue }
+            var book = hit.toBook()
+            if let detailed = try? await service.fetchBookDetail(book: book, source: source) {
+                book = detailed
+            }
+            if let chapters = try? await service.fetchChapters(book: book, source: source),
+               let firstChapter = chapters.first(where: { !$0.isVolume }) {
+                if let body = try? await service.fetchChapterContent(chapter: firstChapter, book: book, source: source),
+                   body.count >= 200 {
+                    fetchedBody = body
+                    fetchedChapterTitle = firstChapter.title
+                    fetchedSourceName = source.bookSourceName
+                    chapterTotal = chapters.count
+                    break
+                }
+            }
+        }
+
+        print("[LIVE] Chapter fetch result: source=\(fetchedSourceName ?? "none"), chapters=\(chapterTotal), first=\(fetchedChapterTitle ?? "none"), chars=\(fetchedBody?.count ?? 0)")
+        XCTAssertNotNil(fetchedBody, "应成功拉取《家父汉高祖》真实章节正文")
+        XCTAssertGreaterThanOrEqual(fetchedBody?.count ?? 0, 200)
+    }
 }

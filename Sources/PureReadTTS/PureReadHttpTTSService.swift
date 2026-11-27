@@ -141,7 +141,7 @@ public actor PureReadHttpTTSService {
         let base = Self.normalizeEndpoint(endpoint)
         guard !base.isEmpty else { throw PureReadTTSError.invalidEndpoint("地址为空") }
 
-        let candidatePaths = ["/api/voices", "/v1/voices", "/voices", "/api/tts/voices"]
+        let candidatePaths = ["/v1/voices", "/api/voices", "/voices", "/api/tts/voices"]
         var lastError: Error = PureReadTTSError.invalidEndpoint("无法获取音色列表")
 
         for path in candidatePaths {

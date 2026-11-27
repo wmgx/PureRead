@@ -252,35 +252,59 @@ public struct PureReadBookSource: PureReadSourceIdentity, Identifiable, Codable,
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         bookSourceUrl = try c.decode(String.self, forKey: .bookSourceUrl)
-        bookSourceName = try c.decodeIfPresent(String.self, forKey: .bookSourceName) ?? bookSourceUrl
-        bookSourceGroup = try c.decodeIfPresent(String.self, forKey: .bookSourceGroup)
-        let rawType = try c.decodeIfPresent(Int.self, forKey: .bookSourceType) ?? 0
+        bookSourceName = (try? c.decodeIfPresent(String.self, forKey: .bookSourceName)) ?? bookSourceUrl
+        bookSourceGroup = try? c.decodeIfPresent(String.self, forKey: .bookSourceGroup)
+        let rawType = Self.decodeFlexibleInt(c, forKey: .bookSourceType) ?? 0
         bookSourceType = PureReadSourceMediaType(rawValue: rawType) ?? .text
-        bookSourceComment = try c.decodeIfPresent(String.self, forKey: .bookSourceComment)
-        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
-        enabledExplore = try c.decodeIfPresent(Bool.self, forKey: .enabledExplore) ?? true
-        customOrder = try c.decodeIfPresent(Int.self, forKey: .customOrder) ?? 0
-        weight = try c.decodeIfPresent(Int.self, forKey: .weight) ?? 0
-        header = try c.decodeIfPresent(String.self, forKey: .header)
-        concurrentRate = try c.decodeIfPresent(String.self, forKey: .concurrentRate)
-        jsLib = try c.decodeIfPresent(String.self, forKey: .jsLib)
-        loginUrl = try c.decodeIfPresent(String.self, forKey: .loginUrl)
-        loginCheckJs = try c.decodeIfPresent(String.self, forKey: .loginCheckJs)
-        searchUrl = try c.decodeIfPresent(String.self, forKey: .searchUrl)
-        exploreUrl = try c.decodeIfPresent(String.self, forKey: .exploreUrl)
-        bookUrlPattern = try c.decodeIfPresent(String.self, forKey: .bookUrlPattern)
-        ruleSearch = try c.decodeIfPresent(PureReadSearchRule.self, forKey: .ruleSearch)
-        ruleExplore = try c.decodeIfPresent(PureReadSearchRule.self, forKey: .ruleExplore)
-        ruleBookInfo = try c.decodeIfPresent(PureReadBookInfoRule.self, forKey: .ruleBookInfo)
-        ruleToc = try c.decodeIfPresent(PureReadTocRule.self, forKey: .ruleToc)
-        ruleContent = try c.decodeIfPresent(PureReadContentRule.self, forKey: .ruleContent)
+        bookSourceComment = try? c.decodeIfPresent(String.self, forKey: .bookSourceComment)
+        enabled = Self.decodeFlexibleBool(c, forKey: .enabled) ?? true
+        enabledExplore = Self.decodeFlexibleBool(c, forKey: .enabledExplore) ?? true
+        customOrder = Self.decodeFlexibleInt(c, forKey: .customOrder) ?? 0
+        weight = Self.decodeFlexibleInt(c, forKey: .weight) ?? 0
+        header = try? c.decodeIfPresent(String.self, forKey: .header)
+        concurrentRate = Self.decodeFlexibleString(c, forKey: .concurrentRate)
+        jsLib = try? c.decodeIfPresent(String.self, forKey: .jsLib)
+        loginUrl = try? c.decodeIfPresent(String.self, forKey: .loginUrl)
+        loginCheckJs = try? c.decodeIfPresent(String.self, forKey: .loginCheckJs)
+        searchUrl = try? c.decodeIfPresent(String.self, forKey: .searchUrl)
+        exploreUrl = try? c.decodeIfPresent(String.self, forKey: .exploreUrl)
+        bookUrlPattern = try? c.decodeIfPresent(String.self, forKey: .bookUrlPattern)
+        ruleSearch = try? c.decodeIfPresent(PureReadSearchRule.self, forKey: .ruleSearch)
+        ruleExplore = try? c.decodeIfPresent(PureReadSearchRule.self, forKey: .ruleExplore)
+        ruleBookInfo = try? c.decodeIfPresent(PureReadBookInfoRule.self, forKey: .ruleBookInfo)
+        ruleToc = try? c.decodeIfPresent(PureReadTocRule.self, forKey: .ruleToc)
+        ruleContent = try? c.decodeIfPresent(PureReadContentRule.self, forKey: .ruleContent)
 
         let known = Set(CodingKeys.allCases.map(\.rawValue))
-        if case .object(let dict) = try PureJSONValue(from: decoder) {
+        if case .object(let dict) = try? PureJSONValue(from: decoder) {
             extraFields = dict.filter { !known.contains($0.key) }
         } else {
             extraFields = [:]
         }
+    }
+
+    private static func decodeFlexibleInt(_ c: KeyedDecodingContainer<CodingKeys>, forKey key: CodingKeys) -> Int? {
+        if let v = try? c.decodeIfPresent(Int.self, forKey: key) { return v }
+        if let s = try? c.decodeIfPresent(String.self, forKey: key) {
+            return Int(s.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        return nil
+    }
+
+    private static func decodeFlexibleBool(_ c: KeyedDecodingContainer<CodingKeys>, forKey key: CodingKeys) -> Bool? {
+        if let v = try? c.decodeIfPresent(Bool.self, forKey: key) { return v }
+        if let i = try? c.decodeIfPresent(Int.self, forKey: key) { return i != 0 }
+        if let s = try? c.decodeIfPresent(String.self, forKey: key)?.lowercased() {
+            if ["true", "1", "yes"].contains(s) { return true }
+            if ["false", "0", "no"].contains(s) { return false }
+        }
+        return nil
+    }
+
+    private static func decodeFlexibleString(_ c: KeyedDecodingContainer<CodingKeys>, forKey key: CodingKeys) -> String? {
+        if let s = try? c.decodeIfPresent(String.self, forKey: key) { return s }
+        if let i = try? c.decodeIfPresent(Int.self, forKey: key) { return String(i) }
+        return nil
     }
 
     public func encode(to encoder: Encoder) throws {

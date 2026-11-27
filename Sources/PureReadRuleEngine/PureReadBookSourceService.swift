@@ -34,13 +34,15 @@ public final class PureReadBookSourceService: Sendable {
               let listRule = rule.bookList, !listRule.isEmpty else {
             return []
         }
-        let request = try PureReadURLTemplateEngine.buildRequest(
+        var request = try PureReadURLTemplateEngine.buildRequest(
             template: searchUrl,
             baseUrl: source.bookSourceUrl,
             scopeID: source.bookSourceUrl,
             key: keyword,
             page: page
         )
+        request.urlRequest.timeoutInterval = 8
+        request.maxRetries = 0
         let response = try await transport.send(request)
         let baseUrl = response.finalURL.absoluteString
         let ctx = PureReadJSContext(baseUrl: baseUrl, key: keyword, page: page, source: source)
