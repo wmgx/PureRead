@@ -128,6 +128,7 @@ struct PureReadReaderView: View {
     @State private var showDownloadSheet = false
     @State private var showTapZoneEditor = false
     @State private var showKnowledgeHub = false
+    @State private var showAudioSheet = false
     @State private var settingsTab: ReaderSettingsTab = .text
 
     // 目录搜索、排序、独立阅读/离线状态筛选
@@ -273,6 +274,15 @@ struct PureReadReaderView: View {
         }
         .sheet(isPresented: $showHighlightSheet) {
             highlightSheet
+        }
+        .sheet(isPresented: $showAudioSheet) {
+            PureReadImmersiveAudioSheet(
+                audio: container.audioController,
+                book: book,
+                chapterTitle: currentChapter?.title ?? book.name,
+                chapterBody: chapterBody
+            )
+            .environmentObject(container)
         }
         .sheet(isPresented: $showKnowledgeHub) {
             ReadingNavigationStack {
@@ -578,8 +588,8 @@ struct PureReadReaderView: View {
                         }
                     }
                     Spacer()
-                    toolbarButton(title: speechHelper.isSpeaking ? "停止" : "朗读", icon: speechHelper.isSpeaking ? "stop.circle" : "headphones") {
-                        speechHelper.toggle(text: chapterBody)
+                    toolbarButton(title: container.audioController.isPlaying ? "听书中" : "朗读", icon: container.audioController.isPlaying ? "waveform" : "headphones") {
+                        showAudioSheet = true
                     }
                     Spacer()
                     toolbarButton(title: "下载", icon: "arrow.down.circle") {

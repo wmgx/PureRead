@@ -8,6 +8,7 @@ import PureReadModels
 import PureReadLibrary
 import PureReadRuleEngine
 import PureReadLocalBook
+import PureReadTTS
 
 /// 本地书籍章节持久化目录与全格式导入器（TXT / MD / EPUB / PDF / CBZ 漫画 / MOBI / DOCX）。
 public actor PureReadLocalBookStore {
@@ -100,11 +101,18 @@ final class PureReadAppContainer: ObservableObject {
     let chapterCacheStore: PureReadChapterCacheStore
     let downloadManager: PureReadDownloadManager
     let highlightStore: PureReadHighlightStore
+    let ttsConfigStore: PureReadTTSConfigStore
+    var audioController: PureReadAudioPlaybackController
 
     @Published var books: [PureReadBook] = []
     @Published var sources: [PureReadBookSource] = []
     @Published var replaceRules: [PureReadReplaceRule] = []
+    @Published var ttsEngines: [PureReadTTSEngineConfig] = []
     @Published var downloadSnapshots: [String: PureReadDownloadTaskSnapshot] = [:]
+
+    var defaultTTSEngine: PureReadTTSEngineConfig? {
+        ttsEngines.first(where: \.isDefault) ?? ttsEngines.first
+    }
     @Published var useOLEDPureBlack: Bool {
         didSet { UserDefaults.standard.set(useOLEDPureBlack, forKey: "pureread.oledPureBlack") }
     }
@@ -137,6 +145,8 @@ final class PureReadAppContainer: ObservableObject {
         let chapterCache = PureReadChapterCacheStore.defaultStore(kvStore: store.kv)
         let downloads = PureReadDownloadManager(cacheStore: chapterCache)
         let highlights = PureReadHighlightStore(kvStore: store.kv)
+        let ttsStore = PureReadTTSConfigStore(kvStore: store.kv)
+        let audio = PureReadAudioPlaybackController()
 
         self.libraryStore = store
         self.networkStack = network
@@ -148,6 +158,8 @@ final class PureReadAppContainer: ObservableObject {
         self.chapterCacheStore = chapterCache
         self.downloadManager = downloads
         self.highlightStore = highlights
+        self.ttsConfigStore = ttsStore
+        self.audioController = audio
 
         Task { [weak self] in
             guard let self else { return }
@@ -164,9 +176,22 @@ final class PureReadAppContainer: ObservableObject {
         async let loadedBooks = try? libraryStore.loadBooks(includePrivate: false)
         async let loadedSources = try? libraryStore.loadSources(enabledOnly: false)
         async let loadedRules = try? libraryStore.loadReplaceRules(enabledOnly: false)
+        async let loadedTTS = ttsConfigStore.loadEngines()
         self.books = (await loadedBooks) ?? []
         self.sources = (await loadedSources) ?? []
         self.replaceRules = (await loadedRules) ?? []
+        self.ttsEngines = await loadedTTS
+    }
+
+    func saveTTSEngine(_ engine: PureReadTTSEngineConfig, apiKey: String, setAsDefault: Bool) async {
+        try? await ttsConfigStore.saveEngine(engine, setAsDefault: setAsDefault)
+        try? await ttsConfigStore.saveAPIKey(apiKey, forEngineId: engine.id)
+        await reloadAll()
+    }
+
+    func deleteTTSEngine(_ engine: PureReadTTSEngineConfig) async {
+        try? await ttsConfigStore.deleteEngine(id: engine.id)
+        await reloadAll()
     }
 
     func upsertBook(_ book: PureReadBook) async {

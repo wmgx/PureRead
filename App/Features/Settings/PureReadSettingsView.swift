@@ -38,6 +38,11 @@ struct PureReadSettingsView: View {
                     } label: {
                         Label("知识库（划线 · 批注 · 金句卡片）", systemImage: "highlighter")
                     }
+                    NavigationLink {
+                        PureReadTTSSettingsView()
+                    } label: {
+                        Label("朗读与在线语音（TTS · 白噪音）", systemImage: "waveform.and.mic")
+                    }
                     Button {
                         Task {
                             await container.chapterCacheStore.clearTemporaryCache()

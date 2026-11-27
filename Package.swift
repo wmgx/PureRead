@@ -15,7 +15,8 @@ let package = Package(
         .library(name: "PureReadModels", targets: ["PureReadModels"]),
         .library(name: "PureReadLibrary", targets: ["PureReadLibrary"]),
         .library(name: "PureReadRuleEngine", targets: ["PureReadRuleEngine"]),
-        .library(name: "PureReadLocalBook", targets: ["PureReadLocalBook"])
+        .library(name: "PureReadLocalBook", targets: ["PureReadLocalBook"]),
+        .library(name: "PureReadTTS", targets: ["PureReadTTS"])
     ],
     dependencies: [
         .package(url: "https://github.com/scinfu/SwiftSoup.git", exact: "2.13.5"),
@@ -82,6 +83,23 @@ let package = Package(
                 "PureReadFoundation",
                 "PureReadModels",
                 "PureReadLocalBook"
+            ]
+        ),
+        .target(
+            name: "PureReadTTS",
+            dependencies: [
+                "PureReadFoundation",
+                "PureReadModels",
+                "PureReadStorage"
+            ]
+        ),
+        .testTarget(
+            name: "PureReadTTSTests",
+            dependencies: [
+                "PureReadFoundation",
+                "PureReadModels",
+                "PureReadStorage",
+                "PureReadTTS"
             ]
         ),
         .testTarget(
