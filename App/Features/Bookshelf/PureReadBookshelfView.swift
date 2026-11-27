@@ -114,9 +114,13 @@ struct PureReadBookshelfView: View {
                 .scaledToFit()
                 .frame(width: 84, height: 84)
                 .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.8)
+                }
             Text("纯阅书架空空如也")
                 .font(.title3.weight(.semibold))
-            Text("导入本地 TXT / Markdown，或在「书源」导入自定义规则后开始找书阅读。")
+            Text("导入本地 TXT / EPUB / PDF / 漫画 / MOBI / DOCX，或在「书源」导入规则后开始找书阅读。")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -124,7 +128,7 @@ struct PureReadBookshelfView: View {
             Button {
                 showImporter = true
             } label: {
-                Label("导入本地文本书", systemImage: "doc.badge.plus")
+                Label("导入本地书籍", systemImage: "doc.badge.plus")
                     .padding(.horizontal, 18)
                     .padding(.vertical, 10)
             }

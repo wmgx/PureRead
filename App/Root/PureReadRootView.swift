@@ -37,7 +37,7 @@ struct PureReadRootView: View {
                 }
                 .tag(PureReadTab.settings)
         }
-        .tint(Color(red: 0.19, green: 0.42, blue: 0.36))
+        .tint(ReadingTheme.accent)
     }
 }
 

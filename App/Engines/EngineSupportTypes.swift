@@ -7,10 +7,24 @@ import UIKit
 
 /// 纯阅语义化界面色彩系统（支持亮暗模式自适应）。
 enum ReadingTheme {
+    #if canImport(UIKit)
+    static let accent = Color(uiColor: UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.34, green: 0.74, blue: 0.63, alpha: 1)
+            : UIColor(red: 0.19, green: 0.42, blue: 0.36, alpha: 1)
+    })
+    static let accentFill = Color(uiColor: UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.24, green: 0.56, blue: 0.47, alpha: 1)
+            : UIColor(red: 0.19, green: 0.42, blue: 0.36, alpha: 1)
+    })
+    static let selectionBorder = accent
+    #else
     static let accent = Color(red: 0.19, green: 0.42, blue: 0.36)
     static let accentFill = Color(red: 0.19, green: 0.42, blue: 0.36)
-    static let onAccent = Color.white
     static let selectionBorder = Color(red: 0.19, green: 0.42, blue: 0.36)
+    #endif
+    static let onAccent = Color.white
 
     #if canImport(UIKit)
     static let canvas = Color(uiColor: .systemBackground)
