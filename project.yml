@@ -52,6 +52,8 @@ targets:
         product: PureReadTTS
       - package: PureReadCore
         product: PureReadAI
+      - package: PureReadCore
+        product: PureReadSync
 
 schemes:
   PureRead:

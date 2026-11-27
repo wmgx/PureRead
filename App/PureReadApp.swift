@@ -10,6 +10,7 @@ import PureReadRuleEngine
 import PureReadLocalBook
 import PureReadTTS
 import PureReadAI
+import PureReadSync
 
 /// 本地书籍章节持久化目录与全格式导入器（TXT / MD / EPUB / PDF / CBZ 漫画 / MOBI / DOCX）。
 public actor PureReadLocalBookStore {
@@ -105,6 +106,7 @@ final class PureReadAppContainer: ObservableObject {
     let ttsConfigStore: PureReadTTSConfigStore
     let aiService: PureReadAIService
     let statsStore: PureReadReadingStatsStore
+    let syncCoordinator: PureReadSyncCoordinator
     var audioController: PureReadAudioPlaybackController
 
     @Published var books: [PureReadBook] = []
@@ -151,6 +153,7 @@ final class PureReadAppContainer: ObservableObject {
         let ttsStore = PureReadTTSConfigStore(kvStore: store.kv)
         let ai = PureReadAIService(kvStore: store.kv)
         let stats = PureReadReadingStatsStore(kvStore: store.kv)
+        let sync = PureReadSyncCoordinator(kvStore: store.kv)
         let audio = PureReadAudioPlaybackController()
 
         self.libraryStore = store
@@ -166,6 +169,7 @@ final class PureReadAppContainer: ObservableObject {
         self.ttsConfigStore = ttsStore
         self.aiService = ai
         self.statsStore = stats
+        self.syncCoordinator = sync
         self.audioController = audio
 
         Task { [weak self] in
@@ -198,6 +202,41 @@ final class PureReadAppContainer: ObservableObject {
 
     func deleteTTSEngine(_ engine: PureReadTTSEngineConfig) async {
         try? await ttsConfigStore.deleteEngine(id: engine.id)
+        await reloadAll()
+    }
+
+    func buildBackupPayload() async -> PureReadBackupPayload {
+        let highlights = (try? await highlightStore.allHighlights()) ?? []
+        let sessions = await statsStore.loadSessions()
+        return PureReadBackupPayload(
+            books: books,
+            sources: sources,
+            replaceRules: replaceRules,
+            ttsEngines: ttsEngines,
+            highlights: highlights,
+            readingSessions: sessions
+        )
+    }
+
+    func restoreBackupPayload(_ payload: PureReadBackupPayload) async {
+        for book in payload.books {
+            try? await libraryStore.upsertBook(book)
+        }
+        if !payload.sources.isEmpty {
+            try? await libraryStore.upsertSources(payload.sources)
+        }
+        if !payload.replaceRules.isEmpty {
+            try? await libraryStore.upsertReplaceRules(payload.replaceRules)
+        }
+        for engine in payload.ttsEngines {
+            try? await ttsConfigStore.saveEngine(engine, setAsDefault: engine.isDefault)
+        }
+        for hl in payload.highlights {
+            try? await highlightStore.upsert(hl)
+        }
+        for session in payload.readingSessions {
+            await statsStore.recordSession(session)
+        }
         await reloadAll()
     }
 

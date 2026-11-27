@@ -53,6 +53,21 @@ struct PureReadSettingsView: View {
                     } label: {
                         Label("朗读与在线语音（TTS · 白噪音）", systemImage: "waveform.and.mic")
                     }
+                    NavigationLink {
+                        PureReadSyncAndBackupView()
+                    } label: {
+                        Label("云同步与备份（WebDAV · iCloud · ZIP）", systemImage: "icloud.and.arrow.up")
+                    }
+                    NavigationLink {
+                        PureReadWiFiTransferView()
+                    } label: {
+                        Label("Wi-Fi 局域网传书", systemImage: "wifi")
+                    }
+                    NavigationLink {
+                        PureReadOPDSBrowserView()
+                    } label: {
+                        Label("OPDS 在线书库", systemImage: "books.vertical.circle")
+                    }
                     Button {
                         Task {
                             await container.chapterCacheStore.clearTemporaryCache()
