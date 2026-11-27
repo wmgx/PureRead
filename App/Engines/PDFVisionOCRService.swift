@@ -106,12 +106,9 @@ actor PDFVisionOCRService {
     }
 
     #if canImport(PDFKit) && canImport(UIKit) && canImport(Vision)
-    func recognize(page: PDFPage, bookURL: String, pageIndex: Int) async -> PDFOCRPageResult? {
+    func recognize(cgImage: CGImage, bookURL: String, pageIndex: Int) async -> PDFOCRPageResult? {
         if let cached = cachedResult(bookURL: bookURL, pageIndex: pageIndex) {
             return cached
-        }
-        guard let cgImage = Self.renderPageToCGImage(page: page, maxDimension: 1800) else {
-            return nil
         }
         let result = await Task.detached(priority: .userInitiated) {
             Self.runVisionOCR(on: cgImage, pageIndex: pageIndex)
@@ -122,7 +119,17 @@ actor PDFVisionOCRService {
         return result
     }
 
-    private nonisolated static func renderPageToCGImage(page: PDFPage, maxDimension: CGFloat) -> CGImage? {
+    func recognize(page: PDFPage, bookURL: String, pageIndex: Int) async -> PDFOCRPageResult? {
+        if let cached = cachedResult(bookURL: bookURL, pageIndex: pageIndex) {
+            return cached
+        }
+        guard let cgImage = Self.renderPageToCGImage(page: page, maxDimension: 1800) else {
+            return nil
+        }
+        return await recognize(cgImage: cgImage, bookURL: bookURL, pageIndex: pageIndex)
+    }
+
+    nonisolated static func renderPageToCGImage(page: PDFPage, maxDimension: CGFloat) -> CGImage? {
         let bounds = page.bounds(for: .cropBox)
         guard bounds.width > 1, bounds.height > 1 else { return nil }
         let longest = max(bounds.width, bounds.height)

@@ -72,7 +72,7 @@ struct PureReadBookshelfView: View {
             }
             .fileImporter(
                 isPresented: $showImporter,
-                allowedContentTypes: [.plainText, .text, .utf8PlainText],
+                allowedContentTypes: [.plainText, .text, .pdf, .epub, .zip, .data],
                 allowsMultipleSelection: true
             ) { result in
                 guard case .success(let urls) = result else { return }
@@ -83,8 +83,17 @@ struct PureReadBookshelfView: View {
                 }
             }
             .fullScreenCover(item: $activeBook) { book in
-                PureReadReaderView(book: book)
-                    .environmentObject(container)
+                switch book.kind {
+                case .localPDF:
+                    PureReadPDFReaderView(book: book)
+                        .environmentObject(container)
+                case .localComic:
+                    PureReadComicReaderView(book: book)
+                        .environmentObject(container)
+                default:
+                    PureReadReaderView(book: book)
+                        .environmentObject(container)
+                }
             }
             .alert("提示", isPresented: Binding(
                 get: { container.statusBanner != nil },

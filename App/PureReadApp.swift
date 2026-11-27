@@ -7,8 +7,9 @@ import PureReadSearch
 import PureReadModels
 import PureReadLibrary
 import PureReadRuleEngine
+import PureReadLocalBook
 
-/// 本地书籍章节持久化目录与 TXT/Markdown 自动分章导入器。
+/// 本地书籍章节持久化目录与全格式导入器（TXT / MD / EPUB / PDF / CBZ 漫画 / MOBI / DOCX）。
 public actor PureReadLocalBookStore {
     public let baseDirectory: URL
 
@@ -18,11 +19,27 @@ public actor PureReadLocalBookStore {
         self.baseDirectory = root
     }
 
+    public func bookDirectory(for bookUrl: String) -> URL {
+        let safeBook = PureReadFTSTokenizer.bookScopeToken(for: bookUrl)
+        return baseDirectory.appendingPathComponent(safeBook, isDirectory: true)
+    }
+
     public func chapterContentURL(bookKey: String, chapterIndex: Int) -> URL {
-        let safeBook = PureReadFTSTokenizer.bookScopeToken(for: bookKey)
-        return baseDirectory
-            .appendingPathComponent(safeBook, isDirectory: true)
-            .appendingPathComponent("chapter-\(chapterIndex).txt")
+        bookDirectory(for: bookKey).appendingPathComponent("chapter-\(chapterIndex).txt")
+    }
+
+    public func binaryFileURL(bookUrl: String, ext: String) -> URL {
+        bookDirectory(for: bookUrl).appendingPathComponent("source.\(ext)")
+    }
+
+    public func comicPageURLs(bookUrl: String) -> [URL] {
+        let dir = bookDirectory(for: bookUrl).appendingPathComponent("comic", isDirectory: true)
+        guard let urls = try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) else { return [] }
+        return urls.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
     }
 
     public func saveChapterContent(_ text: String, bookUrl: String, chapterIndex: Int) throws {
@@ -38,97 +55,35 @@ public actor PureReadLocalBookStore {
     }
 
     public func deleteBookContent(bookUrl: String) {
-        let safeBook = PureReadFTSTokenizer.bookScopeToken(for: bookUrl)
-        let dir = baseDirectory.appendingPathComponent(safeBook, isDirectory: true)
-        try? FileManager.default.removeItem(at: dir)
+        try? FileManager.default.removeItem(at: bookDirectory(for: bookUrl))
     }
 
-    /// 导入本地 TXT / Markdown 文件并按常见中英文章节标题规则自动切分。
-    public func importTextFile(at url: URL) throws -> (book: PureReadBook, chapters: [PureReadChapter], bodies: [String]) {
+    /// 导入任意支持的本地书籍格式（TXT / MD / EPUB / DOCX / MOBI / AZW3 / CBZ / PDF）。
+    public func importBookFile(at url: URL) throws -> (book: PureReadBook, chapters: [PureReadChapter], bodies: [String]) {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
 
-        let rawData = try Data(contentsOf: url)
-        let fullText = PureReadTextDecoder.decode(data: rawData)
-        let title = url.deletingPathExtension().lastPathComponent
-        let bookUrl = "pureread-local://\(UUID().uuidString)/\(title)"
+        let parsed = try PureReadMultiFormatParser.parse(fileURL: url)
+        let dir = bookDirectory(for: parsed.book.bookUrl)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
 
-        let split = Self.splitChapters(from: fullText, fallbackTitle: title)
-        var chapters: [PureReadChapter] = []
-        var bodies: [String] = []
-        chapters.reserveCapacity(split.count)
-        bodies.reserveCapacity(split.count)
-
-        for (index, item) in split.enumerated() {
-            let chapter = PureReadChapter(
-                bookUrl: bookUrl,
-                url: "\(bookUrl)#\(index)",
-                title: item.title,
-                index: index,
-                isVolume: false,
-                wordCount: "\(item.body.count) 字",
-                isRead: false,
-                isDownloaded: true
-            )
-            try saveChapterContent(item.body, bookUrl: bookUrl, chapterIndex: index)
-            chapters.append(chapter)
-            bodies.append(item.body)
+        if let binData = parsed.sourceFileData {
+            let binURL = binaryFileURL(bookUrl: parsed.book.bookUrl, ext: parsed.sourceFileExtension)
+            try binData.write(to: binURL, options: .atomic)
         }
 
-        let book = PureReadBook(
-            bookUrl: bookUrl,
-            tocUrl: bookUrl,
-            origin: "local",
-            originName: "本地导入",
-            kind: .localTXT,
-            name: title,
-            author: "本地书籍",
-            intro: String(fullText.prefix(160)).trimmingCharacters(in: .whitespacesAndNewlines),
-            wordCount: "\(fullText.count) 字",
-            latestChapterTitle: chapters.last?.title,
-            totalChapters: chapters.count
-        )
-        return (book, chapters, bodies)
-    }
-
-    private static let headingRegex = try? NSRegularExpression(
-        pattern: #"(?m)^\s*(?:第[零〇一二三四五六七八九十百千万0-9]+[章节卷回部篇节集][^\n]{0,40}|Chapter\s+\d+[^\n]{0,40}|#{1,3}\s+[^\n]{1,60})\s*$"#,
-        options: [.caseInsensitive]
-    )
-
-    static func splitChapters(from text: String, fallbackTitle: String) -> [(title: String, body: String)] {
-        let normalized = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
-        guard let regex = headingRegex else {
-            return [(fallbackTitle, normalized)]
-        }
-        let nsRange = NSRange(normalized.startIndex..., in: normalized)
-        let matches = regex.matches(in: normalized, range: nsRange)
-        guard !matches.isEmpty else {
-            return [(fallbackTitle, normalized)]
-        }
-
-        var sections: [(String, String)] = []
-        if let firstRange = Range(matches[0].range, in: normalized), firstRange.lowerBound > normalized.startIndex {
-            let preface = String(normalized[..<firstRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !preface.isEmpty {
-                sections.append(("序章", preface))
+        if !parsed.comicPages.isEmpty {
+            let comicDir = dir.appendingPathComponent("comic", isDirectory: true)
+            try FileManager.default.createDirectory(at: comicDir, withIntermediateDirectories: true)
+            for page in parsed.comicPages {
+                try page.data.write(to: comicDir.appendingPathComponent(page.name), options: .atomic)
             }
         }
 
-        for i in matches.indices {
-            guard let headingRange = Range(matches[i].range, in: normalized) else { continue }
-            let heading = String(normalized[headingRange]).trimmingCharacters(in: .whitespacesAndNewlines)
-            let bodyStart = headingRange.upperBound
-            let bodyEnd: String.Index
-            if i + 1 < matches.count, let nextRange = Range(matches[i + 1].range, in: normalized) {
-                bodyEnd = nextRange.lowerBound
-            } else {
-                bodyEnd = normalized.endIndex
-            }
-            let body = String(normalized[bodyStart..<bodyEnd]).trimmingCharacters(in: .whitespacesAndNewlines)
-            sections.append((heading, body.isEmpty ? heading : body))
+        for (index, body) in parsed.chapterBodies.enumerated() {
+            try saveChapterContent(body, bookUrl: parsed.book.bookUrl, chapterIndex: index)
         }
-        return sections.isEmpty ? [(fallbackTitle, normalized)] : sections
+        return (parsed.book, parsed.chapters, parsed.chapterBodies)
     }
 }
 
@@ -241,7 +196,7 @@ final class PureReadAppContainer: ObservableObject {
 
     func importLocalFile(at url: URL) async {
         do {
-            let imported = try await localBookStore.importTextFile(at: url)
+            let imported = try await localBookStore.importBookFile(at: url)
             try await libraryStore.upsertBook(imported.book)
             try await libraryStore.replaceChapters(imported.chapters, forBookUrl: imported.book.bookUrl)
             for (chapter, body) in zip(imported.chapters, imported.bodies) {

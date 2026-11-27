@@ -46,6 +46,8 @@ targets:
         product: PureReadLibrary
       - package: PureReadCore
         product: PureReadRuleEngine
+      - package: PureReadCore
+        product: PureReadLocalBook
 
 schemes:
   PureRead:

@@ -14,7 +14,8 @@ let package = Package(
         .library(name: "PureReadSearch", targets: ["PureReadSearch"]),
         .library(name: "PureReadModels", targets: ["PureReadModels"]),
         .library(name: "PureReadLibrary", targets: ["PureReadLibrary"]),
-        .library(name: "PureReadRuleEngine", targets: ["PureReadRuleEngine"])
+        .library(name: "PureReadRuleEngine", targets: ["PureReadRuleEngine"]),
+        .library(name: "PureReadLocalBook", targets: ["PureReadLocalBook"])
     ],
     dependencies: [
         .package(url: "https://github.com/scinfu/SwiftSoup.git", exact: "2.13.5"),
@@ -62,6 +63,25 @@ let package = Package(
             linkerSettings: [
                 .linkedFramework("JavaScriptCore"),
                 .linkedFramework("CryptoKit")
+            ]
+        ),
+        .target(
+            name: "PureReadLocalBook",
+            dependencies: [
+                "PureReadFoundation",
+                "PureReadModels",
+                .product(name: "SwiftSoup", package: "SwiftSoup")
+            ],
+            linkerSettings: [
+                .linkedLibrary("z")
+            ]
+        ),
+        .testTarget(
+            name: "PureReadLocalBookTests",
+            dependencies: [
+                "PureReadFoundation",
+                "PureReadModels",
+                "PureReadLocalBook"
             ]
         ),
         .testTarget(

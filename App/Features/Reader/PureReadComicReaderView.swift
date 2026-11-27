@@ -1,0 +1,207 @@
+import PureReadModels
+import SwiftUI
+import UIKit
+
+/// 漫画专用阅读器：支持条漫连滚 / 单页 / 智能分格导览（`ComicPanelDetector`）与 CoreImage 画质增强（`ComicImageEnhancer`）。
+struct PureReadComicReaderView: View {
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var container: PureReadAppContainer
+
+    let book: PureReadBook
+
+    @State private var pageURLs: [URL] = []
+    @State private var currentPageIndex: Int = 0
+    @State private var isVerticalWebtoon: Bool = true
+    @State private var isRTL: Bool = true
+    @State private var preset: ComicEnhancementPreset = .original
+    @State private var guidedMode: Bool = false
+    @State private var currentPanels: [CGRect] = []
+    @State private var currentPanelIndex: Int = 0
+    @State private var showChrome: Bool = true
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+
+            if pageURLs.isEmpty {
+                VStack(spacing: 12) {
+                    ProgressView().tint(.white)
+                    Text("正在加载漫画图包…").font(.caption).foregroundStyle(.white.opacity(0.75))
+                }
+            } else if isVerticalWebtoon && !guidedMode {
+                ScrollView {
+                    LazyVStack(spacing: 2) {
+                        ForEach(Array(pageURLs.enumerated()), id: \.offset) { idx, url in
+                            if let img = loadEnhancedImage(at: url) {
+                                Image(uiImage: img)
+                                    .resizable()
+                                    .scaledToFit()
+                                    .frame(maxWidth: .infinity)
+                                    .onAppear { currentPageIndex = idx }
+                            }
+                        }
+                    }
+                }
+                .onTapGesture {
+                    withAnimation(.easeInOut(duration: 0.18)) { showChrome.toggle() }
+                }
+            } else {
+                // 单页或智能分格导览视图
+                GeometryReader { geo in
+                    if pageURLs.indices.contains(currentPageIndex),
+                       let rawImg = loadEnhancedImage(at: pageURLs[currentPageIndex]) {
+                        let displayed = guidedMode ? croppedPanelImage(from: rawImg) : rawImg
+                        Image(uiImage: displayed)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: geo.size.width, height: geo.size.height)
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                if guidedMode {
+                                    advanceGuidedPanel()
+                                } else {
+                                    withAnimation(.easeInOut(duration: 0.18)) { showChrome.toggle() }
+                                }
+                            }
+                    }
+                }
+            }
+
+            if showChrome {
+                VStack {
+                    HStack(spacing: 12) {
+                        Button { dismiss() } label: {
+                            Image(systemName: "chevron.left").font(.title3.weight(.semibold))
+                        }
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(book.name).font(.headline).lineLimit(1)
+                            Text(guidedMode
+                                 ? "第 \(currentPageIndex + 1)/\(max(1, pageURLs.count)) 页 · 分格 \(currentPanelIndex + 1)/\(max(1, currentPanels.count))"
+                                 : "第 \(currentPageIndex + 1) / \(max(1, pageURLs.count)) 页")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Menu {
+                            ForEach(ComicEnhancementPreset.allCases) { item in
+                                Button {
+                                    preset = item
+                                } label: {
+                                    Label(item.title, systemImage: item.systemImage)
+                                }
+                            }
+                        } label: {
+                            Label(preset.title, systemImage: "sparkles")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    .padding()
+                    .background(.ultraThinMaterial)
+
+                    Spacer()
+
+                    VStack(spacing: 10) {
+                        HStack(spacing: 10) {
+                            Toggle("条漫连滚", isOn: $isVerticalWebtoon)
+                                .toggleStyle(.button)
+                                .font(.caption)
+                                .disabled(guidedMode)
+                            Toggle("智能分格", isOn: $guidedMode)
+                                .toggleStyle(.button)
+                                .font(.caption)
+                            Toggle(isRTL ? "日漫 RTL" : "国漫 LTR", isOn: $isRTL)
+                                .toggleStyle(.button)
+                                .font(.caption)
+                        }
+                        HStack {
+                            Button("上一页") {
+                                goToPage(currentPageIndex - 1)
+                            }
+                            .disabled(currentPageIndex <= 0)
+                            Spacer()
+                            Slider(
+                                value: Binding(
+                                    get: { Double(currentPageIndex) },
+                                    set: { goToPage(Int($0.rounded())) }
+                                ),
+                                in: 0...Double(max(0, pageURLs.count - 1)),
+                                step: 1
+                            )
+                            Spacer()
+                            Button("下一页") {
+                                goToPage(currentPageIndex + 1)
+                            }
+                            .disabled(currentPageIndex + 1 >= pageURLs.count)
+                        }
+                        .font(.footnote)
+                    }
+                    .padding()
+                    .background(.ultraThinMaterial)
+                }
+            }
+        }
+        .task {
+            pageURLs = await container.localBookStore.comicPageURLs(bookUrl: book.bookUrl)
+            currentPageIndex = min(max(0, book.currentChapterIndex), max(0, pageURLs.count - 1))
+            detectCurrentPagePanels()
+        }
+        .onChange(of: currentPageIndex) { idx in
+            detectCurrentPagePanels()
+            Task {
+                try? await container.libraryStore.updateReadingProgress(
+                    bookUrl: book.bookUrl,
+                    chapterIndex: idx,
+                    chapterPosition: 0,
+                    chapterTitle: "第 \(idx + 1) 页"
+                )
+            }
+        }
+        .onChange(of: isRTL) { _ in detectCurrentPagePanels() }
+    }
+
+    private func loadEnhancedImage(at url: URL) -> UIImage? {
+        guard let data = try? Data(contentsOf: url), let img = UIImage(data: data) else { return nil }
+        return ComicImageEnhancer.enhance(img, preset: preset)
+    }
+
+    private func detectCurrentPagePanels() {
+        guard pageURLs.indices.contains(currentPageIndex),
+              let data = try? Data(contentsOf: pageURLs[currentPageIndex]),
+              let cgImage = UIImage(data: data)?.cgImage else {
+            currentPanels = [CGRect(x: 0, y: 0, width: 1, height: 1)]
+            currentPanelIndex = 0
+            return
+        }
+        currentPanels = ComicPanelDetector.detectPanels(in: cgImage, isRTL: isRTL)
+        currentPanelIndex = 0
+    }
+
+    private func croppedPanelImage(from image: UIImage) -> UIImage {
+        guard currentPanels.indices.contains(currentPanelIndex), let cg = image.cgImage else { return image }
+        let norm = currentPanels[currentPanelIndex]
+        let rect = CGRect(
+            x: norm.origin.x * CGFloat(cg.width),
+            y: norm.origin.y * CGFloat(cg.height),
+            width: max(1, norm.size.width * CGFloat(cg.width)),
+            height: max(1, norm.size.height * CGFloat(cg.height))
+        )
+        guard let cropped = cg.cropping(to: rect) else { return image }
+        return UIImage(cgImage: cropped, scale: image.scale, orientation: image.imageOrientation)
+    }
+
+    private func advanceGuidedPanel() {
+        if currentPanelIndex + 1 < currentPanels.count {
+            currentPanelIndex += 1
+        } else if currentPageIndex + 1 < pageURLs.count {
+            goToPage(currentPageIndex + 1)
+        } else {
+            withAnimation { showChrome.toggle() }
+        }
+    }
+
+    private func goToPage(_ target: Int) {
+        guard pageURLs.indices.contains(target) else { return }
+        currentPageIndex = target
+    }
+}
