@@ -81,6 +81,15 @@ let package = Package(
             dependencies: ["PureReadFoundation", "PureReadStorage", "PureReadSearch"]
         ),
         .testTarget(
+            name: "PureReadLibraryTests",
+            dependencies: [
+                "PureReadFoundation",
+                "PureReadStorage",
+                "PureReadModels",
+                "PureReadLibrary"
+            ]
+        ),
+        .testTarget(
             name: "PureReadRuleEngineTests",
             dependencies: [
                 "PureReadFoundation",

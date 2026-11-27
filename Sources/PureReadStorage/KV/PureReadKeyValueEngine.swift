@@ -87,6 +87,20 @@ public final class PureReadKeyValueEngine: PureReadKeyValueStore, Sendable {
         }
     }
 
+    public func listKeys(namespace: String) async throws -> [String] {
+        let now = Date().timeIntervalSince1970
+        return try await pool.read { conn in
+            try conn.query(
+                """
+                SELECT key FROM pr_kv_store
+                WHERE namespace = ? AND (expires_at IS NULL OR expires_at > ?)
+                ORDER BY updated_at DESC
+                """,
+                bindings: [.text(namespace), .double(now)]
+            ) { $0.string(at: 0) }
+        }
+    }
+
     @discardableResult
     public func purgeExpired(asOf date: Date = Date()) async throws -> Int {
         let cutoff = date.timeIntervalSince1970

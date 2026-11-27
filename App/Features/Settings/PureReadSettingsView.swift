@@ -32,6 +32,22 @@ struct PureReadSettingsView: View {
                     .padding(.vertical, 4)
                 }
 
+                Section("阅读工具与知识管理") {
+                    NavigationLink {
+                        PureReadKnowledgeHubView()
+                    } label: {
+                        Label("知识库（划线 · 批注 · 金句卡片）", systemImage: "highlighter")
+                    }
+                    Button {
+                        Task {
+                            await container.chapterCacheStore.clearTemporaryCache()
+                            Toast.show("已清理临时阅读缓存（离线下载已保留）")
+                        }
+                    } label: {
+                        Label("清理临时阅读缓存（保留离线下载）", systemImage: "trash.slash")
+                    }
+                }
+
                 Section("显示与主题") {
                     Toggle("OLED 纯黑深色背景", isOn: $container.useOLEDPureBlack)
                 }

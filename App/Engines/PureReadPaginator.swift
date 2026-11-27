@@ -1,0 +1,344 @@
+import CoreText
+import SwiftUI
+import UIKit
+
+/// 阅读翻页模式：覆盖、平滑、连续滚动、Metal 3D 仿真翻页。
+enum PureReadPageMode: String, CaseIterable, Identifiable, Sendable {
+    case cover = "覆盖"
+    case slide = "平滑"
+    case scroll = "滚动"
+    case curl3D = "仿真 3D"
+
+    var id: String { rawValue }
+    var isPaginated: Bool { self != .scroll }
+}
+
+/// 单个分页片段。
+struct PureReadPageSlice: Identifiable, Hashable, Sendable {
+    let index: Int
+    let range: NSRange
+    let text: String
+    var id: Int { index }
+}
+
+/// 基于 CoreText 的高速精确分页引擎。
+enum PureReadPaginator {
+    static func paginate(
+        title: String,
+        body: String,
+        fontSize: CGFloat,
+        lineSpacing: CGFloat,
+        paragraphSpacing: CGFloat,
+        contentSize: CGSize
+    ) -> [PureReadPageSlice] {
+        let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, contentSize.width > 40, contentSize.height > 40 else {
+            return [PureReadPageSlice(index: 0, range: NSRange(location: 0, length: 0), text: trimmed)]
+        }
+
+        let fullText = title.isEmpty ? trimmed : "\(title)\n\n\(trimmed)"
+        let paragraphStyle = NSMutableParagraphStyle()
+        paragraphStyle.lineSpacing = lineSpacing
+        paragraphStyle.paragraphSpacing = paragraphSpacing
+        paragraphStyle.alignment = .justified
+        paragraphStyle.lineBreakMode = .byWordWrapping
+
+        let font = UIFont.systemFont(ofSize: fontSize)
+        let attr = NSMutableAttributedString(
+            string: fullText,
+            attributes: [
+                .font: font,
+                .paragraphStyle: paragraphStyle
+            ]
+        )
+        if !title.isEmpty {
+            let titleRange = NSRange(location: 0, length: (title as NSString).length)
+            attr.addAttribute(.font, value: UIFont.boldSystemFont(ofSize: fontSize + 4), range: titleRange)
+        }
+
+        let framesetter = CTFramesetterCreateWithAttributedString(attr)
+        let nsText = fullText as NSString
+        let totalLength = nsText.length
+        var offset = 0
+        var pages: [PureReadPageSlice] = []
+        let rect = CGRect(origin: .zero, size: contentSize)
+        let path = CGPath(rect: rect, transform: nil)
+
+        while offset < totalLength {
+            let frame = CTFramesetterCreateFrame(framesetter, CFRange(location: offset, length: 0), path, nil)
+            let visible = CTFrameGetVisibleStringRange(frame)
+            let length = max(1, visible.length)
+            let clampedLength = min(length, totalLength - offset)
+            let range = NSRange(location: offset, length: clampedLength)
+            let sliceText = nsText.substring(with: range).trimmingCharacters(in: .newlines)
+            pages.append(PureReadPageSlice(index: pages.count, range: range, text: sliceText))
+            offset += clampedLength
+        }
+
+        return pages.isEmpty ? [PureReadPageSlice(index: 0, range: NSRange(location: 0, length: 0), text: fullText)] : pages
+    }
+
+    @MainActor
+    static func renderPageSnapshot(
+        text: String,
+        size: CGSize,
+        fontSize: CGFloat,
+        lineSpacing: CGFloat,
+        backgroundColor: UIColor,
+        textColor: UIColor,
+        insets: UIEdgeInsets
+    ) -> UIImageView {
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: max(1, size.width), height: max(1, size.height)))
+        let img = renderer.image { ctx in
+            backgroundColor.setFill()
+            ctx.fill(CGRect(origin: .zero, size: size))
+            let style = NSMutableParagraphStyle()
+            style.lineSpacing = lineSpacing
+            style.paragraphSpacing = 10
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: fontSize),
+                .foregroundColor: textColor,
+                .paragraphStyle: style
+            ]
+            let drawRect = CGRect(
+                x: insets.left,
+                y: insets.top,
+                width: max(1, size.width - insets.left - insets.right),
+                height: max(1, size.height - insets.top - insets.bottom)
+            )
+            (text as NSString).draw(with: drawRect, options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: attrs, context: nil)
+        }
+        let iv = UIImageView(image: img)
+        iv.frame = CGRect(origin: .zero, size: size)
+        return iv
+    }
+}
+
+/// 驱动已迁入的 `MetalPageCurlRenderer` 的 SwiftUI 3D 翻页载体视图。
+struct PureReadMetalCurlCanvasView: UIViewRepresentable {
+    let frontText: String
+    let backText: String
+    let fraction: CGFloat
+    let anchorY: CGFloat?
+    let forward: Bool
+    let fontSize: CGFloat
+    let lineSpacing: CGFloat
+    let backgroundColor: UIColor
+    let textColor: UIColor
+    let horizontalPadding: CGFloat
+
+    final class Coordinator {
+        var rig: ReaderPageCurlRigProtocol?
+        var lastKey: String = ""
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> UIView {
+        let host = UIView()
+        host.backgroundColor = backgroundColor
+        host.clipsToBounds = true
+        return host
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        let size = uiView.bounds.size
+        guard size.width > 10, size.height > 10 else { return }
+        let key = "\(frontText.hashValue)-\(backText.hashValue)-\(Int(size.width))x\(Int(size.height))-\(forward)-\(Int(fontSize))"
+        if context.coordinator.lastKey != key || context.coordinator.rig == nil {
+            context.coordinator.rig?.teardown()
+            let insets = UIEdgeInsets(top: 56, left: horizontalPadding, bottom: 48, right: horizontalPadding)
+            let moving = PureReadPaginator.renderPageSnapshot(
+                text: frontText,
+                size: size,
+                fontSize: fontSize,
+                lineSpacing: lineSpacing,
+                backgroundColor: backgroundColor,
+                textColor: textColor,
+                insets: insets
+            )
+            let underneath = PureReadPaginator.renderPageSnapshot(
+                text: backText,
+                size: size,
+                fontSize: fontSize,
+                lineSpacing: lineSpacing,
+                backgroundColor: backgroundColor,
+                textColor: textColor,
+                insets: insets
+            )
+            context.coordinator.rig = MetalPageCurlRig(
+                in: uiView,
+                frontPage: moving,
+                underPage: underneath,
+                paperColor: backgroundColor
+            )
+            context.coordinator.lastKey = key
+        }
+        context.coordinator.rig?.layout(fraction: fraction, anchorY: anchorY)
+    }
+
+    static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
+        coordinator.rig?.teardown()
+        coordinator.rig = nil
+    }
+}
+
+/// 点击区域九宫格动作。
+enum PureReadTapAction: String, CaseIterable, Identifiable, Codable, Sendable {
+    case prevPage = "上一页"
+    case nextPage = "下一页"
+    case toggleMenu = "呼出菜单"
+    case none = "无动作"
+
+    var id: String { rawValue }
+}
+
+/// 九宫格分界线比例与各格动作配置。
+struct PureReadTapZoneConfig: Codable, Equatable, Sendable {
+    var leftSplit: Double = 0.30
+    var rightSplit: Double = 0.70
+    var topSplit: Double = 0.30
+    var bottomSplit: Double = 0.70
+    /// 3x3 展平数组（行优先：0..8）
+    var actions: [PureReadTapAction] = [
+        .prevPage, .prevPage, .nextPage,
+        .prevPage, .toggleMenu, .nextPage,
+        .prevPage, .nextPage, .nextPage
+    ]
+
+    func action(at normalizedPoint: CGPoint) -> PureReadTapAction {
+        let col: Int
+        if normalizedPoint.x < leftSplit {
+            col = 0
+        } else if normalizedPoint.x > rightSplit {
+            col = 2
+        } else {
+            col = 1
+        }
+        let row: Int
+        if normalizedPoint.y < topSplit {
+            row = 0
+        } else if normalizedPoint.y > bottomSplit {
+            row = 2
+        } else {
+            row = 1
+        }
+        let idx = row * 3 + col
+        return actions.indices.contains(idx) ? actions[idx] : .toggleMenu
+    }
+}
+
+/// 正文上的透明九宫格与可拖动分界线配置覆盖层。
+struct PureReadTapZoneOverlayView: View {
+    @Binding var config: PureReadTapZoneConfig
+    let onDone: () -> Void
+
+    var body: some View {
+        GeometryReader { geo in
+            let w = max(1, geo.size.width)
+            let h = max(1, geo.size.height)
+            let x1 = CGFloat(config.leftSplit) * w
+            let x2 = CGFloat(config.rightSplit) * w
+            let y1 = CGFloat(config.topSplit) * h
+            let y2 = CGFloat(config.bottomSplit) * h
+
+            let xs: [CGFloat] = [0, x1, x2, w]
+            let ys: [CGFloat] = [0, y1, y2, h]
+
+            ZStack {
+                Color.black.opacity(0.32).ignoresSafeArea()
+
+                ForEach(0..<9, id: \.self) { idx in
+                    let r = idx / 3
+                    let c = idx % 3
+                    let cellW = max(10, xs[c + 1] - xs[c])
+                    let cellH = max(10, ys[r + 1] - ys[r])
+                    Button {
+                        let all = PureReadTapAction.allCases
+                        let current = config.actions[idx]
+                        if let pos = all.firstIndex(of: current) {
+                            config.actions[idx] = all[(pos + 1) % all.count]
+                        }
+                    } label: {
+                        ZStack {
+                            Rectangle()
+                                .fill(colorForAction(config.actions[idx]).opacity(0.24))
+                                .overlay(Rectangle().stroke(Color.white.opacity(0.65), lineWidth: 1))
+                            Text(config.actions[idx].rawValue)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(Color.black.opacity(0.55), in: Capsule())
+                        }
+                    }
+                    .frame(width: cellW, height: cellH)
+                    .position(x: xs[c] + cellW / 2, y: ys[r] + cellH / 2)
+                }
+
+                // 左侧竖向可拖动分界线
+                dividerHandle(vertical: true)
+                    .position(x: x1, y: h / 2)
+                    .gesture(DragGesture().onChanged { val in
+                        config.leftSplit = min(max(0.15, Double(val.location.x / w)), config.rightSplit - 0.15)
+                    })
+
+                // 右侧竖向可拖动分界线
+                dividerHandle(vertical: true)
+                    .position(x: x2, y: h / 2)
+                    .gesture(DragGesture().onChanged { val in
+                        config.rightSplit = max(min(0.85, Double(val.location.x / w)), config.leftSplit + 0.15)
+                    })
+
+                // 上侧横向可拖动分界线
+                dividerHandle(vertical: false)
+                    .position(x: w / 2, y: y1)
+                    .gesture(DragGesture().onChanged { val in
+                        config.topSplit = min(max(0.15, Double(val.location.y / h)), config.bottomSplit - 0.15)
+                    })
+
+                // 下侧横向可拖动分界线
+                dividerHandle(vertical: false)
+                    .position(x: w / 2, y: y2)
+                    .gesture(DragGesture().onChanged { val in
+                        config.bottomSplit = max(min(0.85, Double(val.location.y / h)), config.topSplit + 0.15)
+                    })
+
+                VStack {
+                    HStack {
+                        Text("点击格子切换功能 · 拖动圆点调整分界线")
+                            .font(.caption)
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(Color.black.opacity(0.75), in: Capsule())
+                        Spacer()
+                        Button("完成") { onDone() }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                    }
+                    .padding()
+                    Spacer()
+                }
+            }
+        }
+    }
+
+    private func dividerHandle(vertical: Bool) -> some View {
+        Capsule()
+            .fill(Color.white)
+            .frame(width: vertical ? 10 : 44, height: vertical ? 44 : 10)
+            .shadow(radius: 3)
+            .padding(12)
+            .contentShape(Rectangle())
+    }
+
+    private func colorForAction(_ action: PureReadTapAction) -> Color {
+        switch action {
+        case .prevPage: return .blue
+        case .nextPage: return .green
+        case .toggleMenu: return .orange
+        case .none: return .gray
+        }
+    }
+}

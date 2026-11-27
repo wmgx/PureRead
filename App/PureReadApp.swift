@@ -142,11 +142,14 @@ final class PureReadAppContainer: ObservableObject {
     let ruleEngine: PureReadRuleEngine
     let sourceService: PureReadBookSourceService
     let localBookStore: PureReadLocalBookStore
-    let highlightStore: HighlightStore
+    let chapterCacheStore: PureReadChapterCacheStore
+    let downloadManager: PureReadDownloadManager
+    let highlightStore: PureReadHighlightStore
 
     @Published var books: [PureReadBook] = []
     @Published var sources: [PureReadBookSource] = []
     @Published var replaceRules: [PureReadReplaceRule] = []
+    @Published var downloadSnapshots: [String: PureReadDownloadTaskSnapshot] = [:]
     @Published var useOLEDPureBlack: Bool {
         didSet { UserDefaults.standard.set(useOLEDPureBlack, forKey: "pureread.oledPureBlack") }
     }
@@ -176,6 +179,9 @@ final class PureReadAppContainer: ObservableObject {
             ruleEngine: ruleEngine,
             scheduler: scheduler
         )
+        let chapterCache = PureReadChapterCacheStore.defaultStore(kvStore: store.kv)
+        let downloads = PureReadDownloadManager(cacheStore: chapterCache)
+        let highlights = PureReadHighlightStore(kvStore: store.kv)
 
         self.libraryStore = store
         self.networkStack = network
@@ -184,9 +190,19 @@ final class PureReadAppContainer: ObservableObject {
         self.ruleEngine = ruleEngine
         self.sourceService = sourceService
         self.localBookStore = PureReadLocalBookStore()
-        self.highlightStore = HighlightStore()
+        self.chapterCacheStore = chapterCache
+        self.downloadManager = downloads
+        self.highlightStore = highlights
 
-        Task { await reloadAll() }
+        Task { [weak self] in
+            guard let self else { return }
+            await downloads.addListener { [weak self] snapshot in
+                Task { @MainActor in
+                    self?.downloadSnapshots[snapshot.bookUrl] = snapshot
+                }
+            }
+            await self.reloadAll()
+        }
     }
 
     func reloadAll() async {
@@ -289,6 +305,38 @@ final class PureReadAppContainer: ObservableObject {
             try conn.run("DELETE FROM pr_replace_rules WHERE id = ?", bindings: [.int64(rule.id)])
         }
         await reloadAll()
+    }
+
+    /// 离线下载（保留书籍在书架中，切换页面不取消后台任务）。
+    func startBookDownload(
+        book: PureReadBook,
+        chapters: [PureReadChapter],
+        scope: PureReadDownloadScope
+    ) async {
+        // 确保下载时书籍留在书架
+        if !books.contains(where: { $0.bookUrl == book.bookUrl }) {
+            await upsertBook(book)
+        }
+        let matchingSource = sources.first(where: { $0.bookSourceUrl == book.origin })
+        let localStore = localBookStore
+        let service = sourceService
+        _ = await downloadManager.startDownload(
+            bookUrl: book.bookUrl,
+            bookTitle: book.name,
+            chapters: chapters,
+            scope: scope
+        ) { chapter in
+            if book.isLocal {
+                if let local = await localStore.loadChapterContent(bookUrl: book.bookUrl, chapterIndex: chapter.index) {
+                    return local
+                }
+                throw NSError(domain: "PureReadLocal", code: 404, userInfo: [NSLocalizedDescriptionKey: "本地章节内容缺失"])
+            }
+            guard let source = matchingSource else {
+                throw NSError(domain: "PureReadSource", code: 404, userInfo: [NSLocalizedDescriptionKey: "未找到对应书源"])
+            }
+            return try await service.fetchChapterContent(chapter: chapter, book: book, source: source)
+        }
     }
 }
 

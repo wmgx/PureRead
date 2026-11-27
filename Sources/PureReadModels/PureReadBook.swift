@@ -36,6 +36,7 @@ public enum PureReadReadingStatus: String, Codable, CaseIterable, Hashable, Send
 /// PureRead 原生书籍领域模型（独立设计，不耦合旧库 Schema）。
 public struct PureReadBook: PureReadBookIdentity, Identifiable, Codable, Hashable, Sendable {
     public var id: String { bookUrl }
+    public var isLocal: Bool { kind.isLocal }
 
     public var bookUrl: String
     public var tocUrl: String
