@@ -21,6 +21,7 @@
 		51B13347688C045D8680BFD1 /* PureReadStatisticsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FCB179BA6A2209FE37F3AC11 /* PureReadStatisticsView.swift */; };
 		523975EEC8A9E0FE92D44E84 /* PureReadSourcesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BE8E793FD453950C113662BB /* PureReadSourcesView.swift */; };
 		5EB4FC5AF86845F4E2F6A16A /* WiFiTransferServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 262CF738E6B40D20A7BD815F /* WiFiTransferServer.swift */; };
+		632510CA5C27CF0DB6EBA00A /* PureReadSelectableTextCanvas.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2292704083E613DD0D052C5C /* PureReadSelectableTextCanvas.swift */; };
 		66E70E190E8F1ED358316113 /* PureReadNetwork in Frameworks */ = {isa = PBXBuildFile; productRef = 2556CBD70DA67234B6A64F76 /* PureReadNetwork */; };
 		83070F0414634B6C41BB7375 /* PureReadImmersiveAudioSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8B3CB79B4D57DC601C5781D5 /* PureReadImmersiveAudioSheet.swift */; };
 		86613C7D54508A151CC6DCDE /* PureReadTTS in Frameworks */ = {isa = PBXBuildFile; productRef = 2F39C7994DAB61C4A75AACD8 /* PureReadTTS */; };
@@ -45,6 +46,7 @@
 		DD9C41630E7E1515B92F2DCA /* PageCurlShaders.metal in Sources */ = {isa = PBXBuildFile; fileRef = E8910DA95468F8E4E36DD800 /* PageCurlShaders.metal */; };
 		DDDB92D993F92D8221FC579C /* PureReadKnowledgeHubView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C8D54804436EF2F96E6930C2 /* PureReadKnowledgeHubView.swift */; };
 		DE2214752761E9293230234D /* ReaderVolumeKeyController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 438EAE951420A34F1328B74A /* ReaderVolumeKeyController.swift */; };
+		E1FCC45D2777278AEED7816C /* PureReadQuickExplainSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9180BD0F84CF4504D952AD9A /* PureReadQuickExplainSheet.swift */; };
 		E3FF40D7468BBF57732186C0 /* AmbientNoisePlayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = B994809598DA216EC39053FD /* AmbientNoisePlayer.swift */; };
 		E53668BB88CBD499E44ED551 /* EngineSupportTypes.swift in Sources */ = {isa = PBXBuildFile; fileRef = D07DFBD51940E942C29F73EC /* EngineSupportTypes.swift */; };
 		E5F9B8B0137A2F555952F5FA /* PDFVisionOCRService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 883164B790F792861A3103A8 /* PDFVisionOCRService.swift */; };
@@ -58,6 +60,7 @@
 		01BAD4FA61214A5A0D65BF0F /* PureReadOPDSBrowserView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PureReadOPDSBrowserView.swift; sourceTree = "<group>"; };
 		17352384267CA94442ACA962 /* PureReadReaderView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PureReadReaderView.swift; sourceTree = "<group>"; };
 		2237A833112E63AF35342811 /* PureReadAudioPlaybackController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PureReadAudioPlaybackController.swift; sourceTree = "<group>"; };
+		2292704083E613DD0D052C5C /* PureReadSelectableTextCanvas.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PureReadSelectableTextCanvas.swift; sourceTree = "<group>"; };
 		262CF738E6B40D20A7BD815F /* WiFiTransferServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WiFiTransferServer.swift; sourceTree = "<group>"; };
 		2FA300BC9F6CB829F97E075E /* ComicPanelDetector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ComicPanelDetector.swift; sourceTree = "<group>"; };
 		3AFDF41A32CA19F2D4A6870A /* PureRead */ = {isa = PBXFileReference; lastKnownFileType = folder; name = PureRead; path = .; sourceTree = SOURCE_ROOT; };
@@ -74,6 +77,7 @@
 		88EB3D9D9FA5F8E8FE4CDE95 /* PureReadAICompanionSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PureReadAICompanionSheet.swift; sourceTree = "<group>"; };
 		8B3CB79B4D57DC601C5781D5 /* PureReadImmersiveAudioSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PureReadImmersiveAudioSheet.swift; sourceTree = "<group>"; };
 		8EA6185309AF7C64ACB473F0 /* PureReadRootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PureReadRootView.swift; sourceTree = "<group>"; };
+		9180BD0F84CF4504D952AD9A /* PureReadQuickExplainSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PureReadQuickExplainSheet.swift; sourceTree = "<group>"; };
 		A032F8EB2B04F56226DD8407 /* MetalPageCurlRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MetalPageCurlRenderer.swift; sourceTree = "<group>"; };
 		A57D1E65A015C0B4863177EF /* PureReadTTSSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PureReadTTSSettingsView.swift; sourceTree = "<group>"; };
 		B86237239F323AAF1E6EAB56 /* PureReadSyncAndBackupView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PureReadSyncAndBackupView.swift; sourceTree = "<group>"; };
@@ -155,6 +159,7 @@
 			children = (
 				88EB3D9D9FA5F8E8FE4CDE95 /* PureReadAICompanionSheet.swift */,
 				BA31CA1C540CD6D51DE21261 /* PureReadAISettingsAndUsageView.swift */,
+				9180BD0F84CF4504D952AD9A /* PureReadQuickExplainSheet.swift */,
 			);
 			path = AI;
 			sourceTree = "<group>";
@@ -181,6 +186,7 @@
 				68B86EC5A45DFC69BAFFD091 /* PureReadComicReaderView.swift */,
 				52EB5641AB1F44AB548C16F9 /* PureReadPDFReaderView.swift */,
 				17352384267CA94442ACA962 /* PureReadReaderView.swift */,
+				2292704083E613DD0D052C5C /* PureReadSelectableTextCanvas.swift */,
 			);
 			path = Reader;
 			sourceTree = "<group>";
@@ -423,9 +429,11 @@
 				B011AFAF63B0A43CAB7E7F63 /* PureReadOPDSBrowserView.swift in Sources */,
 				3DC5CF9B9C99D3D6105BC079 /* PureReadPDFReaderView.swift in Sources */,
 				EF25766F4E8A2BA67D8BAA3F /* PureReadPaginator.swift in Sources */,
+				E1FCC45D2777278AEED7816C /* PureReadQuickExplainSheet.swift in Sources */,
 				A4E7A5FABBF7D4CAA396415E /* PureReadReaderView.swift in Sources */,
 				CF41130650FCEA3542A99A5D /* PureReadRootView.swift in Sources */,
 				199F046F68BCFBCA10623761 /* PureReadSearchView.swift in Sources */,
+				632510CA5C27CF0DB6EBA00A /* PureReadSelectableTextCanvas.swift in Sources */,
 				C80E82DBC5F065C3EB5C5E26 /* PureReadSettingsView.swift in Sources */,
 				523975EEC8A9E0FE92D44E84 /* PureReadSourcesView.swift in Sources */,
 				51B13347688C045D8680BFD1 /* PureReadStatisticsView.swift in Sources */,

@@ -292,43 +292,68 @@ private enum AmbientNoiseSynthesizer {
         var pinkL = VossPinkGenerator(seed: 0xBA1D_0001)
         var pinkR = VossPinkGenerator(seed: 0xBA1D_0002)
         var dropRNG = SplitMix64(seed: 0xBA1D_0003)
-        var lowL: Float = 0
-        var lowR: Float = 0
-        var hiL: Float = 0
-        var hiR: Float = 0
+
+        // 双级柔和低通 + 轻度高通，去除超低频轰鸣与 >3.5kHz 刺耳嘶嘶杂音，呈现温润窗外细雨底幕。
+        var hpStateL: Float = 0
+        var hpStateR: Float = 0
+        var lp1L: Float = 0
+        var lp2L: Float = 0
+        var lp1R: Float = 0
+        var lp2R: Float = 0
 
         for index in 0..<count {
             let pL = pinkL.next()
             let pR = pinkR.next()
-            // 带通塑形柔化雨幕底噪（去超低频轰鸣与刺耳高频）。
-            lowL += 0.025 * (pL - lowL)
-            lowR += 0.025 * (pR - lowR)
-            let hpL = pL - lowL
-            let hpR = pR - lowR
-            hiL += 0.42 * (hpL - hiL)
-            hiR += 0.42 * (hpR - hiR)
-            left[index] = hiL * 0.80 + hiR * 0.20
-            right[index] = hiR * 0.80 + hiL * 0.20
+
+            // 高通去轰鸣（~110 Hz）
+            hpStateL += 0.016 * (pL - hpStateL)
+            hpStateR += 0.016 * (pR - hpStateR)
+            let cleanL = pL - hpStateL
+            let cleanR = pR - hpStateR
+
+            // 二阶柔和低通（滚降高频刺耳嘶声）
+            lp1L += 0.24 * (cleanL - lp1L)
+            lp2L += 0.22 * (lp1L - lp2L)
+            lp1R += 0.24 * (cleanR - lp1R)
+            lp2R += 0.22 * (lp1R - lp2R)
+
+            // 极缓自然雨势呼吸起伏
+            let breath = 0.90 + 0.10 * sin(Float(2.0 * Double.pi * Double(index) / Double(max(count, 1))))
+            left[index] = (lp2L * 0.78 + lp2R * 0.22) * breath
+            right[index] = (lp2R * 0.78 + lp2L * 0.22) * breath
         }
 
-        // 叠加柔和的随机立体声雨滴短包络。
-        let dropCount = Int(Double(count) / sampleRate * 16.0)
+        // 叠加柔和的滤波微雨滴（严格有界攻击-衰减包络，无未滤波白噪、无高频尖峰正弦）。
+        let dropCount = Int(Double(count) / sampleRate * 9.0)
         for _ in 0..<dropCount {
-            let start = Int(dropRNG.nextUnit() * Float(max(count - 2400, 1)))
-            let duration = 600 + Int(dropRNG.nextUnit() * 1400)
-            let freq = 1100.0 + Double(dropRNG.nextUnit()) * 2400.0
-            let amp = 0.04 + dropRNG.nextUnit() * 0.09
-            let pan = dropRNG.nextUnit()
+            let start = Int(dropRNG.nextUnit() * Float(max(count - 2200, 1)))
+            let duration = 500 + Int(dropRNG.nextUnit() * 1100)
+            let amp = 0.018 + dropRNG.nextUnit() * 0.032
+            let pan = 0.15 + dropRNG.nextUnit() * 0.70
             let gainL = amp * cos(pan * Float.pi * 0.5)
             let gainR = amp * sin(pan * Float.pi * 0.5)
-            let decay = 4.5 / Float(duration)
+            let decay = 5.5 / Float(duration)
+            let attackFrames: Float = 55.0
+            let cutoff: Float = 0.10 + dropRNG.nextUnit() * 0.14
+            var dropLP1: Float = 0
+            var dropLP2: Float = 0
+
             for step in 0..<duration where start + step < count {
-                let env = Float(step) / Float(min(step + 35, 35)) * exp(-Float(step) * decay)
-                let tone = sin(Float(2.0 * Double.pi * freq * Double(step) / sampleRate))
-                let burst = (tone * 0.55 + dropRNG.nextSigned() * 0.45) * env
-                left[start + step] += burst * gainL
-                right[start + step] += burst * gainR
+                let attack = min(1.0, Float(step) / attackFrames)
+                let env = attack * exp(-Float(step) * decay)
+                let raw = dropRNG.nextSigned()
+                dropLP1 += cutoff * (raw - dropLP1)
+                dropLP2 += cutoff * (dropLP1 - dropLP2)
+                let sample = dropLP2 * env
+                left[start + step] += sample * gainL
+                right[start + step] += sample * gainR
             }
+        }
+
+        // 软限幅防削波爆音
+        for index in 0..<count {
+            left[index] = tanh(left[index] * 1.15) * 0.87
+            right[index] = tanh(right[index] * 1.15) * 0.87
         }
     }
 

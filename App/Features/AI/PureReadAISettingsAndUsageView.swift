@@ -7,6 +7,7 @@ struct PureReadAISettingsAndUsageView: View {
 
     @State private var baseURL = "https://api.deepseek.com/v1"
     @State private var model = "deepseek-chat"
+    @State private var fastModel = ""
     @State private var apiKey = ""
     @State private var temperature: Double = 0.4
     @State private var maxContextChars: Int = 6000
@@ -29,6 +30,7 @@ struct PureReadAISettingsAndUsageView: View {
             let cfg = await container.aiService.loadConfig()
             baseURL = cfg.baseURL
             model = cfg.model
+            fastModel = cfg.fastModel
             temperature = cfg.temperature
             maxContextChars = cfg.maxContextChars
             apiKey = await container.aiService.loadAPIKey()
@@ -42,7 +44,10 @@ struct PureReadAISettingsAndUsageView: View {
                 .keyboardType(.URL)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
-            TextField("模型名称（如 deepseek-chat / gpt-4o-mini）", text: $model)
+            TextField("主模型（对话/深度分析，如 deepseek-chat）", text: $model)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            TextField("轻量模型（可选，用于划词轻解与后台批量分析）", text: $fastModel)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
             SecureField("API Key（仅保存在本机应用配置中）", text: $apiKey)
@@ -62,6 +67,7 @@ struct PureReadAISettingsAndUsageView: View {
                     let cfg = PureReadAIProviderConfig(
                         baseURL: baseURL,
                         model: model,
+                        fastModel: fastModel,
                         temperature: temperature,
                         maxContextChars: maxContextChars
                     )

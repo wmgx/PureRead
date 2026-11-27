@@ -4,13 +4,14 @@ import PureReadFoundation
 import PureReadModels
 import PureReadTTS
 import SwiftUI
+import UIKit
 
-/// 全局统一听书与朗读引擎：
-/// - 优先使用用户设为默认的在线 HTTP TTS（真实拉取并解码播放音频，拒绝无效 JSON/HTML）；
-/// - 未配置在线引擎或离线时无缝回退至系统语音；
-/// - 自动联动已迁入的 `AmbientNoisePlayer.shared` 氛围白噪音混音；
-/// - 支持对白识别（`PureReadDialogueSplitter`）与可选角色变调（`VoicePitchShifter`）；
-/// - 支持睡眠定时与锁屏控制中心 (`MPNowPlayingInfoCenter`)。
+/// 工业级不断流听书引擎：
+/// - 独占 `.playback` / `.spokenAudio` 音频会话（去掉 `.mixWithOthers`），确保锁屏控制中心与后台持续活跃；
+/// - 3 段滑窗并发预取缓冲（播放第 `i` 段时提前合成 `i+1...i+3`），消除切段停顿与网络空窗断流；
+/// - 锁屏静音保活器 + `UIApplication.beginBackgroundTask`，网络抖动等待合成时绝不被 iOS 挂起；
+/// - 智能短句切分（≤160 字）+ 单段指数退避重试 2 次 + 离线系统语音单句自动托底（绝不因偶发单段异常整本停播）；
+/// - 完整响应来电/语音中断自动恢复、耳机拔出暂停与章末自动连播下一章。
 @MainActor
 final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDelegate {
     @Published var isPlaying: Bool = false
@@ -19,23 +20,39 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
     @Published var currentChapterTitle: String = ""
     @Published var segments: [PureReadDialogueSegment] = []
     @Published var currentSegmentIndex: Int = 0
+    @Published var prefetchedCount: Int = 0
     @Published var speechRate: Double = 1.0
     @Published var enableDialoguePitch: Bool = true
     @Published var sleepMinutesRemaining: Int? = nil
     @Published var lastError: String? = nil
 
+    /// 章末自动连播下一章回调：返回 `(nextChapterTitle, nextChapterBody)` 则无缝续播，返回 `nil` 停止。
+    var onRequestNextChapter: (() async -> (title: String, body: String)?)?
+
     private let httpTTS = PureReadHttpTTSService()
     private let synthesizer = AVSpeechSynthesizer()
     private var audioPlayer: AVAudioPlayer?
+    private var keepAliveEngine: AVAudioEngine?
+    private var keepAliveNode: AVAudioPlayerNode?
+    private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
+
     private var playTask: Task<Void, Never>?
     private var sleepTimerTask: Task<Void, Never>?
+    private var prefetchCache: [Int: Data] = [:]
+    private var prefetchTasks: [Int: Task<Data?, Never>] = [:]
     private var activeEngine: PureReadTTSEngineConfig?
     private var activeAPIKey: String?
+    private var generation: UInt64 = 0
+    private var wasPlayingBeforeInterruption = false
+
+    private let prefetchWindow = 3
+    private let maxSegmentChars = 160
 
     override init() {
         super.init()
         synthesizer.delegate = self
         configureRemoteCommands()
+        installAudioSessionObservers()
     }
 
     func startReading(
@@ -45,12 +62,13 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
         engine: PureReadTTSEngineConfig?,
         apiKey: String?
     ) {
-        stop()
-        let split = PureReadDialogueSplitter.split(text: text)
+        stop(clearCallbacks: false)
+        let split = Self.buildSpeakableSegments(from: text, maxChars: maxSegmentChars)
         guard !split.isEmpty else {
             lastError = "当前章节无可朗读正文"
             return
         }
+        generation &+= 1
         self.currentBookTitle = bookTitle
         self.currentChapterTitle = chapterTitle
         self.segments = split
@@ -61,8 +79,10 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
         self.isPlaying = true
 
         configureAudioSession()
+        startSilentKeepAliveIfNeeded()
         AmbientNoisePlayer.shared.startIfEnabled()
         updateNowPlaying()
+        schedulePrefetchWindow(around: 0)
         speakCurrentSegment()
     }
 
@@ -71,7 +91,10 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
             pause()
         } else if !segments.isEmpty {
             isPlaying = true
+            configureAudioSession()
+            startSilentKeepAliveIfNeeded()
             AmbientNoisePlayer.shared.startIfEnabled()
+            schedulePrefetchWindow(around: currentSegmentIndex)
             speakCurrentSegment()
             updateNowPlaying()
         }
@@ -79,36 +102,83 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
 
     func pause() {
         isPlaying = false
+        isSynthesizing = false
         playTask?.cancel()
         playTask = nil
         audioPlayer?.stop()
         audioPlayer = nil
         synthesizer.stopSpeaking(at: .immediate)
+        stopSilentKeepAlive()
+        endBackgroundAssertion()
         AmbientNoisePlayer.shared.stop()
         updateNowPlaying()
     }
 
-    func stop() {
+    func stop(clearCallbacks: Bool = false) {
+        generation &+= 1
         pause()
+        cancelAllPrefetches()
         sleepTimerTask?.cancel()
         sleepTimerTask = nil
         sleepMinutesRemaining = nil
         segments = []
         currentSegmentIndex = 0
+        if clearCallbacks {
+            onRequestNextChapter = nil
+        }
     }
 
     func nextSegment() {
-        guard currentSegmentIndex + 1 < segments.count else {
+        if currentSegmentIndex + 1 < segments.count {
+            currentSegmentIndex += 1
+            pruneOldPrefetches(before: currentSegmentIndex)
+            if isPlaying {
+                schedulePrefetchWindow(around: currentSegmentIndex)
+                speakCurrentSegment()
+            }
+            updateNowPlaying()
+            return
+        }
+
+        // 章末自动连播下一章（保持音频保活，锁屏也能无缝切章）
+        guard isPlaying, let nextLoader = onRequestNextChapter else {
             stop()
             return
         }
-        currentSegmentIndex += 1
-        if isPlaying { speakCurrentSegment() }
+        beginBackgroundAssertion()
+        let gen = generation
+        playTask?.cancel()
+        playTask = Task { [weak self] in
+            guard let self else { return }
+            if let next = await nextLoader(),
+               !Task.isCancelled,
+               self.generation == gen,
+               self.isPlaying {
+                let nextSegments = Self.buildSpeakableSegments(from: next.body, maxChars: self.maxSegmentChars)
+                if !nextSegments.isEmpty {
+                    self.cancelAllPrefetches()
+                    self.currentChapterTitle = next.title
+                    self.segments = nextSegments
+                    self.currentSegmentIndex = 0
+                    self.updateNowPlaying()
+                    self.schedulePrefetchWindow(around: 0)
+                    self.speakCurrentSegment()
+                    return
+                }
+            }
+            if self.generation == gen {
+                self.stop()
+            }
+        }
     }
 
     func previousSegment() {
         currentSegmentIndex = max(0, currentSegmentIndex - 1)
-        if isPlaying { speakCurrentSegment() }
+        if isPlaying {
+            schedulePrefetchWindow(around: currentSegmentIndex)
+            speakCurrentSegment()
+        }
+        updateNowPlaying()
     }
 
     func setSleepTimer(minutes: Int?) {
@@ -154,71 +224,341 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
         player.play()
     }
 
-    // MARK: - Playback Pipeline
+    // MARK: - 智能短句切分（防止超长段导致远端 TTS 超时）
+
+    static func buildSpeakableSegments(from text: String, maxChars: Int = 160) -> [PureReadDialogueSegment] {
+        let rawSegments = PureReadDialogueSplitter.split(text: text)
+        var result: [PureReadDialogueSegment] = []
+        var nextID = 0
+        let sentenceDelims = CharacterSet(charactersIn: "。！？；!?;…")
+
+        for seg in rawSegments {
+            let trimmed = seg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            // 过滤纯标点/不可朗读符号段
+            let hasReadable = trimmed.unicodeScalars.contains {
+                CharacterSet.alphanumerics.contains($0) || ($0.value >= 0x4E00 && $0.value <= 0x9FFF)
+            }
+            guard hasReadable else { continue }
+
+            if trimmed.count <= maxChars {
+                result.append(PureReadDialogueSegment(
+                    id: nextID,
+                    text: trimmed,
+                    isDialogue: seg.isDialogue,
+                    inferredSpeaker: seg.inferredSpeaker
+                ))
+                nextID += 1
+            } else {
+                var current = ""
+                for ch in trimmed {
+                    current.append(ch)
+                    let isDelim = ch.unicodeScalars.allSatisfy { sentenceDelims.contains($0) }
+                    if current.count >= maxChars || (current.count >= maxChars / 2 && isDelim) {
+                        let piece = current.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !piece.isEmpty {
+                            result.append(PureReadDialogueSegment(
+                                id: nextID,
+                                text: piece,
+                                isDialogue: seg.isDialogue,
+                                inferredSpeaker: seg.inferredSpeaker
+                            ))
+                            nextID += 1
+                        }
+                        current = ""
+                    }
+                }
+                let tail = current.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !tail.isEmpty {
+                    result.append(PureReadDialogueSegment(
+                        id: nextID,
+                        text: tail,
+                        isDialogue: seg.isDialogue,
+                        inferredSpeaker: seg.inferredSpeaker
+                    ))
+                    nextID += 1
+                }
+            }
+        }
+        return result
+    }
+
+    // MARK: - 滑窗预取缓冲队列
+
+    private func schedulePrefetchWindow(around index: Int) {
+        guard let engine = activeEngine else { return }
+        let apiKey = activeAPIKey
+        let rate = speechRate
+        let service = httpTTS
+        let gen = generation
+
+        let upper = min(segments.count - 1, index + prefetchWindow)
+        guard index <= upper else { return }
+        for targetIdx in index...upper {
+            if prefetchCache[targetIdx] != nil || prefetchTasks[targetIdx] != nil { continue }
+            let text = segments[targetIdx].text
+            prefetchTasks[targetIdx] = Task { [weak self] in
+                let data = await Self.synthesizeWithRetry(
+                    service: service,
+                    engine: engine,
+                    text: text,
+                    rate: rate,
+                    apiKey: apiKey
+                )
+                await MainActor.run {
+                    guard let self, self.generation == gen else { return }
+                    self.prefetchTasks.removeValue(forKey: targetIdx)
+                    if let data {
+                        self.prefetchCache[targetIdx] = data
+                        self.prefetchedCount = self.prefetchCache.count
+                    }
+                }
+                return data
+            }
+        }
+    }
+
+    private func pruneOldPrefetches(before index: Int) {
+        for key in Array(prefetchCache.keys) where key < index {
+            prefetchCache.removeValue(forKey: key)
+        }
+        for (key, task) in prefetchTasks where key < index {
+            task.cancel()
+            prefetchTasks.removeValue(forKey: key)
+        }
+        prefetchedCount = prefetchCache.count
+    }
+
+    private func cancelAllPrefetches() {
+        for task in prefetchTasks.values { task.cancel() }
+        prefetchTasks.removeAll()
+        prefetchCache.removeAll()
+        prefetchedCount = 0
+    }
+
+    private nonisolated static func synthesizeWithRetry(
+        service: PureReadHttpTTSService,
+        engine: PureReadTTSEngineConfig,
+        text: String,
+        rate: Double,
+        apiKey: String?
+    ) async -> Data? {
+        for attempt in 0..<3 {
+            if Task.isCancelled { return nil }
+            do {
+                return try await service.synthesize(
+                    config: engine,
+                    text: text,
+                    speechRate: rate,
+                    voiceOverride: engine.voiceID,
+                    apiKey: apiKey
+                )
+            } catch {
+                if attempt < 2 {
+                    let delayNs = UInt64((attempt == 0 ? 0.35 : 0.9) * 1_000_000_000)
+                    try? await Task.sleep(nanoseconds: delayNs)
+                } else {
+                    PureReadDiagnostics.shared.record(.warning, category: "TTS", message: "单段在线合成重试 3 次失败，已自动降级：\(error.localizedDescription)")
+                }
+            }
+        }
+        return nil
+    }
+
+    // MARK: - 播放管线（优先读预取缓存，单段失败降级离线读该句不断流）
 
     private func speakCurrentSegment() {
         guard isPlaying, segments.indices.contains(currentSegmentIndex) else {
             stop()
             return
         }
-        let seg = segments[currentSegmentIndex]
+        let idx = currentSegmentIndex
+        let seg = segments[idx]
+        let gen = generation
         playTask?.cancel()
         audioPlayer?.stop()
         synthesizer.stopSpeaking(at: .immediate)
+        updateNowPlaying()
 
         if let engine = activeEngine {
+            // 1. 预取命中 -> 0ms 无缝立刻播放
+            if let cached = prefetchCache.removeValue(forKey: idx) {
+                prefetchedCount = prefetchCache.count
+                playDecodedAudio(cached, fallbackSegment: seg)
+                schedulePrefetchWindow(around: idx + 1)
+                return
+            }
+
+            // 2. 预取进行中或未命中 -> 保活等待，失败自动降级系统语音读该句（不断整本！）
+            isSynthesizing = true
+            beginBackgroundAssertion()
+            let existingTask = prefetchTasks[idx]
+            let service = httpTTS
             let apiKey = activeAPIKey
             let rate = speechRate
-            let service = httpTTS
-            isSynthesizing = true
+
             playTask = Task { [weak self] in
                 guard let self else { return }
-                do {
-                    let data = try await service.synthesize(
-                        config: engine,
+                let data: Data?
+                if let existingTask {
+                    data = await existingTask.value
+                } else {
+                    data = await Self.synthesizeWithRetry(
+                        service: service,
+                        engine: engine,
                         text: seg.text,
-                        speechRate: rate,
-                        voiceOverride: engine.voiceID,
+                        rate: rate,
                         apiKey: apiKey
                     )
-                    guard !Task.isCancelled, self.isPlaying else { return }
-                    let player = try AVAudioPlayer(data: data)
-                    player.delegate = self
-                    player.enableRate = true
-                    player.prepareToPlay()
-                    self.isSynthesizing = false
-                    self.audioPlayer = player
-                    self.lastError = nil
-                    player.play()
-                } catch {
-                    guard !Task.isCancelled else { return }
-                    self.isSynthesizing = false
-                    self.lastError = error.localizedDescription
-                    PureReadDiagnostics.shared.record(.warning, category: "TTS", message: error.localizedDescription)
-                    // 在线引擎失败时明确提示简短原因并暂停，不默默伪装成功
-                    self.pause()
-                    Toast.show(error.localizedDescription, kind: .warning)
+                }
+                guard !Task.isCancelled, self.generation == gen, self.isPlaying else { return }
+                self.isSynthesizing = false
+                self.endBackgroundAssertion()
+                if let data {
+                    self.prefetchCache.removeValue(forKey: idx)
+                    self.prefetchedCount = self.prefetchCache.count
+                    self.playDecodedAudio(data, fallbackSegment: seg)
+                    self.schedulePrefetchWindow(around: idx + 1)
+                } else {
+                    self.lastError = "当前段在线语音超时，已临时由系统语音无缝续读"
+                    self.speakWithSystemVoice(seg)
+                    self.schedulePrefetchWindow(around: idx + 1)
                 }
             }
         } else {
-            let utterance = AVSpeechUtterance(string: seg.text)
-            utterance.voice = AVSpeechSynthesisVoice(language: "zh-CN")
-            let mappedRate = Float(AVSpeechUtteranceDefaultSpeechRate) * Float(speechRate)
-            utterance.rate = min(max(mappedRate, AVSpeechUtteranceMinimumSpeechRate), AVSpeechUtteranceMaximumSpeechRate)
-            if enableDialoguePitch && seg.isDialogue {
-                // 对白段落根据说话人哈希微调音高，增强多角色听感区分
-                let hash = abs((seg.inferredSpeaker ?? seg.text).hashValue % 5)
-                let pitches: [Float] = [0.92, 1.06, 0.96, 1.12, 1.04]
-                utterance.pitchMultiplier = pitches[hash]
-            }
-            synthesizer.speak(utterance)
+            speakWithSystemVoice(seg)
         }
     }
 
+    private func playDecodedAudio(_ data: Data, fallbackSegment: PureReadDialogueSegment) {
+        do {
+            let player = try AVAudioPlayer(data: data)
+            player.delegate = self
+            player.enableRate = true
+            player.prepareToPlay()
+            guard player.duration > 0.04 else {
+                speakWithSystemVoice(fallbackSegment)
+                return
+            }
+            self.audioPlayer = player
+            self.lastError = nil
+            player.play()
+        } catch {
+            PureReadDiagnostics.shared.record(.warning, category: "TTS", message: "音频解码失败，单句降级系统语音：\(error.localizedDescription)")
+            speakWithSystemVoice(fallbackSegment)
+        }
+    }
+
+    private func speakWithSystemVoice(_ seg: PureReadDialogueSegment) {
+        let utterance = AVSpeechUtterance(string: seg.text)
+        utterance.voice = AVSpeechSynthesisVoice(language: "zh-CN")
+        let mappedRate = Float(AVSpeechUtteranceDefaultSpeechRate) * Float(speechRate)
+        utterance.rate = min(max(mappedRate, AVSpeechUtteranceMinimumSpeechRate), AVSpeechUtteranceMaximumSpeechRate)
+        if enableDialoguePitch && seg.isDialogue {
+            let hash = abs((seg.inferredSpeaker ?? seg.text).hashValue % 5)
+            let pitches: [Float] = [0.92, 1.06, 0.96, 1.12, 1.04]
+            utterance.pitchMultiplier = pitches[hash]
+        }
+        synthesizer.speak(utterance)
+    }
+
+    // MARK: - 音频会话独占 + 锁屏静音保活 + 中断/耳机路由恢复
+
     private func configureAudioSession() {
         let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .spokenAudio, options: [.mixWithOthers])
+        // 严禁设置 .mixWithOthers，保证独占锁屏 NowPlaying 控制权与后台保活优先级
+        try? session.setCategory(
+            .playback,
+            mode: .spokenAudio,
+            options: [.allowBluetooth, .allowBluetoothA2DP]
+        )
         try? session.setActive(true)
+    }
+
+    /// 播放全零静音循环帧，防止切段网络等待的 1~3 秒空窗期内被 iOS 挂起进程。
+    private func startSilentKeepAliveIfNeeded() {
+        if let engine = keepAliveEngine, engine.isRunning { return }
+        let engine = AVAudioEngine()
+        let playerNode = AVAudioPlayerNode()
+        guard let format = AVAudioFormat(standardFormatWithSampleRate: 22050, channels: 1),
+              let silentBuf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 22050) else { return }
+        silentBuf.frameLength = 22050
+        engine.attach(playerNode)
+        engine.connect(playerNode, to: engine.mainMixerNode, format: format)
+        engine.mainMixerNode.outputVolume = 0.0001
+        do {
+            try engine.start()
+            playerNode.scheduleBuffer(silentBuf, at: nil, options: .loops)
+            playerNode.play()
+            keepAliveEngine = engine
+            keepAliveNode = playerNode
+        } catch {
+            keepAliveEngine = nil
+            keepAliveNode = nil
+        }
+    }
+
+    private func stopSilentKeepAlive() {
+        keepAliveNode?.stop()
+        keepAliveEngine?.stop()
+        keepAliveNode = nil
+        keepAliveEngine = nil
+    }
+
+    private func beginBackgroundAssertion() {
+        guard backgroundTaskID == .invalid else { return }
+        backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "PureReadTTSBuffer") { [weak self] in
+            Task { @MainActor in self?.endBackgroundAssertion() }
+        }
+    }
+
+    private func endBackgroundAssertion() {
+        guard backgroundTaskID != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundTaskID)
+        backgroundTaskID = .invalid
+    }
+
+    private func installAudioSessionObservers() {
+        NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            guard let info = notification.userInfo,
+                  let rawType = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: rawType) else { return }
+            let rawOptions = info[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+            let options = AVAudioSession.InterruptionOptions(rawValue: rawOptions)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                switch type {
+                case .began:
+                    self.wasPlayingBeforeInterruption = self.isPlaying
+                    if self.isPlaying { self.pause() }
+                case .ended:
+                    if self.wasPlayingBeforeInterruption && options.contains(.shouldResume) {
+                        self.wasPlayingBeforeInterruption = false
+                        self.togglePlayPause()
+                    }
+                @unknown default:
+                    break
+                }
+            }
+        }
+
+        NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            guard let info = notification.userInfo,
+                  let rawReason = info[AVAudioSessionRouteChangeReasonKey] as? UInt,
+                  let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason) else { return }
+            if reason == .oldDeviceUnavailable {
+                Task { @MainActor [weak self] in
+                    if self?.isPlaying == true { self?.pause() }
+                }
+            }
+        }
     }
 
     private func updateNowPlaying() {
@@ -242,6 +582,10 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
         }
         center.pauseCommand.addTarget { [weak self] _ in
             Task { @MainActor in self?.pause() }
+            return .success
+        }
+        center.togglePlayPauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.togglePlayPause() }
             return .success
         }
         center.nextTrackCommand.addTarget { [weak self] _ in

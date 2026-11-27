@@ -105,6 +105,8 @@ final class PureReadAppContainer: ObservableObject {
     let highlightStore: PureReadHighlightStore
     let ttsConfigStore: PureReadTTSConfigStore
     let aiService: PureReadAIService
+    let aiJobManager: PureReadAIJobManager
+    let webSearchService: PureReadWebSearchService
     let statsStore: PureReadReadingStatsStore
     let syncCoordinator: PureReadSyncCoordinator
     var audioController: PureReadAudioPlaybackController
@@ -114,6 +116,8 @@ final class PureReadAppContainer: ObservableObject {
     @Published var replaceRules: [PureReadReplaceRule] = []
     @Published var ttsEngines: [PureReadTTSEngineConfig] = []
     @Published var downloadSnapshots: [String: PureReadDownloadTaskSnapshot] = [:]
+    @Published var aiJobSnapshots: [String: PureReadAIAnalysisJobSnapshot] = [:]
+    @Published var aiWikiRevision: Int = 0
 
     var defaultTTSEngine: PureReadTTSEngineConfig? {
         ttsEngines.first(where: \.isDefault) ?? ttsEngines.first
@@ -152,6 +156,8 @@ final class PureReadAppContainer: ObservableObject {
         let highlights = PureReadHighlightStore(kvStore: store.kv)
         let ttsStore = PureReadTTSConfigStore(kvStore: store.kv)
         let ai = PureReadAIService(kvStore: store.kv)
+        let aiJobs = PureReadAIJobManager(aiService: ai)
+        let webSearch = PureReadWebSearchService()
         let stats = PureReadReadingStatsStore(kvStore: store.kv)
         let sync = PureReadSyncCoordinator(kvStore: store.kv)
         let audio = PureReadAudioPlaybackController()
@@ -168,6 +174,8 @@ final class PureReadAppContainer: ObservableObject {
         self.highlightStore = highlights
         self.ttsConfigStore = ttsStore
         self.aiService = ai
+        self.aiJobManager = aiJobs
+        self.webSearchService = webSearch
         self.statsStore = stats
         self.syncCoordinator = sync
         self.audioController = audio
@@ -177,6 +185,16 @@ final class PureReadAppContainer: ObservableObject {
             await downloads.addListener { [weak self] snapshot in
                 Task { @MainActor in
                     self?.downloadSnapshots[snapshot.bookUrl] = snapshot
+                }
+            }
+            await aiJobs.addSnapshotListener { [weak self] snapshot in
+                Task { @MainActor in
+                    self?.aiJobSnapshots[snapshot.bookUrl] = snapshot
+                }
+            }
+            await aiJobs.addWikiListener { [weak self] _ in
+                Task { @MainActor in
+                    self?.aiWikiRevision &+= 1
                 }
             }
             await self.reloadAll()
@@ -203,6 +221,49 @@ final class PureReadAppContainer: ObservableObject {
     func deleteTTSEngine(_ engine: PureReadTTSEngineConfig) async {
         try? await ttsConfigStore.deleteEngine(id: engine.id)
         await reloadAll()
+    }
+
+    func loadCachedOrLocalChapterBody(book: PureReadBook, chapterIndex: Int) async -> String? {
+        if let cached = await chapterCacheStore.readChapter(bookUrl: book.bookUrl, chapterIndex: chapterIndex) {
+            return cached
+        }
+        if book.isLocal {
+            return await localBookStore.loadChapterContent(bookUrl: book.bookUrl, chapterIndex: chapterIndex)
+        }
+        return nil
+    }
+
+    func startBackgroundBookAnalysis(
+        book: PureReadBook,
+        chapters: [PureReadChapter],
+        targetIndices: [Int]
+    ) async {
+        let matchingSource = sources.first(where: { $0.bookSourceUrl == book.origin })
+        let cache = chapterCacheStore
+        let localStore = localBookStore
+        let service = sourceService
+        let chapterMap = Dictionary(uniqueKeysWithValues: chapters.map { ($0.index, $0) })
+
+        _ = await aiJobManager.startOrResumeAnalysis(
+            bookUrl: book.bookUrl,
+            bookTitle: book.name,
+            chapterIndices: targetIndices
+        ) { idx in
+            guard let chapter = chapterMap[idx] else { return nil }
+            if let cached = await cache.readChapter(bookUrl: book.bookUrl, chapterIndex: idx) {
+                return (chapter.title, cached)
+            }
+            if book.isLocal, let local = await localStore.loadChapterContent(bookUrl: book.bookUrl, chapterIndex: idx) {
+                return (chapter.title, local)
+            }
+            if let source = matchingSource,
+               let fetched = try? await service.fetchChapterContent(chapter: chapter, book: book, source: source),
+               !fetched.isEmpty {
+                try? await cache.saveTemporaryCache(bookUrl: book.bookUrl, chapterIndex: idx, content: fetched)
+                return (chapter.title, fetched)
+            }
+            return nil
+        }
     }
 
     func buildBackupPayload() async -> PureReadBackupPayload {
