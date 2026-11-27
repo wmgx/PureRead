@@ -34,9 +34,19 @@ struct PureReadSettingsView: View {
 
                 Section("阅读工具与知识管理") {
                     NavigationLink {
+                        PureReadStatisticsView()
+                    } label: {
+                        Label("阅读统计 2.5（热力图 · 趋势 · 排行）", systemImage: "chart.bar.xaxis")
+                    }
+                    NavigationLink {
                         PureReadKnowledgeHubView()
                     } label: {
                         Label("知识库（划线 · 批注 · 金句卡片）", systemImage: "highlighter")
+                    }
+                    NavigationLink {
+                        PureReadAISettingsAndUsageView()
+                    } label: {
+                        Label("AI 3.0 伴读配置与 Token 账本", systemImage: "sparkles")
                     }
                     NavigationLink {
                         PureReadTTSSettingsView()

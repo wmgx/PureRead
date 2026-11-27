@@ -129,6 +129,9 @@ struct PureReadReaderView: View {
     @State private var showTapZoneEditor = false
     @State private var showKnowledgeHub = false
     @State private var showAudioSheet = false
+    @State private var showAICompanion = false
+    @State private var aiExcerptDraft: String? = nil
+    @State private var sessionStartedAt: Date = Date()
     @State private var settingsTab: ReaderSettingsTab = .text
 
     // 目录搜索、排序、独立阅读/离线状态筛选
@@ -234,6 +237,7 @@ struct PureReadReaderView: View {
         }
         .statusBar(hidden: !showChrome && !showTOCDrawer)
         .task {
+            sessionStartedAt = Date()
             savedSystemBrightness = UIScreen.main.brightness
             applyBrightnessIfNeeded()
             volumeKeyController.onTurnPage = { delta in
@@ -254,6 +258,18 @@ struct PureReadReaderView: View {
         .onChange(of: paragraphSpacing) { _ in repaginate() }
         .onChange(of: horizontalPadding) { _ in repaginate() }
         .onDisappear {
+            let elapsed = Int(Date().timeIntervalSince(sessionStartedAt))
+            if elapsed >= 5 {
+                let session = PureReadReadingSession(
+                    bookUrl: book.bookUrl,
+                    bookTitle: book.name,
+                    startedAt: sessionStartedAt,
+                    durationSeconds: elapsed,
+                    wordsRead: chapterBody.count
+                )
+                let stats = container.statsStore
+                Task { await stats.recordSession(session) }
+            }
             speechHelper.stop()
             volumeKeyController.update(enabled: false, suspended: true, invertDirection: volumeKeyInvert)
             if let original = savedSystemBrightness {
@@ -274,6 +290,16 @@ struct PureReadReaderView: View {
         }
         .sheet(isPresented: $showHighlightSheet) {
             highlightSheet
+        }
+        .sheet(isPresented: $showAICompanion) {
+            PureReadAICompanionSheet(
+                book: book,
+                chapterTitle: currentChapter?.title ?? book.name,
+                chapterIndex: currentIndex,
+                chapterBody: chapterBody,
+                initialExcerpt: aiExcerptDraft
+            )
+            .environmentObject(container)
         }
         .sheet(isPresented: $showAudioSheet) {
             PureReadImmersiveAudioSheet(
@@ -509,6 +535,12 @@ struct PureReadReaderView: View {
                     Label("添加净化规则", systemImage: "wand.and.stars")
                 }
                 Button {
+                    aiExcerptDraft = paragraph
+                    showAICompanion = true
+                } label: {
+                    Label("AI 精解这段", systemImage: "sparkles")
+                }
+                Button {
                     selectedParagraph = paragraph
                     highlightDraftNote = ""
                     highlightDraftColor = .amber
@@ -538,6 +570,12 @@ struct PureReadReaderView: View {
                         .lineLimit(1)
                 }
                 Spacer()
+                Button {
+                    aiExcerptDraft = nil
+                    showAICompanion = true
+                } label: {
+                    Image(systemName: "sparkles")
+                }
                 Button { showKnowledgeHub = true } label: {
                     Image(systemName: "highlighter")
                 }

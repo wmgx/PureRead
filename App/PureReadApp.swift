@@ -9,6 +9,7 @@ import PureReadLibrary
 import PureReadRuleEngine
 import PureReadLocalBook
 import PureReadTTS
+import PureReadAI
 
 /// 本地书籍章节持久化目录与全格式导入器（TXT / MD / EPUB / PDF / CBZ 漫画 / MOBI / DOCX）。
 public actor PureReadLocalBookStore {
@@ -102,6 +103,8 @@ final class PureReadAppContainer: ObservableObject {
     let downloadManager: PureReadDownloadManager
     let highlightStore: PureReadHighlightStore
     let ttsConfigStore: PureReadTTSConfigStore
+    let aiService: PureReadAIService
+    let statsStore: PureReadReadingStatsStore
     var audioController: PureReadAudioPlaybackController
 
     @Published var books: [PureReadBook] = []
@@ -146,6 +149,8 @@ final class PureReadAppContainer: ObservableObject {
         let downloads = PureReadDownloadManager(cacheStore: chapterCache)
         let highlights = PureReadHighlightStore(kvStore: store.kv)
         let ttsStore = PureReadTTSConfigStore(kvStore: store.kv)
+        let ai = PureReadAIService(kvStore: store.kv)
+        let stats = PureReadReadingStatsStore(kvStore: store.kv)
         let audio = PureReadAudioPlaybackController()
 
         self.libraryStore = store
@@ -159,6 +164,8 @@ final class PureReadAppContainer: ObservableObject {
         self.downloadManager = downloads
         self.highlightStore = highlights
         self.ttsConfigStore = ttsStore
+        self.aiService = ai
+        self.statsStore = stats
         self.audioController = audio
 
         Task { [weak self] in

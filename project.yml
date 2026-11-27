@@ -50,6 +50,8 @@ targets:
         product: PureReadLocalBook
       - package: PureReadCore
         product: PureReadTTS
+      - package: PureReadCore
+        product: PureReadAI
 
 schemes:
   PureRead:
