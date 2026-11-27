@@ -75,4 +75,28 @@ final class PureReadSyncTests: XCTestCase {
         XCTAssertEqual(map["b1"]?.chapterIndex, 8)
         XCTAssertEqual(map["b2"]?.chapterIndex, 10)
     }
+
+    func testBackupSanitizesSensitiveTTSHeaders() throws {
+        let tts = PureReadTTSEngineConfig(
+            id: 99,
+            name: "测试语音",
+            urlTemplate: "https://tts.wmgx.top",
+            headerJSON: #"{"Authorization":"Bearer secret-token-123","X-API-Key":"abc12345","Accept":"audio/mpeg"}"#,
+            voiceID: "xiaoxiao"
+        )
+        let payload = PureReadBackupPayload(
+            books: [],
+            sources: [],
+            replaceRules: [],
+            ttsEngines: [tts],
+            highlights: [],
+            readingSessions: []
+        )
+        let zip = try PureReadBackupArchiver.exportZIP(payload: payload)
+        let restored = try PureReadBackupArchiver.importZIP(zip)
+        let header = restored.ttsEngines.first?.headerJSON ?? ""
+        XCTAssertFalse(header.contains("secret-token-123"))
+        XCTAssertFalse(header.contains("abc12345"))
+        XCTAssertTrue(header.contains("Accept"))
+    }
 }

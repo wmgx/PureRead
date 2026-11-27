@@ -1,4 +1,5 @@
 import Foundation
+import PureReadFoundation
 import PureReadModels
 import PureReadStorage
 
@@ -48,14 +49,21 @@ public actor PureReadSyncCoordinator {
 
     public func loadWebDAVAccount() async -> WebDAVAccount {
         guard let data = try? await kvStore.readValue(forKey: "webdav_account", namespace: namespace),
-              let account = try? decoder.decode(WebDAVAccount.self, from: data) else {
+              var account = try? decoder.decode(WebDAVAccount.self, from: data) else {
             return WebDAVAccount(url: "", username: "", password: "", subDirectory: "pureread")
+        }
+        if let keychainPass = PureReadKeychainStore.shared.loadSecret(namespace: "webdav", account: "primary") {
+            account.password = keychainPass
         }
         return account
     }
 
     public func saveWebDAVAccount(_ account: WebDAVAccount) async throws {
-        let data = try encoder.encode(account)
+        // 密码统一存入系统 Keychain，不向 SQLite 明文落盘
+        PureReadKeychainStore.shared.saveSecret(account.password, namespace: "webdav", account: "primary")
+        var sanitized = account
+        sanitized.password = ""
+        let data = try encoder.encode(sanitized)
         try await kvStore.writeValue(data, forKey: "webdav_account", namespace: namespace)
     }
 

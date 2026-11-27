@@ -494,6 +494,11 @@ private final class MultistatusXMLParserDelegate: NSObject, XMLParserDelegate {
     private var inResourceType = false
     private var elementStack: [String] = []
     private var textBuffer = ""
+    private var elementCount = 0
+
+    private static let maxDepth = 64
+    private static let maxElements = 20_000
+    private static let maxTextBufferChars = 262_144
 
     private static func localName(of elementName: String) -> String {
         if let colon = elementName.lastIndex(of: ":") {
@@ -504,11 +509,47 @@ private final class MultistatusXMLParserDelegate: NSObject, XMLParserDelegate {
 
     func parser(
         _ parser: XMLParser,
+        foundInternalEntityDeclarationWithName name: String,
+        value: String?
+    ) {
+        encounteredError = true
+        parser.abortParsing()
+    }
+
+    func parser(
+        _ parser: XMLParser,
+        foundExternalEntityDeclarationWithName name: String,
+        publicID: String?,
+        systemID: String?
+    ) {
+        encounteredError = true
+        parser.abortParsing()
+    }
+
+    func parser(
+        _ parser: XMLParser,
+        foundUnparsedEntityDeclarationWithName name: String,
+        publicID: String?,
+        systemID: String?,
+        notationName: String?
+    ) {
+        encounteredError = true
+        parser.abortParsing()
+    }
+
+    func parser(
+        _ parser: XMLParser,
         didStartElement elementName: String,
         namespaceURI: String?,
         qualifiedName qName: String?,
         attributes attributeDict: [String: String] = [:]
     ) {
+        elementCount += 1
+        if elementStack.count >= Self.maxDepth || elementCount > Self.maxElements {
+            encounteredError = true
+            parser.abortParsing()
+            return
+        }
         let name = Self.localName(of: elementName)
         elementStack.append(name)
         textBuffer = ""
@@ -530,6 +571,11 @@ private final class MultistatusXMLParserDelegate: NSObject, XMLParserDelegate {
     }
 
     func parser(_ parser: XMLParser, foundCharacters string: String) {
+        if textBuffer.count + string.count > Self.maxTextBufferChars {
+            encounteredError = true
+            parser.abortParsing()
+            return
+        }
         textBuffer.append(string)
     }
 

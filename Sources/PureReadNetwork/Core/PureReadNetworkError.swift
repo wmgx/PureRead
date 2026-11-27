@@ -1,8 +1,9 @@
 import Foundation
 
-/// PureRead 独立网络层错误定义（零上游依赖）。
+/// PureRead 独立网络层错误定义。
 public enum PureReadNetworkError: Error, LocalizedError, Sendable {
     case invalidURL(String)
+    case blockedDestination(String)
     case nonHTTPResponse
     case httpStatus(statusCode: Int, url: URL, snippet: String)
     case tooManyRedirects(maxRedirects: Int)
@@ -15,6 +16,8 @@ public enum PureReadNetworkError: Error, LocalizedError, Sendable {
         switch self {
         case .invalidURL(let raw):
             return "无效的请求地址：\(raw)"
+        case .blockedDestination(let host):
+            return "已拦截受限网络目标（回环/链路本地地址）：\(host)"
         case .nonHTTPResponse:
             return "服务端未返回有效的 HTTP 响应"
         case .httpStatus(let code, let url, _):

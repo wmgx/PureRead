@@ -484,12 +484,22 @@ final class WiFiTransferServer: @unchecked Sendable {
 
     let preferredPort: UInt16
     let stagingDirectory: URL
-    let accessToken: String?
+    private let tokenLock = NSLock()
+    private var _accessToken: String?
+    private var consecutiveAuthFailures: Int = 0
+    private var authLockedUntil: Date?
     let allowLoopbackWithoutToken: Bool
+
+    var accessToken: String? {
+        tokenLock.lock()
+        defer { tokenLock.unlock() }
+        return _accessToken
+    }
 
     private let callbackLock = NSLock()
     private var _onStateChange: (@Sendable (WiFiTransferServerState) -> Void)?
     private var _onReceivedFile: (@Sendable (URL, WiFiTransferFileKind) async -> WiFiTransferImportOutcome)?
+    private var _onTokenRotated: (@Sendable (String) -> Void)?
 
     var onStateChange: (@Sendable (WiFiTransferServerState) -> Void)? {
         get { callbackLock.lock(); defer { callbackLock.unlock() }; return _onStateChange }
@@ -501,12 +511,18 @@ final class WiFiTransferServer: @unchecked Sendable {
         set { callbackLock.lock(); defer { callbackLock.unlock() }; _onReceivedFile = newValue }
     }
 
+    var onTokenRotated: (@Sendable (String) -> Void)? {
+        get { callbackLock.lock(); defer { callbackLock.unlock() }; return _onTokenRotated }
+        set { callbackLock.lock(); defer { callbackLock.unlock() }; _onTokenRotated = newValue }
+    }
+
     private let queue = DispatchQueue(label: "top.wmgx.purereader.wifi-transfer.server")
     private var listener: NWListener?
     private var listenerToken = 0
     private var activeConnections: [ObjectIdentifier: WiFiHTTPConnection] = [:]
     private var isRunning = false
     private var attemptedEphemeralFallback = false
+    private var activeBoundPort: UInt16 = WiFiTransferServer.defaultPort
     private var statusItems: [WiFiTransferStatusItem] = []
 
     static func generatePairingToken() -> String {
@@ -517,15 +533,16 @@ final class WiFiTransferServer: @unchecked Sendable {
         preferredPort: UInt16 = WiFiTransferServer.defaultPort,
         stagingDirectory: URL? = nil,
         accessToken: String? = nil,
-        allowLoopbackWithoutToken: Bool = true
+        allowLoopbackWithoutToken: Bool = false
     ) {
         self.preferredPort = preferredPort
+        self.activeBoundPort = preferredPort
         self.stagingDirectory = stagingDirectory
             ?? FileManager.default.temporaryDirectory
                 .appendingPathComponent("PureReadWiFiTransfer", isDirectory: true)
                 .appendingPathComponent(UUID().uuidString, isDirectory: true)
         let trimmedToken = accessToken?.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.accessToken = trimmedToken?.isEmpty == false ? trimmedToken : nil
+        self._accessToken = trimmedToken?.isEmpty == false ? trimmedToken : nil
         self.allowLoopbackWithoutToken = allowLoopbackWithoutToken
     }
 
@@ -645,6 +662,7 @@ final class WiFiTransferServer: @unchecked Sendable {
         switch state {
         case .ready:
             let boundPort = currentListener.port?.rawValue ?? preferredPort
+            activeBoundPort = boundPort
             let host = WiFiTransferNetworkAddress.localWiFiIPv4Address() ?? "127.0.0.1"
             emitState(.running(host: host, port: boundPort))
         case .failed(let error):
@@ -698,25 +716,38 @@ final class WiFiTransferServer: @unchecked Sendable {
         return raw == "127.0.0.1" || raw == "::1" || raw == "localhost" || raw.hasPrefix("::ffff:127.")
     }
 
-    private static func isAllowedOrigin(origin: String?, hostHeader: String?) -> Bool {
+    private static func isAllowedOrigin(origin: String?, hostHeader: String?, expectedListeningPort: UInt16? = nil) -> Bool {
+        guard let rawHost = hostHeader?.trimmingCharacters(in: .whitespacesAndNewlines), !rawHost.isEmpty,
+              let parsedHost = URL(string: "http://\(rawHost)"),
+              let expectedHost = parsedHost.host?.lowercased(), !expectedHost.isEmpty else {
+            return false
+        }
+        let hostEffectivePort = parsedHost.port ?? 80
+        if let listeningPort = expectedListeningPort, hostEffectivePort != Int(listeningPort) {
+            return false
+        }
+        // 拒绝外部域名 DNS Rebinding，仅允许局域网 IP / 本机地址
+        let isLocalHost = expectedHost == "localhost"
+            || expectedHost == "127.0.0.1"
+            || expectedHost == "::1"
+            || expectedHost.hasPrefix("192.168.")
+            || expectedHost.hasPrefix("10.")
+            || expectedHost.hasPrefix("172.")
+            || expectedHost.hasSuffix(".local")
+        guard isLocalHost else { return false }
+
         guard let origin = origin?.trimmingCharacters(in: .whitespacesAndNewlines), !origin.isEmpty else {
             return true
         }
         guard origin.lowercased() != "null",
               let originURL = URL(string: origin),
-              let originHost = originURL.host?.lowercased(),
-              let rawHost = hostHeader?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !rawHost.isEmpty else {
+              let originScheme = originURL.scheme?.lowercased(),
+              originScheme == "http" || originScheme == "https",
+              let originHost = originURL.host?.lowercased() else {
             return false
         }
-        let parsedHost = URL(string: "http://\(rawHost)")
-        let expectedHost = parsedHost?.host?.lowercased() ?? rawHost.lowercased()
-        let expectedPort = parsedHost?.port
-        guard originHost == expectedHost else { return false }
-        if let expectedPort, let originPort = originURL.port {
-            return expectedPort == originPort
-        }
-        return true
+        let originEffectivePort = originURL.port ?? (originScheme == "https" ? 443 : 80)
+        return originHost == expectedHost && originEffectivePort == hostEffectivePort
     }
 
     private static func queryParameter(_ name: String, in path: String) -> String? {
@@ -725,17 +756,45 @@ final class WiFiTransferServer: @unchecked Sendable {
     }
 
     private func isAuthorized(_ request: WiFiHTTPRequest) -> Bool {
-        guard let expectedToken = accessToken else { return true }
+        tokenLock.lock()
+        guard let expectedToken = _accessToken else {
+            tokenLock.unlock()
+            return true
+        }
+        let now = Date()
+        if let lockedUntil = authLockedUntil, now < lockedUntil {
+            tokenLock.unlock()
+            return false
+        }
+        tokenLock.unlock()
+
         if allowLoopbackWithoutToken && request.isLoopbackClient {
             return true
         }
-        if let headerToken = request.headers["x-pureread-token"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-           headerToken == expectedToken {
+        let providedHeader = request.headers["x-pureread-token"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let providedQuery = Self.queryParameter("token", in: request.path)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if providedHeader == expectedToken || providedQuery == expectedToken {
+            tokenLock.lock()
+            consecutiveAuthFailures = 0
+            authLockedUntil = nil
+            tokenLock.unlock()
             return true
         }
-        if let queryToken = Self.queryParameter("token", in: request.path)?.trimmingCharacters(in: .whitespacesAndNewlines),
-           queryToken == expectedToken {
-            return true
+
+        // 防爆破：连续 5 次配对码错误后锁定 60 秒并自动轮换新配对码
+        var rotated: String?
+        tokenLock.lock()
+        consecutiveAuthFailures += 1
+        if consecutiveAuthFailures >= 5 {
+            consecutiveAuthFailures = 0
+            authLockedUntil = Date().addingTimeInterval(60)
+            let newToken = Self.generatePairingToken()
+            _accessToken = newToken
+            rotated = newToken
+        }
+        tokenLock.unlock()
+        if let rotated {
+            onTokenRotated?(rotated)
         }
         return false
     }
@@ -747,7 +806,7 @@ final class WiFiTransferServer: @unchecked Sendable {
         let pathOnly = request.path.split(separator: "?", maxSplits: 1).first.map(String.init) ?? request.path
 
         if request.method == "OPTIONS" {
-            guard Self.isAllowedOrigin(origin: request.headers["origin"], hostHeader: request.headers["host"]) else {
+            guard Self.isAllowedOrigin(origin: request.headers["origin"], hostHeader: request.headers["host"], expectedListeningPort: activeBoundPort) else {
                 completion(WiFiHTTPResponse(statusCode: 403, reason: "Forbidden", contentType: "application/json; charset=utf-8", body: Self.jsonError("拒绝跨站请求")))
                 return
             }
@@ -767,7 +826,7 @@ final class WiFiTransferServer: @unchecked Sendable {
         }
 
         if request.method == "GET", pathOnly == "/status" {
-            guard Self.isAllowedOrigin(origin: request.headers["origin"], hostHeader: request.headers["host"]) else {
+            guard Self.isAllowedOrigin(origin: request.headers["origin"], hostHeader: request.headers["host"], expectedListeningPort: activeBoundPort) else {
                 completion(WiFiHTTPResponse(statusCode: 403, reason: "Forbidden", contentType: "application/json; charset=utf-8", body: Self.jsonError("拒绝跨站访问")))
                 return
             }
@@ -783,7 +842,7 @@ final class WiFiTransferServer: @unchecked Sendable {
         }
 
         if request.method == "POST", pathOnly == "/upload" {
-            guard Self.isAllowedOrigin(origin: request.headers["origin"], hostHeader: request.headers["host"]) else {
+            guard Self.isAllowedOrigin(origin: request.headers["origin"], hostHeader: request.headers["host"], expectedListeningPort: activeBoundPort) else {
                 if let bodyURL = request.bodyFileURL { try? FileManager.default.removeItem(at: bodyURL) }
                 completion(WiFiHTTPResponse(statusCode: 403, reason: "Forbidden", contentType: "application/json; charset=utf-8", body: Self.jsonError("拒绝跨站上传请求")))
                 return

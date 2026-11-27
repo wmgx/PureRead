@@ -12,17 +12,20 @@ public final class PureReadURLSessionTransport: NSObject, PureReadStreamingHTTPT
         public var timeoutSeconds: TimeInterval
         public var maxRedirects: Int
         public var allowInsecureTLS: Bool
+        public var blockLoopbackAndLinkLocal: Bool
         public var defaultUserAgent: String?
 
         public init(
             timeoutSeconds: TimeInterval = 30,
             maxRedirects: Int = 10,
             allowInsecureTLS: Bool = false,
+            blockLoopbackAndLinkLocal: Bool = true,
             defaultUserAgent: String? = nil
         ) {
             self.timeoutSeconds = max(1, timeoutSeconds)
-            self.maxRedirects = max(0, maxRedirects)
+            self.maxRedirects = min(max(0, maxRedirects), 10)
             self.allowInsecureTLS = allowInsecureTLS
+            self.blockLoopbackAndLinkLocal = blockLoopbackAndLinkLocal
             self.defaultUserAgent = defaultUserAgent
         }
     }
@@ -99,6 +102,9 @@ public final class PureReadURLSessionTransport: NSObject, PureReadStreamingHTTPT
 
     private func sendInternal(_ request: PureReadHTTPRequest, redirectsRemaining: Int) async throws -> PureReadHTTPResponse {
         try Task.checkCancellation()
+        if let targetURL = request.urlRequest.url {
+            try validateDestination(targetURL)
+        }
         let urlRequest = prepareURLRequest(request.urlRequest)
         let (data, response) = try await session.data(for: urlRequest)
         guard let http = response as? HTTPURLResponse,
@@ -143,6 +149,28 @@ public final class PureReadURLSessionTransport: NSObject, PureReadStreamingHTTPT
             requestedCharset: request.requestedCharset,
             requestVariables: request.variables
         )
+    }
+
+    /// 校验目标 URL 协议合法性并默认拦截回环与链路本地 SSRF 地址。
+    public static func isLoopbackOrLinkLocalHost(_ host: String) -> Bool {
+        let lower = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]")).lowercased()
+        if lower == "localhost" || lower.hasSuffix(".localhost") || lower == "::1" || lower == "0.0.0.0" || lower == "::" {
+            return true
+        }
+        if lower.hasPrefix("127.") || lower.hasPrefix("169.254.") || lower.hasPrefix("fe80:") || lower.hasPrefix("::ffff:127.") || lower.hasPrefix("::ffff:169.254.") {
+            return true
+        }
+        return false
+    }
+
+    private func validateDestination(_ url: URL) throws {
+        let scheme = url.scheme?.lowercased() ?? ""
+        guard scheme == "http" || scheme == "https" else {
+            throw PureReadNetworkError.invalidURL(url.absoluteString)
+        }
+        if options.blockLoopbackAndLinkLocal, let host = url.host, Self.isLoopbackOrLinkLocalHost(host) {
+            throw PureReadNetworkError.blockedDestination(host)
+        }
     }
 
     private func prepareURLRequest(_ original: URLRequest) -> URLRequest {

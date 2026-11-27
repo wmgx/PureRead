@@ -74,4 +74,25 @@ final class PureReadLocalBookTests: XCTestCase {
         XCTAssertEqual(parsedComic.comicPages.count, 2)
         XCTAssertEqual(parsedComic.chapters.count, 2)
     }
+
+    func testZipArchiveRejectsZipBombAndPathTraversal() throws {
+        let bigZero = Data(repeating: 0, count: 64 * 1024)
+        let zipData = try PureReadZipArchive.createArchive(files: [("bomb.txt", bigZero)], compress: true)
+        let archive = try PureReadZipArchive(data: zipData)
+        XCTAssertThrowsError(try archive.extract(archive.entries[0], maxBytes: 1024)) { err in
+            guard case PureReadZipError.decompressionLimitExceeded = err else {
+                XCTFail("Expected decompressionLimitExceeded, got \(err)")
+                return
+            }
+        }
+
+        let evilZip = try PureReadZipArchive.createArchive(files: [("../evil.txt", Data("x".utf8))], compress: false)
+        let evilArchive = try PureReadZipArchive(data: evilZip)
+        XCTAssertThrowsError(try evilArchive.extract(evilArchive.entries[0])) { err in
+            guard case PureReadZipError.unsafeEntryPath = err else {
+                XCTFail("Expected unsafeEntryPath, got \(err)")
+                return
+            }
+        }
+    }
 }

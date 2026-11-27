@@ -6,7 +6,7 @@ import PureReadFoundation
 import PureReadModels
 #endif
 
-/// JS 规则执行上下文（零上游类型依赖）。
+/// JS 规则执行上下文。
 public struct PureReadJSContext: Sendable {
     public var baseUrl: String
     public var key: String?

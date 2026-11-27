@@ -1,6 +1,6 @@
 import Foundation
 
-/// PureRead 自研零依赖 JSON AST，替代上游 `RuleEngine/JSONValue.swift` 在基础层与业务层的扩散依赖。
+/// PureRead 自研零依赖强类型 JSON AST，供基础层与业务层共用。
 public enum PureJSONValue: Equatable, Hashable, Sendable {
     case null
     case bool(Bool)

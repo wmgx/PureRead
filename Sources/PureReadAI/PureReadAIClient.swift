@@ -1,4 +1,5 @@
 import Foundation
+import PureReadFoundation
 import PureReadStorage
 
 /// AI 伴读预设任务类型。
@@ -136,13 +137,11 @@ public actor PureReadAIService {
     }
 
     public func loadAPIKey() async -> String {
-        guard let data = try? await kvStore.readValue(forKey: "api_key", namespace: namespace) else { return "" }
-        return String(decoding: data, as: UTF8.self)
+        PureReadKeychainStore.shared.loadSecret(namespace: namespace, account: "api_key") ?? ""
     }
 
     public func saveAPIKey(_ key: String) async throws {
-        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        try await kvStore.writeValue(trimmed.isEmpty ? nil : Data(trimmed.utf8), forKey: "api_key", namespace: namespace)
+        PureReadKeychainStore.shared.saveSecret(key, namespace: namespace, account: "api_key")
     }
 
     // MARK: - 用量账本

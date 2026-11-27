@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-/// 局域网 Wi-Fi 传书管理页：驱动 0%-上游 `WiFiTransferServer`，电脑/手机浏览器直传书籍与书源 JSON。
+/// 局域网 Wi-Fi 传书管理页：支持 6 位配对码与防爆破自动轮换，电脑/手机浏览器直传书籍与书源 JSON。
 struct PureReadWiFiTransferView: View {
     @EnvironmentObject private var container: PureReadAppContainer
 
@@ -73,10 +73,16 @@ struct PureReadWiFiTransferView: View {
 
     private func startServer() {
         let pin = requirePIN ? pairingPIN : nil
-        let srv = WiFiTransferServer(accessToken: pin)
+        let srv = WiFiTransferServer(accessToken: pin, allowLoopbackWithoutToken: false)
         srv.onStateChange = { newState in
             Task { @MainActor in
                 self.serverState = newState
+            }
+        }
+        srv.onTokenRotated = { newPIN in
+            Task { @MainActor in
+                self.pairingPIN = newPIN
+                self.logs.insert("⚠ 多次配对码错误，已临时锁定 60 秒并自动轮换新配对码", at: 0)
             }
         }
         srv.onReceivedFile = { fileURL, kind in

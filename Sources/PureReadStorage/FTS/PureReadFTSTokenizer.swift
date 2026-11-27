@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 
-/// PureRead 自研中文 + 拉丁混合 FTS5 分词器（零上游代码）：
+/// PureRead 自研中文 + 拉丁混合 FTS5 分词器：
 /// - 统一繁转简、去零宽字符、大小写与全半角归一化；
 /// - 中日韩文字生成重叠二元组（Bigram）并追加去重单字（Unigram），同时兼容单字、词组与中英混排检索；
 /// - 拉丁/数字连续片段保留整词并支持前缀匹配。

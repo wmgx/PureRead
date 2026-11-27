@@ -183,4 +183,23 @@ final class PureReadNetworkTests: XCTestCase {
         XCTAssertEqual(syncResponse.statusCode, 200)
         XCTAssertEqual(syncResponse.decodedText, "chapter-body-ok")
     }
+
+    func testLoopbackAndLinkLocalSSRFGuard() async {
+        XCTAssertTrue(PureReadURLSessionTransport.isLoopbackOrLinkLocalHost("127.0.0.1"))
+        XCTAssertTrue(PureReadURLSessionTransport.isLoopbackOrLinkLocalHost("localhost"))
+        XCTAssertTrue(PureReadURLSessionTransport.isLoopbackOrLinkLocalHost("::1"))
+        XCTAssertTrue(PureReadURLSessionTransport.isLoopbackOrLinkLocalHost("169.254.169.254"))
+        XCTAssertFalse(PureReadURLSessionTransport.isLoopbackOrLinkLocalHost("example.com"))
+
+        let transport = PureReadURLSessionTransport()
+        let req = PureReadHTTPRequest(urlRequest: URLRequest(url: URL(string: "http://127.0.0.1:18765/upload")!))
+        do {
+            _ = try await transport.send(req)
+            XCTFail("Expected SSRF loopback target to be blocked")
+        } catch PureReadNetworkError.blockedDestination {
+            // expected
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+    }
 }

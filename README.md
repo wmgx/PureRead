@@ -4,7 +4,7 @@
 
 ## 核心模块化架构（11 个 SwiftPM 库）
 
-PureRead 采用零循环依赖的分层 Swift Package 架构，全部核心模块独立自研，**零 GPL 依赖**：
+PureRead 采用零循环依赖的分层 Swift Package 架构，全部核心模块独立自研：
 
 | 模块 | 职责 | 关键设计 |
 | --- | --- | --- |
@@ -15,7 +15,7 @@ PureRead 采用零循环依赖的分层 Swift Package 架构，全部核心模�
 | `PureReadModels` | 独立领域模型 | 书籍、章节、公开书源 JSON 规范、书签、阅读记录、净化替换规则、HTTP TTS 配置 |
 | `PureReadLibrary` | 书库、离线下载、知识库与统计 | WAL 结构化仓储、**Application Support 永久下载与可淘汰临时缓存分离**、断点续传/失败重试下载队列、划线批注仓储、阅读统计 2.5 |
 | `PureReadRuleEngine` | 规则编译与执行引擎 | **AST 规则编译计划 LRU 缓存**、**可复用 `JSVirtualMachine` 池**、CSS/JSoup + XPath + JSONPath + Regex + JS 管道与 URL 模板构造器 |
-| `PureReadLocalBook` | 0%-GPL 多格式本地书解析 | 自研系统 `zlib` ZIP 读写器，支持 **TXT / MD / EPUB / DOCX / CBZ 漫画 / MOBI(AZW3) / PDF** |
+| `PureReadLocalBook` | 多格式本地书解析引擎 | 基于系统 `zlib` 的原生 ZIP 读写器（带流式防炸弹限额），支持 **TXT / MD / EPUB / DOCX / CBZ 漫画 / MOBI(AZW3) / PDF** |
 | `PureReadTTS` | 在线 HTTP TTS 与对白切分 | 域名自动补全 HTTPS、中文音色查询、拒绝 HTTP 200 错误 JSON/HTML、中文小说旁白/对白自动切分与说话人推断 |
 | `PureReadAI` | AI 3.0 防剧透伴读与账本 | OpenAI 兼容协议、严格锁定当前章节防剧透上下文、摘要/人物/精解/问答四模式与持久化 Token 用量账本 |
 | `PureReadSync` | 云同步与完整备份 | **WebDAV 客户端**、**iCloud 进度无冲突合并**、本地/云端完整 ZIP 备份打包与一键恢复 |

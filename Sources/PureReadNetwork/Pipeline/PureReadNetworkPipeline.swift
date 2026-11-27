@@ -115,19 +115,20 @@ public struct PureReadRetryMiddleware: PureReadHTTPMiddleware, Sendable {
         _ request: PureReadHTTPRequest,
         next: @Sendable (PureReadHTTPRequest) async throws -> PureReadHTTPResponse
     ) async throws -> PureReadHTTPResponse {
+        let maxRetries = min(max(0, request.maxRetries), 5)
         var attempt = 0
         while true {
             try Task.checkCancellation()
             do {
                 let response = try await next(request)
-                if attempt < request.maxRetries, Self.isRetryableStatus(response.statusCode) {
+                if attempt < maxRetries, Self.isRetryableStatus(response.statusCode) {
                     attempt += 1
                     try await sleepBackoff(attempt: attempt)
                     continue
                 }
                 return response
             } catch {
-                if attempt < request.maxRetries, Self.isRetryableError(error) {
+                if attempt < maxRetries, Self.isRetryableError(error) {
                     attempt += 1
                     try await sleepBackoff(attempt: attempt)
                     continue

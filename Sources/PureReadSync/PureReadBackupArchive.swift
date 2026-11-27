@@ -64,19 +64,46 @@ public struct PureReadBackupPayload: Codable, Sendable {
     }
 }
 
-/// 基于 0%-GPL `PureReadZipArchive` 的完整备份打包与解包器。
+/// 基于 `PureReadZipArchive` 的完整备份打包与解包器（自动脱敏敏感请求头）。
 public enum PureReadBackupArchiver {
+    private static let sensitiveHeaderPattern = try? NSRegularExpression(
+        pattern: #"(?i)(authorization|api[_-]?key|token|secret|cookie|password|passwd|pwd|auth|session)"#
+    )
+
+    public static func sanitizeTTSEngines(_ engines: [PureReadTTSEngineConfig]) -> [PureReadTTSEngineConfig] {
+        engines.map { engine in
+            var copy = engine
+            if let rawHeaders = copy.headerJSON,
+               let data = rawHeaders.data(using: .utf8),
+               var dict = try? JSONSerialization.jsonObject(with: data) as? [String: String] {
+                let filtered = dict.filter { key, _ in
+                    guard let regex = sensitiveHeaderPattern else { return true }
+                    let range = NSRange(key.startIndex..., in: key)
+                    return regex.firstMatch(in: key, range: range) == nil
+                }
+                dict = filtered
+                if dict.isEmpty {
+                    copy.headerJSON = nil
+                } else if let encoded = try? JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys]) {
+                    copy.headerJSON = String(decoding: encoded, as: UTF8.self)
+                }
+            }
+            return copy
+        }
+    }
+
     public static func exportZIP(payload: PureReadBackupPayload) throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
 
+        let sanitizedTTS = sanitizeTTSEngines(payload.ttsEngines)
         let files: [(String, Data)] = [
             ("manifest.json", try encoder.encode(payload.manifest)),
             ("books.json", try encoder.encode(payload.books)),
             ("sources.json", try encoder.encode(payload.sources)),
             ("replace_rules.json", try encoder.encode(payload.replaceRules)),
-            ("tts_engines.json", try encoder.encode(payload.ttsEngines)),
+            ("tts_engines.json", try encoder.encode(sanitizedTTS)),
             ("highlights.json", try encoder.encode(payload.highlights)),
             ("reading_sessions.json", try encoder.encode(payload.readingSessions))
         ]
@@ -91,7 +118,8 @@ public enum PureReadBackupArchiver {
         let books = (try? archive.data(forPath: "books.json")).flatMap { try? decoder.decode([PureReadBook].self, from: $0) } ?? []
         let sources = (try? archive.data(forPath: "sources.json")).flatMap { try? decoder.decode([PureReadBookSource].self, from: $0) } ?? []
         let rules = (try? archive.data(forPath: "replace_rules.json")).flatMap { try? decoder.decode([PureReadReplaceRule].self, from: $0) } ?? []
-        let tts = (try? archive.data(forPath: "tts_engines.json")).flatMap { try? decoder.decode([PureReadTTSEngineConfig].self, from: $0) } ?? []
+        let rawTTS = (try? archive.data(forPath: "tts_engines.json")).flatMap { try? decoder.decode([PureReadTTSEngineConfig].self, from: $0) } ?? []
+        let tts = sanitizeTTSEngines(rawTTS)
         let highlights = (try? archive.data(forPath: "highlights.json")).flatMap { try? decoder.decode([ReadingHighlight].self, from: $0) } ?? []
         let sessions = (try? archive.data(forPath: "reading_sessions.json")).flatMap { try? decoder.decode([PureReadReadingSession].self, from: $0) } ?? []
 

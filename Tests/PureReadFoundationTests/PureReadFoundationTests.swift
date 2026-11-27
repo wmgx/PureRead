@@ -105,4 +105,13 @@ final class PureReadFoundationTests: XCTestCase {
         XCTAssertTrue(health.walEnabled)
         XCTAssertEqual(health.readerPoolSize, 2)
     }
+
+    func testDiagnosticsRedactsBearerAndAPIKeySecrets() {
+        let raw = "Authorization: Bearer sk-live-1234567890abcdef api_key=my_secret_key_999 password=\"hunter22\""
+        let redacted = PureReadDiagnostics.redactSensitive(raw)
+        XCTAssertFalse(redacted.contains("sk-live-1234567890abcdef"))
+        XCTAssertFalse(redacted.contains("my_secret_key_999"))
+        XCTAssertFalse(redacted.contains("hunter22"))
+        XCTAssertTrue(redacted.contains("[REDACTED]"))
+    }
 }

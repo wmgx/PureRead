@@ -1,11 +1,13 @@
 import Foundation
 import zlib
 
-/// 轻量级、零 GPL 依赖的纯 Swift + 系统 zlib ZIP 读写器（供 EPUB / DOCX / CBZ / 备份共用）。
+/// 轻量级纯 Swift + 系统 zlib ZIP 读写器（带流式解压字节上限防 Zip Bomb 与路径穿越校验）。
 public enum PureReadZipError: Error, LocalizedError, Sendable {
     case invalidArchive(String)
     case unsupportedCompression(UInt16)
     case decompressionFailed(Int32)
+    case decompressionLimitExceeded(Int)
+    case unsafeEntryPath(String)
     case compressionFailed(Int32)
     case entryNotFound(String)
 
@@ -14,6 +16,8 @@ public enum PureReadZipError: Error, LocalizedError, Sendable {
         case .invalidArchive(let msg): return "无效的 ZIP 归档：\(msg)"
         case .unsupportedCompression(let method): return "不支持的 ZIP 压缩方式：\(method)"
         case .decompressionFailed(let code): return "ZIP 解压失败（zlib \(code)）"
+        case .decompressionLimitExceeded(let limit): return "ZIP 解压内容超过安全体积上限（\(limit / (1024 * 1024)) MB）"
+        case .unsafeEntryPath(let path): return "检测到不安全的归档路径：\(path)"
         case .compressionFailed(let code): return "ZIP 压缩失败（zlib \(code)）"
         case .entryNotFound(let name): return "归档中未找到条目：\(name)"
         }
@@ -60,7 +64,13 @@ public final class PureReadZipArchive: Sendable {
         return try extract(entry)
     }
 
-    public func extract(_ entry: PureReadZipEntry) throws -> Data {
+    public static let defaultMaxEntryBytes: Int = 64 * 1024 * 1024
+
+    public func extract(_ entry: PureReadZipEntry, maxBytes: Int = PureReadZipArchive.defaultMaxEntryBytes) throws -> Data {
+        let segments = entry.path.replacingOccurrences(of: "\\", with: "/").split(separator: "/")
+        if entry.path.hasPrefix("/") || segments.contains("..") {
+            throw PureReadZipError.unsafeEntryPath(entry.path)
+        }
         let base = Int(entry.localHeaderOffset)
         guard base + 30 <= data.count else {
             throw PureReadZipError.invalidArchive("本地文件头越界")
@@ -79,9 +89,12 @@ public final class PureReadZipArchive: Sendable {
         let compressed = data.subdata(in: payloadStart..<payloadEnd)
         switch entry.compressionMethod {
         case 0:
+            guard compressed.count <= maxBytes else {
+                throw PureReadZipError.decompressionLimitExceeded(maxBytes)
+            }
             return compressed
         case 8:
-            return try Self.inflateRawDeflate(compressed, expectedSize: Int(entry.uncompressedSize))
+            return try Self.inflateRawDeflate(compressed, expectedSize: Int(entry.uncompressedSize), maxBytes: maxBytes)
         default:
             throw PureReadZipError.unsupportedCompression(entry.compressionMethod)
         }
@@ -222,7 +235,7 @@ public final class PureReadZipArchive: Sendable {
 
     // MARK: - Raw Deflate / Inflate (zlib)
 
-    private static func inflateRawDeflate(_ input: Data, expectedSize: Int) throws -> Data {
+    private static func inflateRawDeflate(_ input: Data, expectedSize: Int, maxBytes: Int) throws -> Data {
         if input.isEmpty { return Data() }
         var stream = z_stream()
         let initStatus = inflateInit2_(&stream, -MAX_WBITS, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size))
@@ -231,9 +244,11 @@ public final class PureReadZipArchive: Sendable {
         }
         defer { inflateEnd(&stream) }
 
-        var output = Data(capacity: max(expectedSize, input.count * 2))
+        let initialCap = min(max(expectedSize, input.count * 2), min(maxBytes, 4 * 1024 * 1024))
+        var output = Data(capacity: initialCap)
         let chunkSize = 16384
         var buffer = [UInt8](repeating: 0, count: chunkSize)
+        var exceededLimit = false
 
         let result: Int32 = input.withUnsafeBytes { rawInput in
             guard let base = rawInput.bindMemory(to: Bytef.self).baseAddress else { return Z_DATA_ERROR }
@@ -249,6 +264,10 @@ public final class PureReadZipArchive: Sendable {
                     let step = inflate(&stream, Z_NO_FLUSH)
                     let produced = chunkSize - Int(stream.avail_out)
                     if produced > 0 {
+                        if output.count + produced > maxBytes {
+                            exceededLimit = true
+                            return Z_DATA_ERROR
+                        }
                         output.append(outBase, count: produced)
                     }
                     return step
@@ -257,6 +276,9 @@ public final class PureReadZipArchive: Sendable {
             return status
         }
 
+        if exceededLimit {
+            throw PureReadZipError.decompressionLimitExceeded(maxBytes)
+        }
         guard result == Z_STREAM_END || result == Z_OK else {
             throw PureReadZipError.decompressionFailed(result)
         }

@@ -327,16 +327,14 @@ public actor PureReadTTSConfigStore {
         list.removeAll { $0.id == id }
         let data = try encoder.encode(list)
         try await kvStore.writeValue(data, forKey: "engines", namespace: namespace)
-        try? await kvStore.writeValue(nil, forKey: String(id), namespace: keysNamespace)
+        PureReadKeychainStore.shared.deleteSecret(namespace: keysNamespace, account: String(id))
     }
 
     public func saveAPIKey(_ apiKey: String, forEngineId id: Int64) async throws {
-        let trimmed = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        try await kvStore.writeValue(trimmed.isEmpty ? nil : Data(trimmed.utf8), forKey: String(id), namespace: keysNamespace)
+        PureReadKeychainStore.shared.saveSecret(apiKey, namespace: keysNamespace, account: String(id))
     }
 
     public func loadAPIKey(forEngineId id: Int64) async -> String? {
-        guard let data = try? await kvStore.readValue(forKey: String(id), namespace: keysNamespace) else { return nil }
-        return String(decoding: data, as: UTF8.self)
+        PureReadKeychainStore.shared.loadSecret(namespace: keysNamespace, account: String(id))
     }
 }

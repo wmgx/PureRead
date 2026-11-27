@@ -1,6 +1,6 @@
 import Foundation
 
-/// PureRead 独立日志级别，不依赖任何上游或第三方库。
+/// PureRead 独立日志级别。
 public enum PureReadLogLevel: String, Codable, CaseIterable, Sendable {
     case info
     case warning
@@ -30,7 +30,7 @@ public struct PureReadLogEvent: Codable, Identifiable, Equatable, Sendable {
     }
 }
 
-/// 日志输出槽协议：由宿主层（旧仓适配器或新仓原生诊断器）注入具体落盘实现。
+/// 日志输出槽协议：由宿主层注入具体落盘实现。
 public protocol PureReadDiagnosticSink: Sendable {
     func record(
         _ level: PureReadLogLevel,
@@ -117,13 +117,31 @@ public final class PureReadDiagnostics: @unchecked Sendable {
         preserveFullMessage: Bool = false,
         alwaysRecord: Bool = false
     ) {
+        let sanitized = Self.redactSensitive(message)
         sinkBox.value.record(
             level,
             category: category,
-            message: message,
+            message: sanitized,
             preserveFullMessage: preserveFullMessage,
             alwaysRecord: alwaysRecord
         )
+    }
+
+    /// 自动脱敏日志中的 Bearer / Basic 认证令牌、API Key、密码及 Cookie 字段。
+    public static func redactSensitive(_ raw: String) -> String {
+        guard !raw.isEmpty else { return raw }
+        var output = raw
+        let rules: [(pattern: String, replacement: String)] = [
+            (#"(?i)(Bearer|Basic)\s+[A-Za-z0-9\-._~+/=]{6,}"#, "$1 [REDACTED]"),
+            (#"(?i)((?:api[_-]?key|password|passwd|pwd|secret|access[_-]?token|refresh[_-]?token|authorization|cookie)\s*[:=]\s*["']?)[^\s"',;}{&]{4,}"#, "$1[REDACTED]")
+        ]
+        for rule in rules {
+            if let regex = try? NSRegularExpression(pattern: rule.pattern) {
+                let range = NSRange(output.startIndex..., in: output)
+                output = regex.stringByReplacingMatches(in: output, range: range, withTemplate: rule.replacement)
+            }
+        }
+        return output
     }
 
     public func recentEvents() -> [PureReadLogEvent] {

@@ -433,6 +433,20 @@ enum OPDSParser {
         final class OpenSearchDelegate: NSObject, XMLParserDelegate {
             var atomTemplate: String?
             var fallbackTemplate: String?
+            private var depth = 0
+            private var elementCount = 0
+            private static let maxDepth = 64
+            private static let maxElements = 2_000
+
+            func parser(_ parser: XMLParser, foundInternalEntityDeclarationWithName name: String, value: String?) {
+                parser.abortParsing()
+            }
+            func parser(_ parser: XMLParser, foundExternalEntityDeclarationWithName name: String, publicID: String?, systemID: String?) {
+                parser.abortParsing()
+            }
+            func parser(_ parser: XMLParser, foundUnparsedEntityDeclarationWithName name: String, publicID: String?, systemID: String?, notationName: String?) {
+                parser.abortParsing()
+            }
 
             func parser(
                 _ parser: XMLParser,
@@ -441,6 +455,12 @@ enum OPDSParser {
                 qualifiedName qName: String?,
                 attributes attributeDict: [String: String] = [:]
             ) {
+                depth += 1
+                elementCount += 1
+                if depth > Self.maxDepth || elementCount > Self.maxElements {
+                    parser.abortParsing()
+                    return
+                }
                 let name = elementName.lowercased()
                 guard name == "url" || name.hasSuffix(":url") else { return }
                 guard let template = attributeDict["template"]?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -451,6 +471,10 @@ enum OPDSParser {
                 } else if fallbackTemplate == nil {
                     fallbackTemplate = template
                 }
+            }
+
+            func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
+                depth = max(0, depth - 1)
             }
         }
         let delegate = OpenSearchDelegate()
@@ -474,6 +498,11 @@ enum OPDSParser {
             private var insideEntry = false
             private var insideAuthor = false
             private var textBuffer = ""
+            private var depth = 0
+            private var elementCount = 0
+            private static let maxDepth = 64
+            private static let maxElements = 20_000
+            private static let maxTextBufferChars = 262_144
 
             private var entryID = ""
             private var entryTitle = ""
@@ -487,6 +516,16 @@ enum OPDSParser {
                 self.baseURL = baseURL
             }
 
+            func parser(_ parser: XMLParser, foundInternalEntityDeclarationWithName name: String, value: String?) {
+                parser.abortParsing()
+            }
+            func parser(_ parser: XMLParser, foundExternalEntityDeclarationWithName name: String, publicID: String?, systemID: String?) {
+                parser.abortParsing()
+            }
+            func parser(_ parser: XMLParser, foundUnparsedEntityDeclarationWithName name: String, publicID: String?, systemID: String?, notationName: String?) {
+                parser.abortParsing()
+            }
+
             func parser(
                 _ parser: XMLParser,
                 didStartElement elementName: String,
@@ -494,6 +533,12 @@ enum OPDSParser {
                 qualifiedName qName: String?,
                 attributes attributeDict: [String: String] = [:]
             ) {
+                depth += 1
+                elementCount += 1
+                if depth > Self.maxDepth || elementCount > Self.maxElements {
+                    parser.abortParsing()
+                    return
+                }
                 let local = Self.localName(elementName)
                 textBuffer = ""
 
@@ -544,6 +589,10 @@ enum OPDSParser {
             }
 
             func parser(_ parser: XMLParser, foundCharacters string: String) {
+                if textBuffer.count + string.count > Self.maxTextBufferChars {
+                    parser.abortParsing()
+                    return
+                }
                 textBuffer += string
             }
 
@@ -553,6 +602,7 @@ enum OPDSParser {
                 namespaceURI: String?,
                 qualifiedName qName: String?
             ) {
+                depth = max(0, depth - 1)
                 let local = Self.localName(elementName)
                 let cleaned = textBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -846,10 +896,16 @@ struct OPDSClient: Sendable {
         self.session = session
     }
 
-    func fetchFeed(url: URL, username: String? = nil, password: String? = nil) async throws -> OPDSFeed {
+    func fetchFeed(
+        url: URL,
+        trustedOriginURL: URL? = nil,
+        username: String? = nil,
+        password: String? = nil
+    ) async throws -> OPDSFeed {
+        try Self.validateHTTPURL(url)
         var request = URLRequest(url: url, timeoutInterval: 25)
         request.setValue("application/atom+xml, application/opds+json, application/json, application/xml;q=0.9, */*;q=0.8", forHTTPHeaderField: "Accept")
-        applyBasicAuth(to: &request, username: username, password: password)
+        applyBasicAuth(to: &request, targetURL: url, trustedOriginURL: trustedOriginURL ?? url, username: username, password: password)
 
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else {
@@ -862,15 +918,23 @@ struct OPDSClient: Sendable {
         return try OPDSParser.parse(data: data, contentType: contentType, baseURL: http.url ?? url)
     }
 
-    func resolveSearchTemplate(for feed: OPDSFeed, username: String? = nil, password: String? = nil) async -> String? {
+    func resolveSearchTemplate(
+        for feed: OPDSFeed,
+        trustedOriginURL: URL? = nil,
+        username: String? = nil,
+        password: String? = nil
+    ) async -> String? {
         if let direct = feed.searchTemplateURL, !direct.isEmpty {
             return direct
         }
-        guard let descString = feed.searchDescriptionURL, let descURL = URL(string: descString) else {
+        guard let descString = feed.searchDescriptionURL,
+              let descURL = URL(string: descString),
+              (try? Self.validateHTTPURL(descURL)) != nil else {
             return nil
         }
+        let origin = trustedOriginURL ?? URL(string: feed.feedURL)
         var request = URLRequest(url: descURL, timeoutInterval: 15)
-        applyBasicAuth(to: &request, username: username, password: password)
+        applyBasicAuth(to: &request, targetURL: descURL, trustedOriginURL: origin, username: username, password: password)
         guard let (data, response) = try? await session.data(for: request),
               let http = response as? HTTPURLResponse,
               (200...299).contains(http.statusCode) else {
@@ -883,11 +947,13 @@ struct OPDSClient: Sendable {
         from url: URL,
         suggestedTitle: String,
         preferredExtension: String?,
+        trustedOriginURL: URL? = nil,
         username: String? = nil,
         password: String? = nil
     ) async throws -> URL {
+        try Self.validateHTTPURL(url)
         var request = URLRequest(url: url, timeoutInterval: 90)
-        applyBasicAuth(to: &request, username: username, password: password)
+        applyBasicAuth(to: &request, targetURL: url, trustedOriginURL: trustedOriginURL, username: username, password: password)
         let (tempURL, response) = try await session.download(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw OPDSError.downloadFailed("无有效 HTTP 响应")
@@ -912,8 +978,44 @@ struct OPDSClient: Sendable {
         return destURL
     }
 
-    private func applyBasicAuth(to request: inout URLRequest, username: String?, password: String?) {
+    private static func validateHTTPURL(_ url: URL) throws {
+        let scheme = url.scheme?.lowercased() ?? ""
+        guard scheme == "http" || scheme == "https" else {
+            throw OPDSError.invalidURL
+        }
+    }
+
+    static func isSameTrustedOrigin(target: URL, trustedOrigin: URL?) -> Bool {
+        guard let trustedOrigin,
+              let targetScheme = target.scheme?.lowercased(),
+              let originScheme = trustedOrigin.scheme?.lowercased(),
+              let targetHost = target.host?.lowercased(),
+              let originHost = trustedOrigin.host?.lowercased() else {
+            return false
+        }
+        // 严禁 HTTPS 降级为 HTTP
+        if originScheme == "https" && targetScheme != "https" {
+            return false
+        }
+        guard targetScheme == originScheme, targetHost == originHost else {
+            return false
+        }
+        let targetPort = target.port ?? (targetScheme == "https" ? 443 : 80)
+        let originPort = trustedOrigin.port ?? (originScheme == "https" ? 443 : 80)
+        return targetPort == originPort
+    }
+
+    private func applyBasicAuth(
+        to request: inout URLRequest,
+        targetURL: URL,
+        trustedOriginURL: URL?,
+        username: String?,
+        password: String?
+    ) {
         guard let username, !username.isEmpty else { return }
+        guard Self.isSameTrustedOrigin(target: targetURL, trustedOrigin: trustedOriginURL) else {
+            return
+        }
         let credentials = "\(username):\(password ?? "")"
         let encoded = Data(credentials.utf8).base64EncodedString()
         request.setValue("Basic \(encoded)", forHTTPHeaderField: "Authorization")

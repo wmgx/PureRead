@@ -47,7 +47,7 @@ public enum PureReadLocalBookError: Error, LocalizedError, Sendable {
     }
 }
 
-/// 独立自研、0%-GPL 的多格式本地书解析引擎：
+/// 独立自研的多格式本地书解析引擎：
 /// 支持 `TXT / MD / EPUB / DOCX / CBZ(漫画) / MOBI(AZW3) / PDF`。
 public enum PureReadMultiFormatParser {
     public static let supportedExtensions: Set<String> = [

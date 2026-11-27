@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// OPDS 在线书库浏览与一键下载导入视图（驱动 0%-上游 `OPDSCatalogService`）。
+/// OPDS 在线书库浏览与一键下载导入视图。
 struct PureReadOPDSBrowserView: View {
     @EnvironmentObject private var container: PureReadAppContainer
     @StateObject private var store = OPDSCatalogStore()
@@ -23,6 +23,7 @@ struct PureReadOPDSBrowserView: View {
                             PureReadOPDSFeedView(
                                 title: catalog.name,
                                 urlString: catalog.url,
+                                trustedOriginURL: URL(string: catalog.url),
                                 username: catalog.username,
                                 password: store.password(for: catalog.id)
                             )
@@ -111,6 +112,7 @@ private struct PureReadOPDSFeedView: View {
 
     let title: String
     let urlString: String
+    let trustedOriginURL: URL?
     let username: String?
     let password: String?
 
@@ -135,7 +137,13 @@ private struct PureReadOPDSFeedView: View {
                 List(feed.entries) { entry in
                     if entry.isNavigationItem, let nav = entry.navigationLink {
                         NavigationLink {
-                            PureReadOPDSFeedView(title: entry.title, urlString: nav.href, username: username, password: password)
+                            PureReadOPDSFeedView(
+                                title: entry.title,
+                                urlString: nav.href,
+                                trustedOriginURL: trustedOriginURL,
+                                username: username,
+                                password: password
+                            )
                         } label: {
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(entry.title).font(.headline)
@@ -192,6 +200,7 @@ private struct PureReadOPDSFeedView: View {
         do {
             feed = try await client.fetchFeed(
                 url: url,
+                trustedOriginURL: trustedOriginURL,
                 username: (username?.isEmpty == false) ? username : nil,
                 password: password
             )
@@ -209,6 +218,7 @@ private struct PureReadOPDSFeedView: View {
                 from: url,
                 suggestedTitle: entry.title,
                 preferredExtension: link.fileExtension,
+                trustedOriginURL: trustedOriginURL,
                 username: (username?.isEmpty == false) ? username : nil,
                 password: password
             )
