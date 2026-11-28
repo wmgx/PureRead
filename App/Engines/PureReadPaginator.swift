@@ -117,20 +117,30 @@ struct PureReadTypographySpec: Equatable, Sendable {
     }
 }
 
-/// 单个分页片段。
+/// 单个分页片段（保存 TextKit 1 `NSLayoutManager` 精确行框垂直窗口，确保分页、正文视图与快照 100% 像素一致）。
 struct PureReadPageSlice: Identifiable, Hashable, Sendable {
     let index: Int
     let range: NSRange
     let text: String
+    let originY: CGFloat
+    let visibleHeight: CGFloat
     var id: Int { index }
 }
 
-/// 基于 CoreText 的高速精确分页引擎（与正文视图共享同一套 `buildAttributedString`，实现首帧零跳变）。
+/// 整章排版结果（保留完整未截断的章节文本与逐页垂直窗口，防止段中分页破坏末行两端对齐）。
+struct PureReadChapterLayout: Sendable {
+    let fullText: String
+    let chapterTitle: String?
+    let pages: [PureReadPageSlice]
+}
+
+/// 基于 TextKit 1 (`NSLayoutManager`) 的单引擎精确分页与渲染器：
+/// 分页表、主正文 `UITextView`、跟手拖页快照与 3D 卷页全部共用同一套 `NSLayoutManager` 整章排版，彻底杜绝行距/段距/两端对齐跳变。
 enum PureReadPaginator {
     @MainActor
     private static let snapshotCache: NSCache<NSString, UIImage> = {
         let c = NSCache<NSString, UIImage>()
-        c.countLimit = 24
+        c.countLimit = 28
         return c
     }()
 
@@ -166,6 +176,7 @@ enum PureReadPaginator {
         spec: PureReadTypographySpec,
         textColor: UIColor,
         highlights: [PureReadInlineHighlight] = [],
+        activeSpokenText: String? = nil,
         isDark: Bool = false
     ) -> NSAttributedString {
         let style = NSMutableParagraphStyle()
@@ -242,57 +253,166 @@ enum PureReadPaginator {
                 }
             }
         }
+
+        if let spokenRaw = activeSpokenText?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !spokenRaw.isEmpty {
+            let nsText = text as NSString
+            let spokenBg = isDark
+                ? UIColor(red: 0.92, green: 0.72, blue: 0.30, alpha: 0.26)
+                : UIColor(red: 0.95, green: 0.78, blue: 0.32, alpha: 0.30)
+            let directRange = nsText.range(of: spokenRaw, options: [])
+            if directRange.location != NSNotFound, directRange.length > 0 {
+                attributed.addAttribute(.backgroundColor, value: spokenBg, range: directRange)
+            } else {
+                // 兼容简繁或标点净化微差：回退按前 18 字片段精准定位所属句/段
+                let probe = String(spokenRaw.prefix(min(18, spokenRaw.count)))
+                if probe.count >= 4 {
+                    let approx = nsText.range(of: probe, options: [])
+                    if approx.location != NSNotFound {
+                        let extendLen = min(nsText.length - approx.location, max(approx.length, spokenRaw.count))
+                        let highlightRange = NSRange(location: approx.location, length: extendLen)
+                        attributed.addAttribute(.backgroundColor, value: spokenBg, range: highlightRange)
+                    }
+                }
+            }
+        }
         return attributed
     }
 
-    static func paginate(
+    /// 单引擎 TextKit 1 整章排版分页：与 `UITextView(usingTextLayoutManager: false)` 使用完全一致的 `NSLayoutManager` 行框测量。
+    @MainActor
+    static func layoutChapter(
         title: String,
         body: String,
         spec: PureReadTypographySpec,
         contentSize: CGSize
-    ) -> [PureReadPageSlice] {
+    ) -> PureReadChapterLayout {
         let processedBody = spec.cjkAutoSpacing ? applyCJKAutoSpacing(body) : body
         let trimmed = processedBody.trimmingCharacters(in: .newlines)
-        guard !trimmed.isEmpty, contentSize.width > 40, contentSize.height > 40 else {
-            return [PureReadPageSlice(index: 0, range: NSRange(location: 0, length: 0), text: trimmed)]
+        let effectiveTitle = spec.titleMode == 2 ? "" : title
+        let chapterTitle: String? = effectiveTitle.isEmpty ? nil : effectiveTitle
+        let fullText = effectiveTitle.isEmpty ? trimmed : "\(effectiveTitle)\n\(trimmed)"
+
+        guard !fullText.isEmpty, contentSize.width > 40, contentSize.height > 40 else {
+            return PureReadChapterLayout(
+                fullText: fullText,
+                chapterTitle: chapterTitle,
+                pages: [
+                    PureReadPageSlice(
+                        index: 0,
+                        range: NSRange(location: 0, length: (fullText as NSString).length),
+                        text: fullText,
+                        originY: 0,
+                        visibleHeight: max(1, contentSize.height)
+                    )
+                ]
+            )
         }
 
-        let effectiveTitle = spec.titleMode == 2 ? "" : title
-        // 使用单换行连接标题与正文，段距完全由 titleStyle.paragraphSpacing 精确控制，避免双空行跳变
-        let fullText = effectiveTitle.isEmpty ? trimmed : "\(effectiveTitle)\n\(trimmed)"
         let attr = buildAttributedString(
             text: fullText,
-            chapterTitle: effectiveTitle.isEmpty ? nil : effectiveTitle,
+            chapterTitle: chapterTitle,
             spec: spec,
             textColor: .label
         )
+        let storage = NSTextStorage(attributedString: attr)
+        let layoutManager = NSLayoutManager()
+        layoutManager.usesFontLeading = true
+        layoutManager.hyphenationFactor = 0
+        let container = NSTextContainer(size: CGSize(width: contentSize.width, height: .greatestFiniteMagnitude))
+        container.lineFragmentPadding = 0
+        layoutManager.addTextContainer(container)
+        storage.addLayoutManager(layoutManager)
+        layoutManager.ensureLayout(for: container)
 
-        let framesetter = CTFramesetterCreateWithAttributedString(attr)
-        let nsText = fullText as NSString
-        let totalLength = nsText.length
-        var offset = 0
-        var pages: [PureReadPageSlice] = []
-        let rect = CGRect(origin: .zero, size: contentSize)
-        let path = CGPath(rect: rect, transform: nil)
-
-        while offset < totalLength {
-            let frame = CTFramesetterCreateFrame(framesetter, CFRange(location: offset, length: 0), path, nil)
-            let visible = CTFrameGetVisibleStringRange(frame)
-            let length = max(1, visible.length)
-            let clampedLength = min(length, totalLength - offset)
-            let range = NSRange(location: offset, length: clampedLength)
-            let sliceText = nsText.substring(with: range).trimmingCharacters(in: .newlines)
-            pages.append(PureReadPageSlice(index: pages.count, range: range, text: sliceText))
-            offset += clampedLength
+        let fullGlyphRange = layoutManager.glyphRange(for: container)
+        struct LineBox {
+            let rect: CGRect
+            let usedRect: CGRect
+            let charRange: NSRange
+        }
+        var lines: [LineBox] = []
+        lines.reserveCapacity(128)
+        layoutManager.enumerateLineFragments(forGlyphRange: fullGlyphRange) { rect, usedRect, _, glyphRange, _ in
+            let charRange = layoutManager.characterRange(forGlyphRange: glyphRange, actualGlyphRange: nil)
+            lines.append(LineBox(rect: rect, usedRect: usedRect, charRange: charRange))
         }
 
-        return pages.isEmpty ? [PureReadPageSlice(index: 0, range: NSRange(location: 0, length: 0), text: fullText)] : pages
+        guard !lines.isEmpty else {
+            return PureReadChapterLayout(
+                fullText: fullText,
+                chapterTitle: chapterTitle,
+                pages: [
+                    PureReadPageSlice(
+                        index: 0,
+                        range: NSRange(location: 0, length: (fullText as NSString).length),
+                        text: fullText,
+                        originY: 0,
+                        visibleHeight: contentSize.height
+                    )
+                ]
+            )
+        }
+
+        let nsText = fullText as NSString
+        var pages: [PureReadPageSlice] = []
+        var lineIdx = 0
+        while lineIdx < lines.count {
+            let startIdx = lineIdx
+            let pageTop = startIdx == 0 ? 0 : lines[startIdx].rect.minY
+            var endIdx = startIdx
+
+            while endIdx + 1 < lines.count {
+                let candidateBottom = lines[endIdx + 1].usedRect.maxY - pageTop
+                if candidateBottom <= contentSize.height {
+                    endIdx += 1
+                } else {
+                    break
+                }
+            }
+
+            let firstRange = lines[startIdx].charRange
+            let lastRange = lines[endIdx].charRange
+            let charLoc = firstRange.location
+            let charEnd = min(nsText.length, lastRange.location + lastRange.length)
+            let pageRange = NSRange(location: charLoc, length: max(0, charEnd - charLoc))
+            let sliceText = nsText.substring(with: pageRange).trimmingCharacters(in: .newlines)
+
+            let isLastPage = (endIdx + 1 >= lines.count)
+            let visibleHeight: CGFloat
+            if isLastPage {
+                // 本章末页下方无下一页内容，保留完整视口高度，彻底杜绝末行字形或下延被遮罩裁切
+                visibleHeight = contentSize.height
+            } else {
+                let nextLineMinY = lines[endIdx + 1].rect.minY
+                visibleHeight = max(1, min(contentSize.height, ceil(nextLineMinY - pageTop)))
+            }
+
+            pages.append(
+                PureReadPageSlice(
+                    index: pages.count,
+                    range: pageRange,
+                    text: sliceText,
+                    originY: pageTop,
+                    visibleHeight: visibleHeight
+                )
+            )
+            lineIdx = endIdx + 1
+        }
+
+        return PureReadChapterLayout(
+            fullText: fullText,
+            chapterTitle: chapterTitle,
+            pages: pages
+        )
     }
 
+    /// 使用与 `UITextView` 完全一致的 TextKit 1 `NSLayoutManager` 整章排版渲染指定页位图，确保拖页/卷页与落页零跳变。
     @MainActor
     static func renderPageImage(
-        text: String,
+        fullText: String,
         chapterTitle: String? = nil,
+        page: PureReadPageSlice,
         size: CGSize,
         spec: PureReadTypographySpec,
         backgroundColor: UIColor,
@@ -303,31 +423,43 @@ enum PureReadPaginator {
     ) -> UIImage {
         var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
         backgroundColor.getRed(&r, green: &g, blue: &b, alpha: &a)
-        let cacheKey = "\(text.hashValue)|\(chapterTitle ?? "")|\(Int(size.width))x\(Int(size.height))|\(spec.signature)|\(Int(insets.top))-\(Int(insets.left))-\(Int(insets.bottom))-\(Int(insets.right))|\(Int(r*255))-\(Int(g*255))-\(Int(b*255))|\(highlights.count)" as NSString
+        let cacheKey = "\(fullText.hashValue)|p\(page.index)|\(Int(page.originY * 10))|\(Int(page.visibleHeight * 10))|\(Int(size.width))x\(Int(size.height))|\(spec.signature)|\(Int(insets.top))-\(Int(insets.left))-\(Int(insets.bottom))-\(Int(insets.right))|\(Int(r*255))-\(Int(g*255))-\(Int(b*255))|\(highlights.count)" as NSString
         if let cached = snapshotCache.object(forKey: cacheKey) {
             return cached
         }
 
         let safeSize = CGSize(width: max(1, size.width), height: max(1, size.height))
+        let drawWidth = max(1, safeSize.width - insets.left - insets.right)
         let attributed = buildAttributedString(
-            text: text,
+            text: fullText,
             chapterTitle: chapterTitle,
             spec: spec,
             textColor: textColor,
             highlights: highlights,
             isDark: isDark
         )
+        let storage = NSTextStorage(attributedString: attributed)
+        let layoutManager = NSLayoutManager()
+        layoutManager.usesFontLeading = true
+        layoutManager.hyphenationFactor = 0
+        let container = NSTextContainer(size: CGSize(width: drawWidth, height: .greatestFiniteMagnitude))
+        container.lineFragmentPadding = 0
+        layoutManager.addTextContainer(container)
+        storage.addLayoutManager(layoutManager)
+        layoutManager.ensureLayout(for: container)
+
+        let fullGlyphRange = layoutManager.glyphRange(for: container)
         let renderer = UIGraphicsImageRenderer(size: safeSize)
         let img = renderer.image { ctx in
             backgroundColor.setFill()
             ctx.fill(CGRect(origin: .zero, size: safeSize))
-            let drawRect = CGRect(
-                x: insets.left,
-                y: insets.top,
-                width: max(1, safeSize.width - insets.left - insets.right),
-                height: max(1, safeSize.height - insets.top - insets.bottom)
-            )
-            attributed.draw(with: drawRect, options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil)
+            let clipHeight = min(max(1, page.visibleHeight), max(1, safeSize.height - insets.top - insets.bottom))
+            ctx.cgContext.saveGState()
+            ctx.cgContext.clip(to: CGRect(x: insets.left, y: insets.top, width: drawWidth, height: clipHeight))
+            let drawOrigin = CGPoint(x: insets.left, y: insets.top - page.originY)
+            layoutManager.drawBackground(forGlyphRange: fullGlyphRange, at: drawOrigin)
+            layoutManager.drawGlyphs(forGlyphRange: fullGlyphRange, at: drawOrigin)
+            ctx.cgContext.restoreGState()
         }
         snapshotCache.setObject(img, forKey: cacheKey)
         return img
@@ -335,8 +467,9 @@ enum PureReadPaginator {
 
     @MainActor
     static func renderPageSnapshot(
-        text: String,
+        fullText: String,
         chapterTitle: String? = nil,
+        page: PureReadPageSlice,
         size: CGSize,
         spec: PureReadTypographySpec,
         backgroundColor: UIColor,
@@ -344,8 +477,9 @@ enum PureReadPaginator {
         insets: UIEdgeInsets
     ) -> UIImageView {
         let img = renderPageImage(
-            text: text,
+            fullText: fullText,
             chapterTitle: chapterTitle,
+            page: page,
             size: size,
             spec: spec,
             backgroundColor: backgroundColor,
@@ -366,12 +500,12 @@ struct PureReadInlineHighlight {
     let tint: UIColor
 }
 
-/// 驱动已迁入的 `MetalPageCurlRenderer` 的 SwiftUI 3D 翻页载体视图（支持正反向卷页、归一化手指锚点与像素级排版对齐）。
+/// 驱动已迁入的 `MetalPageCurlRenderer` 的 SwiftUI 3D 翻页载体视图（复用整章 TextKit 1 像素级快照，零跳变）。
 struct PureReadMetalCurlCanvasView: UIViewRepresentable {
-    let frontText: String
-    let backText: String
-    var frontChapterTitle: String? = nil
-    var backChapterTitle: String? = nil
+    let fullText: String
+    let chapterTitle: String?
+    let frontPage: PureReadPageSlice
+    let backPage: PureReadPageSlice
     let fraction: CGFloat
     let anchorY: CGFloat?
     let forward: Bool
@@ -397,18 +531,17 @@ struct PureReadMetalCurlCanvasView: UIViewRepresentable {
     func updateUIView(_ uiView: UIView, context: Context) {
         let size = uiView.bounds.size
         guard size.width > 10, size.height > 10 else { return }
-        let movingText = forward ? frontText : backText
-        let underText = forward ? backText : frontText
-        let movingTitle = forward ? frontChapterTitle : backChapterTitle
-        let underTitle = forward ? backChapterTitle : frontChapterTitle
+        let movingPage = forward ? frontPage : backPage
+        let underPage = forward ? backPage : frontPage
         let effectiveFraction = forward ? fraction : max(0, min(1, 1 - fraction))
 
-        let key = "\(movingText.hashValue)-\(underText.hashValue)-\(Int(size.width))x\(Int(size.height))-\(forward)-\(spec.signature)-\(Int(insets.top))-\(Int(insets.left))-\(Int(insets.bottom))-\(Int(insets.right))"
+        let key = "\(fullText.hashValue)-p\(movingPage.index)-p\(underPage.index)-\(Int(size.width))x\(Int(size.height))-\(forward)-\(spec.signature)-\(Int(insets.top))-\(Int(insets.left))-\(Int(insets.bottom))-\(Int(insets.right))"
         if context.coordinator.lastKey != key || context.coordinator.rig == nil {
             context.coordinator.rig?.teardown()
             let moving = PureReadPaginator.renderPageSnapshot(
-                text: movingText,
-                chapterTitle: movingTitle,
+                fullText: fullText,
+                chapterTitle: chapterTitle,
+                page: movingPage,
                 size: size,
                 spec: spec,
                 backgroundColor: backgroundColor,
@@ -416,8 +549,9 @@ struct PureReadMetalCurlCanvasView: UIViewRepresentable {
                 insets: insets
             )
             let underneath = PureReadPaginator.renderPageSnapshot(
-                text: underText,
-                chapterTitle: underTitle,
+                fullText: fullText,
+                chapterTitle: chapterTitle,
+                page: underPage,
                 size: size,
                 spec: spec,
                 backgroundColor: backgroundColor,

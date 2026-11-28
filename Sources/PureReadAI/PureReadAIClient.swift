@@ -230,6 +230,7 @@ public enum PureReadAIError: Error, LocalizedError, Sendable {
     case invalidEndpoint
     case httpError(Int, String)
     case invalidResponse
+    case budgetExceeded(String)
 
     public var errorDescription: String? {
         switch self {
@@ -237,6 +238,7 @@ public enum PureReadAIError: Error, LocalizedError, Sendable {
         case .invalidEndpoint: return "AI 接口地址无效"
         case .httpError(let code, let msg): return "AI 接口返回 HTTP \(code)：\(msg)"
         case .invalidResponse: return "AI 返回内容解析失败"
+        case .budgetExceeded(let reason): return reason
         }
     }
 }
@@ -399,6 +401,31 @@ public actor PureReadAIService {
         return (system, parts.joined(separator: "\n\n"))
     }
 
+    /// 检查本地设置的每日/每月 Token 预算熔断上限。
+    private func enforceTokenBudgetIfNeeded() async throws {
+        let dailyLimit = UserDefaults.standard.integer(forKey: "pureread.aiDailyTokenLimit")
+        let monthlyLimit = UserDefaults.standard.integer(forKey: "pureread.aiMonthlyTokenLimit")
+        guard dailyLimit > 0 || monthlyLimit > 0 else { return }
+        let records = await loadUsageRecords()
+        let cal = Calendar.current
+        let now = Date()
+        if dailyLimit > 0 {
+            let todayTotal = records.filter { cal.isDateInToday($0.timestamp) }.reduce(0) { $0 + $1.totalTokens }
+            if todayTotal >= dailyLimit {
+                throw PureReadAIError.budgetExceeded("已达到今日 AI Token 预算上限（\(todayTotal)/\(dailyLimit)），可在「AI → 用量统计」中调整。")
+            }
+        }
+        if monthlyLimit > 0 {
+            let monthTotal = records.filter {
+                cal.component(.year, from: $0.timestamp) == cal.component(.year, from: now)
+                    && cal.component(.month, from: $0.timestamp) == cal.component(.month, from: now)
+            }.reduce(0) { $0 + $1.totalTokens }
+            if monthTotal >= monthlyLimit {
+                throw PureReadAIError.budgetExceeded("已达到本月 AI Token 预算上限（\(monthTotal)/\(monthlyLimit)），可在「AI → 用量统计」中调整。")
+            }
+        }
+    }
+
     // MARK: - 真 SSE 流式输出（首字秒现 + 随时取消）
 
     public func streamRequest(
@@ -416,6 +443,7 @@ public actor PureReadAIService {
         let cfg = await loadConfig()
         let key = await loadAPIKey()
         guard !key.isEmpty else { throw PureReadAIError.missingAPIKey }
+        try await enforceTokenBudgetIfNeeded()
 
         let url = try resolveCompletionsURL(baseURL: cfg.baseURL)
         let resolvedFeature: PureReadAIFeatureKind = feature ?? {

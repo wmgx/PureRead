@@ -12,6 +12,7 @@ struct PureReadAISettingsAndUsageView: View {
     @State private var modelFetchError: String? = nil
     @State private var isTesting = false
     @State private var testStatus: String? = nil
+    @State private var revealAPIKey = false
     @State private var records: [PureReadAIUsageRecord] = []
 
     // 阅读联动偏好
@@ -59,37 +60,72 @@ struct PureReadAISettingsAndUsageView: View {
 
     private var interfaceSection: some View {
         Section {
-            TextField(text: $config.baseURL, prompt: Text(verbatim: "https://api.openai.com/v1")) {
+            HStack(spacing: 8) {
                 Text("接口地址")
-            }
-            .keyboardType(.URL)
-            .textInputAutocapitalization(.never)
-            .autocorrectionDisabled()
-
-            SecureField("API Key（保存在本机应用配置）", text: $apiKey)
+                    .foregroundStyle(ReadingTheme.ink)
+                TextField(text: $config.baseURL, prompt: Text(verbatim: "https://api.openai.com/v1")) {
+                    Text("接口地址")
+                }
+                .multilineTextAlignment(.trailing)
+                .keyboardType(.URL)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
+            }
 
-            if !availableModels.isEmpty {
-                Picker("默认模型", selection: $config.model) {
-                    if !availableModels.contains(config.model) && !config.model.isEmpty {
-                        Text(config.model).tag(config.model)
-                    }
-                    ForEach(availableModels, id: \.self) { m in
-                        Text(m).tag(m)
+            HStack(spacing: 8) {
+                Text("API Key")
+                    .foregroundStyle(ReadingTheme.ink)
+                Group {
+                    if revealAPIKey {
+                        TextField("sk-...", text: $apiKey)
+                    } else {
+                        SecureField("sk-...", text: $apiKey)
                     }
                 }
-                TextField("自定义模型名称（可选）", text: $config.model)
+                .multilineTextAlignment(.trailing)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                Button {
+                    revealAPIKey.toggle()
+                } label: {
+                    Image(systemName: revealAPIKey ? "eye.slash" : "eye")
+                        .font(.subheadline)
+                        .foregroundStyle(ReadingTheme.secondaryInk)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(revealAPIKey ? "隐藏 API Key" : "显示 API Key")
+            }
+
+            HStack(spacing: 8) {
+                Text("默认模型")
+                    .foregroundStyle(ReadingTheme.ink)
+                TextField("输入或选择模型名称", text: $config.model)
+                    .multilineTextAlignment(.trailing)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-            } else {
-                HStack {
-                    TextField("默认模型名称", text: $config.model)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    if isLoadingModels {
-                        ProgressView().controlSize(.small)
+                    .foregroundStyle(ReadingTheme.secondaryInk)
+                if isLoadingModels {
+                    ProgressView().controlSize(.small)
+                } else if !availableModels.isEmpty {
+                    Menu {
+                        ForEach(availableModels, id: \.self) { m in
+                            Button {
+                                config.model = m
+                            } label: {
+                                if m == config.model {
+                                    Label(m, systemImage: "checkmark")
+                                } else {
+                                    Text(m)
+                                }
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(ReadingTheme.secondaryInk)
+                            .frame(width: 24, height: 24)
                     }
+                    .accessibilityLabel("选择模型")
                 }
             }
 
@@ -294,37 +330,51 @@ struct PureReadAIFeatureOverrideView: View {
     var body: some View {
         Form {
             Section {
-                if !availableModels.isEmpty {
-                    Picker("模型", selection: Binding(
-                        get: {
-                            let m = currentOverride.model.trimmingCharacters(in: .whitespacesAndNewlines)
-                            return m.isEmpty ? Self.followDefaultSentinel : m
-                        },
-                        set: { newVal in
+                HStack(spacing: 8) {
+                    Text("模型")
+                        .foregroundStyle(ReadingTheme.ink)
+                    TextField("跟随默认（\(config.model)）", text: $customModelText)
+                        .multilineTextAlignment(.trailing)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .foregroundStyle(ReadingTheme.secondaryInk)
+                        .onChange(of: customModelText) { val in
                             var ov = currentOverride
-                            ov.model = newVal == Self.followDefaultSentinel ? "" : newVal
-                            customModelText = ov.model
+                            ov.model = val.trimmingCharacters(in: .whitespacesAndNewlines)
                             saveOverride(ov)
                         }
-                    )) {
-                        Text("跟随默认（\(config.model)）").tag(Self.followDefaultSentinel)
-                        if !currentOverride.model.isEmpty && !availableModels.contains(currentOverride.model) {
-                            Text(currentOverride.model).tag(currentOverride.model)
+                    if !availableModels.isEmpty {
+                        Menu {
+                            Button {
+                                customModelText = ""
+                            } label: {
+                                if customModelText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    Label("跟随默认（\(config.model)）", systemImage: "checkmark")
+                                } else {
+                                    Text("跟随默认（\(config.model)）")
+                                }
+                            }
+                            Divider()
+                            ForEach(availableModels, id: \.self) { m in
+                                Button {
+                                    customModelText = m
+                                } label: {
+                                    if m == customModelText {
+                                        Label(m, systemImage: "checkmark")
+                                    } else {
+                                        Text(m)
+                                    }
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(ReadingTheme.secondaryInk)
+                                .frame(width: 24, height: 24)
                         }
-                        ForEach(availableModels, id: \.self) { m in
-                            Text(m).tag(m)
-                        }
+                        .accessibilityLabel("选择功能模型")
                     }
                 }
-
-                TextField("自定义模型名称（留空则跟随默认）", text: $customModelText)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .onChange(of: customModelText) { val in
-                        var ov = currentOverride
-                        ov.model = val.trimmingCharacters(in: .whitespacesAndNewlines)
-                        saveOverride(ov)
-                    }
 
                 Picker("思考深度", selection: $effortChoice) {
                     Text("跟随默认（\((PureReadAIReasoningEffort(rawValue: config.reasoningEffort) ?? .unspecified).displayName)）")

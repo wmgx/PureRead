@@ -18,6 +18,7 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
     @Published var isSynthesizing: Bool = false
     @Published var currentBookTitle: String = ""
     @Published var currentChapterTitle: String = ""
+    @Published var currentChapterIndex: Int? = nil
     @Published var activeBook: PureReadBook? = nil
     @Published var activeChapterBody: String = ""
     @Published var segments: [PureReadDialogueSegment] = []
@@ -70,6 +71,7 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
     override init() {
         super.init()
         synthesizer.delegate = self
+        synthesizer.usesApplicationAudioSession = true
         configureRemoteCommands()
         installAudioSessionObservers()
     }
@@ -78,9 +80,11 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
         book: PureReadBook? = nil,
         bookTitle: String,
         chapterTitle: String,
+        chapterIndex: Int? = nil,
         text: String,
         engine: PureReadTTSEngineConfig?,
-        apiKey: String?
+        apiKey: String?,
+        startingAtText: String? = nil
     ) {
         stop(clearCallbacks: false)
         let split = Self.buildSpeakableSegments(from: text, maxChars: maxSegmentChars)
@@ -88,13 +92,25 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
             lastError = "当前章节无可朗读正文"
             return
         }
+        let startIndex: Int
+        if let needleRaw = startingAtText?.trimmingCharacters(in: .whitespacesAndNewlines), !needleRaw.isEmpty {
+            let prefix = String(needleRaw.prefix(24))
+            if let matched = split.firstIndex(where: { $0.text.contains(prefix) || prefix.contains(String($0.text.prefix(min(18, $0.text.count)))) }) {
+                startIndex = matched
+            } else {
+                startIndex = 0
+            }
+        } else {
+            startIndex = 0
+        }
         generation &+= 1
         if let book { self.activeBook = book }
         self.activeChapterBody = text
         self.currentBookTitle = bookTitle
         self.currentChapterTitle = chapterTitle
+        self.currentChapterIndex = chapterIndex
         self.segments = split
-        self.currentSegmentIndex = 0
+        self.currentSegmentIndex = startIndex
         self.activeEngine = engine
         self.activeAPIKey = apiKey
         self.lastError = nil
@@ -105,7 +121,7 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
         startSilentKeepAliveIfNeeded()
         AmbientNoisePlayer.shared.startIfEnabled()
         updateNowPlaying()
-        schedulePrefetchWindow(around: 0)
+        schedulePrefetchWindow(around: startIndex)
         speakCurrentSegment()
     }
 
@@ -170,6 +186,7 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
         synthesizer.stopSpeaking(at: .immediate)
         stopSilentKeepAlive()
         endBackgroundAssertion()
+        UnifiedSpeechAudioEngine.shared.isCoordinatedExternally = false
         AmbientNoisePlayer.shared.stop()
         updateNowPlaying()
     }
@@ -234,7 +251,11 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
                 let nextSegments = Self.buildSpeakableSegments(from: next.body, maxChars: self.maxSegmentChars)
                 if !nextSegments.isEmpty {
                     self.cancelAllPrefetches()
+                    self.activeChapterBody = next.body
                     self.currentChapterTitle = next.title
+                    if let idx = self.currentChapterIndex {
+                        self.currentChapterIndex = idx + 1
+                    }
                     self.segments = nextSegments
                     self.currentSegmentIndex = 0
                     self.updateNowPlaying()
@@ -565,23 +586,32 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
 
     private func configureAudioSession() {
         let session = AVAudioSession.sharedInstance()
-        // 严禁设置 .mixWithOthers，保证独占锁屏 NowPlaying 控制权与后台保活优先级
-        try? session.setCategory(
-            .playback,
-            mode: .spokenAudio,
-            options: [.allowBluetooth, .allowBluetoothA2DP]
-        )
-        try? session.setActive(true)
+        // 注意：.allowBluetooth / .allowBluetoothA2DP 仅适用于 .playAndRecord/.record，
+        // 传给 .playback 会抛 OSStatus -50 (badParam) 导致会话停留在 .soloAmbient 从而熄屏停播！
+        // .playback + options: [] 原生支持蓝牙耳机/AirPlay 与熄屏/锁屏后台持续播放。
+        do {
+            if session.category != .playback || session.mode != .spokenAudio || !session.categoryOptions.isEmpty {
+                try session.setCategory(.playback, mode: .spokenAudio, options: [])
+            }
+            try session.setActive(true)
+            UnifiedSpeechAudioEngine.shared.isCoordinatedExternally = true
+        } catch {
+            PureReadDiagnostics.shared.record(.error, category: "TTS", message: "音频会话激活失败：\(error.localizedDescription)")
+        }
     }
 
-    /// 播放全零静音循环帧，防止切段网络等待的 1~3 秒空窗期内被 iOS 挂起进程。
+    /// 播放极低电平静音循环帧，防止切段网络等待或熄屏转场期间被 iOS 挂起进程。
     private func startSilentKeepAliveIfNeeded() {
         if let engine = keepAliveEngine, engine.isRunning { return }
+        stopSilentKeepAlive()
         let engine = AVAudioEngine()
         let playerNode = AVAudioPlayerNode()
         guard let format = AVAudioFormat(standardFormatWithSampleRate: 22050, channels: 1),
               let silentBuf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 22050) else { return }
         silentBuf.frameLength = 22050
+        if let ch = silentBuf.floatChannelData?[0] {
+            memset(ch, 0, Int(silentBuf.frameLength) * MemoryLayout<Float>.size)
+        }
         engine.attach(playerNode)
         engine.connect(playerNode, to: engine.mainMixerNode, format: format)
         engine.mainMixerNode.outputVolume = 0.0001
@@ -594,6 +624,7 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
         } catch {
             keepAliveEngine = nil
             keepAliveNode = nil
+            PureReadDiagnostics.shared.record(.warning, category: "TTS", message: "后台静音保活引擎启动失败：\(error.localizedDescription)")
         }
     }
 
@@ -657,6 +688,34 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
                 Task { @MainActor [weak self] in
                     if self?.isPlaying == true { self?.pause() }
                 }
+            }
+        }
+
+        // 熄屏 / 切后台瞬间：重申 .playback 音频会话与静音保活引擎，确保锁屏持续不断流
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.isPlaying else { return }
+                self.configureAudioSession()
+                self.startSilentKeepAliveIfNeeded()
+                self.updateNowPlaying()
+            }
+        }
+
+        NotificationCenter.default.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.isPlaying else { return }
+                self.stopSilentKeepAlive()
+                self.configureAudioSession()
+                self.startSilentKeepAliveIfNeeded()
+                self.speakCurrentSegment()
             }
         }
     }

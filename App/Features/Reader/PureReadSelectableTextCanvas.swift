@@ -2,29 +2,37 @@ import PureReadFoundation
 import SwiftUI
 import UIKit
 
-/// 原生跟手文字选择画布：
-/// - 仅在文本/排版签名真正变化且无活跃选区时更新 `attributedText`，彻底解决拖动选区手柄时因 SwiftUI 重绘导致选择态丢失的问题；
-/// - 通过 `selectedText` 与 `selectedRect` 实时回传选区内容及真实坐标矩形，供外层阅读器自动锁定翻页手势并在选区正上方/下方弹出跟手菜单。
+/// 原生跟手文字选择画布（单引擎整章 TextKit 1 + 精确行框遮罩）：
+/// - 整章富文本一次排版完成，翻页仅无动画平移 `contentOffset.y` 与遮罩窗口，彻底消除段中末行两端对齐跳变与首帧重排抖动；
+/// - 通过 `selectedText` 与 `selectedRect` 实时回传选区内容及可视区坐标矩形，供外层阅读器锁定翻页并锚定浮窗菜单。
 struct PureReadSelectableTextCanvas: UIViewRepresentable {
-    let text: String
+    let fullText: String
     var chapterTitle: String? = nil
+    let pageOriginY: CGFloat
+    let pageVisibleHeight: CGFloat
+    let viewportWidth: CGFloat
     let spec: PureReadTypographySpec
     let textColor: UIColor
     var highlights: [ReadingHighlight] = []
+    var activeSpokenText: String? = nil
+    var showParagraphPlayButtons: Bool = false
     var isDark: Bool = false
     @Binding var selectedText: String?
     @Binding var selectedRect: CGRect?
     let clearSelectionToken: UUID
     var onTap: ((CGPoint) -> Void)? = nil
+    var onSpeakParagraph: ((String) -> Void)? = nil
     var onScrollWheelTurn: ((Int) -> Void)? = nil
 
     final class Coordinator: NSObject, UITextViewDelegate, UIGestureRecognizerDelegate {
         @Binding var selectedText: String?
         @Binding var selectedRect: CGRect?
         var onTap: ((CGPoint) -> Void)?
+        var onSpeakParagraph: ((String) -> Void)?
         var onScrollWheelTurn: ((Int) -> Void)?
-        weak var textView: UITextView?
+        weak var textView: SilentMenuTextView?
         var lastRenderSignature: String = ""
+        var lastParagraphButtonsSignature: String = ""
         var lastClearToken: UUID = UUID()
         var lastSelectionActiveAt: Date = .distantPast
         var lastScrollWheelTurnAt: Date = .distantPast
@@ -33,11 +41,13 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
             selectedText: Binding<String?>,
             selectedRect: Binding<CGRect?>,
             onTap: ((CGPoint) -> Void)?,
+            onSpeakParagraph: ((String) -> Void)?,
             onScrollWheelTurn: ((Int) -> Void)?
         ) {
             self._selectedText = selectedText
             self._selectedRect = selectedRect
             self.onTap = onTap
+            self.onSpeakParagraph = onSpeakParagraph
             self.onScrollWheelTurn = onScrollWheelTurn
         }
 
@@ -65,7 +75,9 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
                     .map(\.rect)
                     .filter { !$0.isEmpty && $0.width > 0.5 && $0.height > 0.5 }
                 let union = rects.reduce(CGRect.null) { $0.union($1) }
-                let nextRect = !union.isNull ? union : textView.firstRect(for: textRange)
+                let rawRect = !union.isNull ? union : textView.firstRect(for: textRange)
+                // 转换到当前可视页坐标（扣除整章 contentOffset.y）
+                let nextRect = rawRect.offsetBy(dx: 0, dy: -textView.contentOffset.y)
                 if let prev = selectedRect {
                     let moved = abs(prev.minX - nextRect.minX) > 2
                         || abs(prev.minY - nextRect.minY) > 2
@@ -86,7 +98,14 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
                   Date().timeIntervalSince(lastSelectionActiveAt) > 0.25 else {
                 return
             }
-            onTap?(gesture.location(in: tv))
+            let raw = gesture.location(in: tv)
+            // 若点击落在段首朗读小按钮热区内，不触发正文翻页/呼出菜单
+            for btn in tv.paragraphPlayButtons where !btn.isHidden {
+                if btn.frame.insetBy(dx: -6, dy: -6).contains(raw) {
+                    return
+                }
+            }
+            onTap?(CGPoint(x: raw.x, y: raw.y - tv.contentOffset.y))
         }
 
         @MainActor
@@ -99,7 +118,6 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
             guard abs(dominant) > 22 else { return }
             lastScrollWheelTurnAt = now
             gesture.setTranslation(.zero, in: gesture.view)
-            // 向下/向左滚动翻下一页，向上/向右滚动翻上一页
             onScrollWheelTurn?(dominant < 0 ? 1 : -1)
         }
 
@@ -111,10 +129,129 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
         }
     }
 
-    /// 禁用系统默认弹出复制/查找气泡，避免与纯阅跟手选区菜单重叠冲突。
+    /// 禁用系统默认弹出复制/查找气泡，并在 layoutSubviews 中彻底屏蔽 UIKit 隐式排版动画与页窗口遮罩同步。
     final class SilentMenuTextView: UITextView {
+        private let pageMaskLayer = CALayer()
+        var targetOriginY: CGFloat = 0
+        var targetVisibleHeight: CGFloat = 0
+        var paragraphPlayButtons: [UIButton] = []
+
+        override init(frame: CGRect, textContainer: NSTextContainer?) {
+            super.init(frame: frame, textContainer: textContainer)
+        }
+
+        required init?(coder: NSCoder) {
+            super.init(coder: coder)
+        }
+
+        override var intrinsicContentSize: CGSize {
+            CGSize(width: UIView.noIntrinsicMetric, height: UIView.noIntrinsicMetric)
+        }
+
         override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
             false
+        }
+
+        func configurePageMask() {
+            pageMaskLayer.backgroundColor = UIColor.black.cgColor
+            layer.mask = pageMaskLayer
+        }
+
+        func applyPageWindow(originY: CGFloat, visibleHeight: CGFloat) {
+            targetOriginY = originY
+            targetVisibleHeight = visibleHeight
+            UIView.performWithoutAnimation {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                let minBottomInset = max(bounds.height + 200, 1200)
+                if abs(textContainerInset.bottom - minBottomInset) > 1 {
+                    textContainerInset = UIEdgeInsets(top: 0, left: 0, bottom: minBottomInset, right: 0)
+                }
+                if abs(contentOffset.y - originY) > 0.25 || contentOffset.x != 0 {
+                    setContentOffset(CGPoint(x: 0, y: originY), animated: false)
+                }
+                let clipH = visibleHeight > 1 ? min(max(bounds.height, visibleHeight), visibleHeight) : bounds.height
+                pageMaskLayer.frame = CGRect(
+                    x: 0,
+                    y: originY,
+                    width: max(bounds.width, 1),
+                    height: max(clipH, 1)
+                )
+                CATransaction.commit()
+            }
+        }
+
+        /// 在朗读模式下，在当前可见页每一段的段首缩进位渲染精致的播控小圆钮（零正文重排，点击即从该段起播）。
+        func refreshParagraphPlayButtons(
+            enabled: Bool,
+            chapterTitle: String?,
+            activeSpokenText: String?,
+            textColor: UIColor,
+            isDark: Bool,
+            onSpeak: ((String) -> Void)?
+        ) {
+            for btn in paragraphPlayButtons {
+                btn.removeFromSuperview()
+            }
+            paragraphPlayButtons.removeAll()
+            guard enabled, let full = text, !full.isEmpty, targetVisibleHeight > 10 else { return }
+
+            let nsFull = full as NSString
+            let titlePrefixLen: Int
+            if let t = chapterTitle, !t.isEmpty, full.hasPrefix(t) {
+                titlePrefixLen = (t as NSString).length
+            } else {
+                titlePrefixLen = 0
+            }
+
+            let minY = targetOriginY - 2
+            let maxY = targetOriginY + targetVisibleHeight - 6
+            let spokenNorm = activeSpokenText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let spokenProbe = String(spokenNorm.prefix(min(14, spokenNorm.count)))
+
+            var cursor = 0
+            while cursor < nsFull.length {
+                let paraRange = nsFull.paragraphRange(for: NSRange(location: cursor, length: 0))
+                cursor = NSMaxRange(paraRange)
+                if paraRange.location < titlePrefixLen { continue }
+
+                let rawPara = nsFull.substring(with: paraRange).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard rawPara.count >= 2 else { continue }
+
+                let glyphIdx = layoutManager.glyphIndexForCharacter(at: paraRange.location)
+                guard glyphIdx < layoutManager.numberOfGlyphs else { continue }
+                let lineRect = layoutManager.lineFragmentUsedRect(forGlyphAt: glyphIdx, effectiveRange: nil)
+                guard lineRect.midY >= minY && lineRect.midY <= maxY else { continue }
+
+                let isSpeakingThis = !spokenProbe.isEmpty && rawPara.contains(spokenProbe)
+                let btnSize: CGFloat = 20
+                let btn = UIButton(type: .system)
+                btn.frame = CGRect(x: 0, y: round(lineRect.midY - btnSize / 2), width: btnSize, height: btnSize)
+                let sym = isSpeakingThis ? "waveform" : "play.fill"
+                let symCfg = UIImage.SymbolConfiguration(pointSize: isSpeakingThis ? 10 : 8.5, weight: .bold)
+                btn.setImage(UIImage(systemName: sym, withConfiguration: symCfg), for: .normal)
+                btn.tintColor = isSpeakingThis
+                    ? (isDark ? UIColor(red: 0.98, green: 0.80, blue: 0.36, alpha: 1) : UIColor(red: 0.76, green: 0.48, blue: 0.14, alpha: 1))
+                    : textColor.withAlphaComponent(0.55)
+                btn.backgroundColor = isSpeakingThis
+                    ? (isDark ? UIColor(red: 0.96, green: 0.78, blue: 0.34, alpha: 0.22) : UIColor(red: 0.95, green: 0.76, blue: 0.30, alpha: 0.24))
+                    : textColor.withAlphaComponent(isDark ? 0.14 : 0.08)
+                btn.layer.cornerRadius = btnSize / 2
+                btn.accessibilityLabel = isSpeakingThis ? "正在朗读此段" : "从本段开始朗读"
+                btn.addAction(UIAction { _ in
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    onSpeak?(rawPara)
+                }, for: .touchUpInside)
+                addSubview(btn)
+                paragraphPlayButtons.append(btn)
+            }
+        }
+
+        override func layoutSubviews() {
+            UIView.performWithoutAnimation {
+                super.layoutSubviews()
+                applyPageWindow(originY: targetOriginY, visibleHeight: targetVisibleHeight)
+            }
         }
     }
 
@@ -123,27 +260,44 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
             selectedText: $selectedText,
             selectedRect: $selectedRect,
             onTap: onTap,
+            onSpeakParagraph: onSpeakParagraph,
             onScrollWheelTurn: onScrollWheelTurn
         )
     }
 
-    func makeUIView(context: Context) -> UITextView {
-        // 使用 TextKit 1 同步布局构造，彻底避免 iOS 16+ TextKit 2 首帧延后排版引起的行距/段距跳变
-        let tv: SilentMenuTextView
-        if #available(iOS 16.0, *) {
-            tv = SilentMenuTextView(usingTextLayoutManager: false)
-        } else {
-            tv = SilentMenuTextView()
-        }
+    func makeUIView(context: Context) -> SilentMenuTextView {
+        // 显式构造 TextKit 1 (NSLayoutManager) 并走 designated init，彻底避免 usingTextLayoutManager 工厂方法跳过 Swift 子类存储属性初始化的闪退，且全版本 iOS 15+ 严格一致
+        let storage = NSTextStorage()
+        let lm = NSLayoutManager()
+        lm.usesFontLeading = true
+        lm.hyphenationFactor = 0
+        let tc = NSTextContainer(size: CGSize(width: max(1, viewportWidth), height: .greatestFiniteMagnitude))
+        tc.lineFragmentPadding = 0
+        lm.addTextContainer(tc)
+        storage.addLayoutManager(lm)
+
+        let tv = SilentMenuTextView(
+            frame: CGRect(x: 0, y: 0, width: max(1, viewportWidth), height: max(1, pageVisibleHeight)),
+            textContainer: tc
+        )
         tv.isEditable = false
         tv.isSelectable = true
         tv.isScrollEnabled = false
+        tv.contentInsetAdjustmentBehavior = .never
+        tv.showsVerticalScrollIndicator = false
+        tv.showsHorizontalScrollIndicator = false
         tv.backgroundColor = .clear
-        tv.textContainerInset = .zero
+        tv.textContainerInset = UIEdgeInsets(top: 0, left: 0, bottom: 1200, right: 0)
         tv.textContainer.lineFragmentPadding = 0
+        tv.layoutManager.usesFontLeading = true
+        tv.layoutManager.hyphenationFactor = 0
         tv.dataDetectorTypes = []
         tv.delegate = context.coordinator
         tv.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        tv.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+        tv.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        tv.setContentHuggingPriority(.defaultLow, for: .vertical)
+        tv.configurePageMask()
 
         let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleSingleTap(_:)))
         tap.numberOfTapsRequired = 1
@@ -151,7 +305,6 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
         tap.delegate = context.coordinator
         tv.addGestureRecognizer(tap)
 
-        // 鼠标滚轮 & 触控板双指滚动翻页（不影响触摸手势）
         let scrollPan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePointerScroll(_:)))
         scrollPan.allowedScrollTypesMask = .all
         scrollPan.allowedTouchTypes = []
@@ -159,15 +312,40 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
         tv.addGestureRecognizer(scrollPan)
 
         context.coordinator.textView = tv
-        // 首帧即写入完整富文本（行距/段距/标题样式/高亮），杜绝空视图闪屏或进入页面后二次重排跳变
         let sig = computeRenderSignature()
         context.coordinator.lastRenderSignature = sig
-        tv.attributedText = buildAttributedText()
+        let btnSig = computeParagraphButtonSignature()
+        context.coordinator.lastParagraphButtonsSignature = btnSig
+        UIView.performWithoutAnimation {
+            tv.attributedText = buildAttributedText()
+            if viewportWidth > 10 {
+                tv.textContainer.size = CGSize(width: viewportWidth, height: .greatestFiniteMagnitude)
+                tv.layoutManager.ensureLayout(for: tv.textContainer)
+            }
+            tv.applyPageWindow(originY: pageOriginY, visibleHeight: pageVisibleHeight)
+            tv.refreshParagraphPlayButtons(
+                enabled: showParagraphPlayButtons,
+                chapterTitle: chapterTitle,
+                activeSpokenText: activeSpokenText,
+                textColor: textColor,
+                isDark: isDark,
+                onSpeak: onSpeakParagraph
+            )
+        }
         return tv
     }
 
-    func updateUIView(_ uiView: UITextView, context: Context) {
+    @available(iOS 16.0, *)
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: SilentMenuTextView, context: Context) -> CGSize? {
+        CGSize(
+            width: max(1, proposal.width ?? viewportWidth),
+            height: max(1, proposal.height ?? pageVisibleHeight)
+        )
+    }
+
+    func updateUIView(_ uiView: SilentMenuTextView, context: Context) {
         context.coordinator.onTap = onTap
+        context.coordinator.onSpeakParagraph = onSpeakParagraph
         context.coordinator.onScrollWheelTurn = onScrollWheelTurn
         context.coordinator.textView = uiView
 
@@ -186,14 +364,31 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
         }
 
         let signature = computeRenderSignature()
-        guard context.coordinator.lastRenderSignature != signature else { return }
-        context.coordinator.lastRenderSignature = signature
-
-        UIView.performWithoutAnimation {
-            uiView.attributedText = buildAttributedText()
-            if uiView.bounds.width > 10 {
-                uiView.layoutManager.ensureLayout(for: uiView.textContainer)
+        if context.coordinator.lastRenderSignature != signature {
+            context.coordinator.lastRenderSignature = signature
+            UIView.performWithoutAnimation {
+                uiView.attributedText = buildAttributedText()
+                let targetWidth = max(uiView.bounds.width, viewportWidth)
+                if targetWidth > 10 {
+                    uiView.textContainer.size = CGSize(width: targetWidth, height: .greatestFiniteMagnitude)
+                    uiView.layoutManager.ensureLayout(for: uiView.textContainer)
+                }
             }
+        }
+        // 翻页仅无动画平移 contentOffset.y 与更新页窗口遮罩，零重排、零闪烁
+        uiView.applyPageWindow(originY: pageOriginY, visibleHeight: pageVisibleHeight)
+
+        let btnSig = computeParagraphButtonSignature()
+        if context.coordinator.lastParagraphButtonsSignature != btnSig {
+            context.coordinator.lastParagraphButtonsSignature = btnSig
+            uiView.refreshParagraphPlayButtons(
+                enabled: showParagraphPlayButtons,
+                chapterTitle: chapterTitle,
+                activeSpokenText: activeSpokenText,
+                textColor: textColor,
+                isDark: isDark,
+                onSpeak: onSpeakParagraph
+            )
         }
     }
 
@@ -201,7 +396,12 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
         var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
         textColor.getRed(&r, green: &g, blue: &b, alpha: &a)
         let hlSig = highlights.map { "\($0.id):\($0.color.rawValue):\($0.style.rawValue):\($0.quote.count)" }.joined(separator: ",")
-        return "\(text.hashValue)|\(text.count)|\(chapterTitle ?? "")|\(spec.signature)|\(isDark)|\(Int(r * 255))-\(Int(g * 255))-\(Int(b * 255))|\(hlSig.hashValue)"
+        return "\(fullText.hashValue)|\(fullText.count)|\(chapterTitle ?? "")|\(spec.signature)|\(isDark)|\(Int(r * 255))-\(Int(g * 255))-\(Int(b * 255))|\(hlSig.hashValue)|\(activeSpokenText?.hashValue ?? 0)"
+    }
+
+    private func computeParagraphButtonSignature() -> String {
+        guard showParagraphPlayButtons else { return "off" }
+        return "on|\(fullText.hashValue)|\(Int(pageOriginY))|\(Int(pageVisibleHeight))|\(isDark)|\(activeSpokenText?.hashValue ?? 0)"
     }
 
     private func buildAttributedText() -> NSAttributedString {
@@ -216,11 +416,12 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
             return PureReadInlineHighlight(quote: hl.quote, styleRaw: styleRaw, tint: tint)
         }
         return PureReadPaginator.buildAttributedString(
-            text: text,
+            text: fullText,
             chapterTitle: chapterTitle,
             spec: spec,
             textColor: textColor,
             highlights: inlineHighlights,
+            activeSpokenText: activeSpokenText,
             isDark: isDark
         )
     }
@@ -248,62 +449,74 @@ struct PureReadFloatingSelectionCallout: View {
     let onCancel: () -> Void
 
     var body: some View {
-        VStack(spacing: 10) {
-            // 顶行：一键划线 + 5 色圆点 + 3 种样式
-            HStack(spacing: 8) {
+        let dark = colorScheme == .dark
+        VStack(spacing: 6) {
+            // 顶行：精致紧凑划线条（等距分布：一键划线胶囊 + 5 色同色环点 + 竖分割 + 3 种轻量化样式图标）
+            HStack(spacing: 0) {
                 Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     onQuickHighlight(activeColor, activeStyle)
                 } label: {
-                    let rgb = activeColor.rgb(isDark: colorScheme == .dark)
+                    let rgb = activeColor.rgb(isDark: dark)
                     Text("划线")
-                        .font(.caption.weight(.semibold))
+                        .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(ReadingTheme.ink)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 5)
-                        .background(Color(red: rgb.red, green: rgb.green, blue: rgb.blue).opacity(0.45), in: Capsule())
+                        .background(
+                            Color(red: rgb.red, green: rgb.green, blue: rgb.blue).opacity(dark ? 0.34 : 0.26),
+                            in: Capsule()
+                        )
                 }
                 .buttonStyle(.plain)
 
-                HStack(spacing: 7) {
-                    ForEach(HighlightColor.allCases, id: \.self) { color in
-                        let rgb = color.rgb(isDark: colorScheme == .dark)
-                        let isSelected = color == activeColor
-                        Button {
-                            onQuickHighlight(color, activeStyle)
-                        } label: {
+                Spacer(minLength: 4)
+
+                ForEach(HighlightColor.allCases, id: \.self) { color in
+                    let rgb = color.rgb(isDark: dark)
+                    let dotColor = Color(red: rgb.red, green: rgb.green, blue: rgb.blue)
+                    let isSelected = color == activeColor
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        onQuickHighlight(color, activeStyle)
+                    } label: {
+                        ZStack {
+                            if isSelected {
+                                Circle()
+                                    .strokeBorder(dotColor, lineWidth: 1.5)
+                                    .frame(width: 21, height: 21)
+                            }
                             Circle()
-                                .fill(Color(red: rgb.red, green: rgb.green, blue: rgb.blue))
-                                .frame(width: 20, height: 20)
-                                .overlay {
-                                    if isSelected {
-                                        Circle()
-                                            .strokeBorder(ReadingTheme.ink, lineWidth: 1.8)
-                                            .padding(-2)
-                                    }
-                                }
+                                .fill(dotColor)
+                                .frame(width: 15, height: 15)
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(color.displayName)
+                        .frame(width: 26, height: 30)
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(color.displayName)
                 }
+
+                Spacer(minLength: 2)
 
                 Rectangle()
-                    .fill(ReadingTheme.separator)
-                    .frame(width: 0.5, height: 18)
+                    .fill(ReadingTheme.separator.opacity(0.65))
+                    .frame(width: 0.5, height: 15)
 
-                HStack(spacing: 6) {
-                    styleButton(.marker, icon: "highlighter", label: "荧光")
-                    styleButton(.underline, icon: "underline", label: "下划线")
-                    styleButton(.wavy, icon: "scribble.variable", label: "波浪线")
-                }
+                Spacer(minLength: 2)
+
+                styleButton(.marker, icon: "highlighter", label: "荧光")
+                styleButton(.underline, icon: "underline", label: "下划线")
+                styleButton(.wavy, icon: "scribble.variable", label: "波浪线")
             }
+            .frame(height: 32)
 
             Rectangle()
-                .fill(ReadingTheme.separator)
+                .fill(ReadingTheme.separator.opacity(0.45))
                 .frame(height: 0.5)
 
-            // 底行：5 列 × 2 行完整操作网格
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 5), spacing: 8) {
+            // 底行：紧凑 5 列 × 2 行操作网格（44pt 精致单元行高）
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 2), count: 5), spacing: 4) {
                 gridAction("复制", icon: "doc.on.doc", action: onCopy)
                 gridAction("写想法", icon: "square.and.pencil", action: onNote)
                 gridAction("AI 释义", icon: "sparkles", action: onAIExplain)
@@ -313,46 +526,48 @@ struct PureReadFloatingSelectionCallout: View {
                 gridAction("金句卡", icon: "quote.opening", action: onQuoteCard)
                 gridAction("搜本书", icon: "magnifyingglass", action: onSearchInBook)
                 gridAction("净化", icon: "line.3.horizontal.decrease.circle", action: onReplaceRule)
-                gridAction("取消", icon: "xmark", action: onCancel)
+                gridAction("取消", icon: "xmark", muted: true, action: onCancel)
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-        .frame(maxWidth: 344)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(maxWidth: 336)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.6)
+                .strokeBorder(ReadingTheme.separator.opacity(dark ? 0.55 : 0.38), lineWidth: 0.5)
         }
-        .shadow(color: .black.opacity(0.20), radius: 16, y: 6)
+        .shadow(color: .black.opacity(dark ? 0.34 : 0.18), radius: 18, y: 6)
     }
 
     private func styleButton(_ style: HighlightStyle, icon: String, label: String) -> some View {
         let active = style == activeStyle
         return Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
             onQuickHighlight(activeColor, style)
         } label: {
             Image(systemName: icon)
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(active ? ReadingTheme.onAccent : ReadingTheme.ink)
-                .frame(width: 24, height: 24)
-                .background(active ? ReadingTheme.accentFill : Color.clear, in: Circle())
+                .font(.system(size: 12, weight: active ? .bold : .regular))
+                .foregroundStyle(active ? ReadingTheme.ink : ReadingTheme.secondaryInk)
+                .frame(width: 26, height: 28)
+                .background(active ? ReadingTheme.accentSoft : Color.clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)
     }
 
-    private func gridAction(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
+    private func gridAction(_ title: String, icon: String, muted: Bool = false, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             VStack(spacing: 4) {
                 Image(systemName: icon)
                     .font(.system(size: 14, weight: .medium))
-                    .frame(height: 18)
+                    .frame(height: 17)
                 Text(title)
-                    .font(.system(size: 10, weight: .medium))
+                    .font(.system(size: 11, weight: .medium))
                     .lineLimit(1)
             }
-            .foregroundStyle(ReadingTheme.ink)
+            .foregroundStyle(muted ? ReadingTheme.secondaryInk : ReadingTheme.ink)
             .frame(maxWidth: .infinity)
             .frame(height: 44)
             .contentShape(Rectangle())

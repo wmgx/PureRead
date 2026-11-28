@@ -329,195 +329,237 @@ struct PureReadChangeSourceSheet: View {
 
 // MARK: - 2. 阅读页内朗读悬浮胶囊（可上下拖动、贴边收起耳标、进度环播控、自由翻页回位条）
 
+/// 内侧圆角、贴边平直的耳标形状（靠右停靠圆左上/左下，靠左停靠圆右上/右下）。
+private struct PureReadEdgeDockTabShape: Shape {
+    let dockTrailing: Bool
+    let radius: CGFloat
+
+    func path(in rect: CGRect) -> Path {
+        let corners: UIRectCorner = dockTrailing ? [.topLeft, .bottomLeft] : [.topRight, .bottomRight]
+        let bezier = UIBezierPath(
+            roundedRect: rect,
+            byRoundingCorners: corners,
+            cornerRadii: CGSize(width: radius, height: radius)
+        )
+        return Path(bezier.cgPath)
+    }
+}
+
 struct PureReadReaderFloatingAudioCapsule: View {
     @ObservedObject var audio: PureReadAudioPlaybackController
     let book: PureReadBook
-    let currentChapterTitle: String?
+    let isViewingDifferentPosition: Bool
+    let surfaceColor: Color
+    let inkColor: Color
     let liftForBottomChrome: Bool
     let onExpandFullScreen: () -> Void
-    let onReturnToSpokenChapter: () -> Void
+    let onReturnToSpokenPosition: () -> Void
     let onSpeakFromCurrentPage: () -> Void
 
     @State private var isCollapsed = false
-    @State private var dockTrailing = false
+    @State private var dockTrailing = true
     @State private var verticalOffset: CGFloat = 0
     @State private var dragDelta: CGSize = .zero
+    @State private var bufferSpinnerAngle: Double = 0
 
     private var chapterProgress: Double {
         guard !audio.segments.isEmpty else { return 0 }
         return min(1.0, max(0.0, Double(audio.currentSegmentIndex + 1) / Double(audio.segments.count)))
     }
 
-    private var isViewingDifferentChapter: Bool {
-        guard let cur = currentChapterTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !cur.isEmpty,
-              !audio.currentChapterTitle.isEmpty else {
-            return false
-        }
-        return cur != audio.currentChapterTitle
-    }
-
     var body: some View {
         GeometryReader { geo in
-            let baseBottom: CGFloat = liftForBottomChrome ? 210 : 42
-            let maxUp = -max(60, geo.size.height - baseBottom - 120)
+            let bottomDriftBarHeight: CGFloat = (isViewingDifferentPosition && !liftForBottomChrome) ? 54 : 0
+            let baseBottom: CGFloat = liftForBottomChrome ? 216 : (40 + bottomDriftBarHeight)
+            let maxUp = -max(60, geo.size.height - baseBottom - 116)
             let clampedVertical = min(0, max(maxUp, verticalOffset + dragDelta.height))
             let horizontalFollow: CGFloat = isCollapsed
-                ? (dockTrailing ? min(0, max(-36, dragDelta.width)) : max(0, min(36, dragDelta.width)))
+                ? (dockTrailing ? min(0, max(-32, dragDelta.width)) : max(0, min(32, dragDelta.width)))
                 : dragDelta.width
 
             ZStack(alignment: .bottom) {
-                // 当用户边听边自由翻到其他章节时，底部中央浮出「原进度 | × | 从本页听」胶囊
-                if isViewingDifferentChapter && !liftForBottomChrome {
+                // 边听边自由翻页（支持同章翻页或跨章浏览）时，底部中央浮出「原进度 | × | 从本页听」回位胶囊
+                if isViewingDifferentPosition && !liftForBottomChrome {
                     HStack(spacing: 0) {
-                        Button(action: onReturnToSpokenChapter) {
+                        Button(action: onReturnToSpokenPosition) {
                             Label("原进度", systemImage: "arrow.uturn.backward")
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(ReadingTheme.ink)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 8)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(inkColor)
+                                .padding(.horizontal, 13)
+                                .padding(.vertical, 9)
                         }
                         .buttonStyle(.plain)
 
-                        Rectangle().fill(ReadingTheme.separator).frame(width: 0.5, height: 18)
+                        Rectangle().fill(inkColor.opacity(0.14)).frame(width: 0.5, height: 18)
 
                         Button {
                             audio.stop()
                         } label: {
                             Image(systemName: "xmark")
                                 .font(.caption.weight(.semibold))
-                                .foregroundStyle(ReadingTheme.secondaryInk)
-                                .frame(width: 34, height: 32)
+                                .foregroundStyle(inkColor.opacity(0.65))
+                                .frame(width: 34, height: 34)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("停止朗读")
 
-                        Rectangle().fill(ReadingTheme.separator).frame(width: 0.5, height: 18)
+                        Rectangle().fill(inkColor.opacity(0.14)).frame(width: 0.5, height: 18)
 
                         Button(action: onSpeakFromCurrentPage) {
                             Label("从本页听", systemImage: "headphones")
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(ReadingTheme.ink)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 8)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(inkColor)
+                                .padding(.horizontal, 13)
+                                .padding(.vertical, 9)
                         }
                         .buttonStyle(.plain)
                     }
-                    .background(.ultraThinMaterial, in: Capsule())
+                    .background(surfaceColor.opacity(0.96), in: Capsule())
                     .overlay {
-                        Capsule().strokeBorder(ReadingTheme.separator, lineWidth: 0.6)
+                        Capsule().strokeBorder(inkColor.opacity(0.12), lineWidth: 0.5)
                     }
-                    .shadow(color: .black.opacity(0.14), radius: 10, y: 3)
+                    .shadow(color: .black.opacity(0.18), radius: 10, y: 2)
                     .padding(.bottom, 18)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
 
-                // 贴边悬浮胶囊（展开 56pt / 收起 26×48pt 耳标）
+                // 贴边悬浮胶囊（展开 56pt 实体主题胶囊 / 收起 26×48pt 内圆外平耳标；拖动手势仅绑胶囊本体，绝不截获空白区翻页）
                 HStack {
                     if dockTrailing { Spacer() }
 
-                    if isCollapsed {
-                        collapsedEdgeTab
-                    } else {
-                        expandedCapsule
+                    Group {
+                        if isCollapsed {
+                            collapsedEdgeTab
+                        } else {
+                            expandedCapsule
+                        }
                     }
+                    .highPriorityGesture(
+                        DragGesture(minimumDistance: 6)
+                            .onChanged { value in
+                                dragDelta = value.translation
+                            }
+                            .onEnded { value in
+                                let clampedY = min(0, max(maxUp, verticalOffset + value.translation.height))
+                                withAnimation(.spring(response: 0.30, dampingFraction: 0.85)) {
+                                    verticalOffset = clampedY
+                                    if isCollapsed {
+                                        if (dockTrailing && value.translation.width < -24) || (!dockTrailing && value.translation.width > 24) {
+                                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                            isCollapsed = false
+                                        }
+                                    } else {
+                                        if (dockTrailing && value.translation.width > 28) || (!dockTrailing && value.translation.width < -28) {
+                                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                            isCollapsed = true
+                                        } else if abs(value.translation.width) > geo.size.width * 0.36 {
+                                            dockTrailing = value.translation.width > 0
+                                        }
+                                    }
+                                    dragDelta = .zero
+                                }
+                            }
+                    )
 
                     if !dockTrailing { Spacer() }
                 }
-                .padding(.horizontal, isCollapsed ? 0 : 14)
+                .padding(.horizontal, isCollapsed ? 0 : 12)
                 .padding(.bottom, baseBottom)
                 .offset(x: horizontalFollow, y: clampedVertical)
-                .highPriorityGesture(
-                    DragGesture(minimumDistance: 10)
-                        .onChanged { value in
-                            dragDelta = value.translation
-                        }
-                        .onEnded { value in
-                            let clampedY = min(0, max(maxUp, verticalOffset + value.translation.height))
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-                                verticalOffset = clampedY
-                                if isCollapsed {
-                                    if (dockTrailing && value.translation.width < -22) || (!dockTrailing && value.translation.width > 22) {
-                                        isCollapsed = false
-                                    }
-                                } else {
-                                    if (dockTrailing && value.translation.width > 40) || (!dockTrailing && value.translation.width < -40) {
-                                        isCollapsed = true
-                                    } else if abs(value.translation.width) > geo.size.width * 0.34 {
-                                        dockTrailing = value.translation.width > 0
-                                    }
-                                }
-                                dragDelta = .zero
-                            }
-                        }
-                )
+                .animation(.spring(response: 0.30, dampingFraction: 0.85), value: liftForBottomChrome)
+                .animation(.spring(response: 0.30, dampingFraction: 0.85), value: isViewingDifferentPosition)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
         }
     }
 
     private var expandedCapsule: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 0) {
             if !dockTrailing {
                 collapseButton
             }
 
-            // 圆形封面（点击展开全屏沉浸听书）
+            // 44×44 圆形封面（点击展开全屏沉浸听书）
             Button(action: onExpandFullScreen) {
                 PureReadBookCoverView(
                     title: book.name,
                     author: book.author,
                     coverURL: book.resolvedCoverUrl,
-                    cornerRadius: 20,
+                    cornerRadius: 22,
                     showsTitleOverlay: false
                 )
-                .frame(width: 40, height: 40)
+                .frame(width: 44, height: 44)
                 .clipShape(Circle())
                 .overlay {
-                    Circle().strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.6)
+                    Circle().strokeBorder(inkColor.opacity(0.12), lineWidth: 0.5)
                 }
             }
             .buttonStyle(.plain)
+            .padding(.trailing, 10)
             .accessibilityLabel("展开沉浸听书")
 
-            // 圆形播放/暂停 + 本章进度环
+            // 40×40 圆形播控 + 2pt 进度环（缓冲态为 24% 旋转弧）
             Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 audio.togglePlayPause()
             } label: {
                 ZStack {
                     Circle()
-                        .stroke(ReadingTheme.separator, lineWidth: 2.5)
-                    Circle()
-                        .trim(from: 0, to: max(0.05, chapterProgress))
-                        .stroke(ReadingTheme.accent, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
-                        .rotationEffect(.degrees(-90))
+                        .stroke(inkColor.opacity(0.15), lineWidth: 2)
                     if audio.isSynthesizing {
-                        ProgressView().controlSize(.mini)
+                        Circle()
+                            .trim(from: 0, to: 0.24)
+                            .stroke(inkColor.opacity(0.82), style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                            .rotationEffect(.degrees(bufferSpinnerAngle))
+                            .onAppear {
+                                bufferSpinnerAngle = 0
+                                withAnimation(.linear(duration: 1.0).repeatForever(autoreverses: false)) {
+                                    bufferSpinnerAngle = 360
+                                }
+                            }
                     } else {
-                        Image(systemName: audio.isPlaying ? "pause.fill" : "play.fill")
-                            .font(.system(size: 13, weight: .bold))
-                            .foregroundStyle(ReadingTheme.ink)
+                        Circle()
+                            .trim(from: 0, to: max(0.04, chapterProgress))
+                            .stroke(inkColor.opacity(0.80), style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                            .rotationEffect(.degrees(-90))
                     }
+                    Image(systemName: audio.isPlaying ? "pause.fill" : "play.fill")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(inkColor)
+                        .offset(x: audio.isPlaying ? 0 : 1)
                 }
-                .frame(width: 38, height: 38)
+                .frame(width: 40, height: 40)
+                .frame(minHeight: 44)
+                .contentShape(Circle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(audio.isPlaying ? "暂停朗读" : "继续朗读")
 
-            if let mins = audio.sleepMinutesRemaining {
-                Button(action: onExpandFullScreen) {
+            // 定时关闭倒计时区（无定时则保留 6pt 紧凑呼吸占位，均可点进沉浸听书）
+            Button(action: onExpandFullScreen) {
+                if let mins = audio.sleepMinutesRemaining {
                     Text("\(mins)分")
-                        .font(.caption2.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(ReadingTheme.secondaryInk)
+                        .font(.system(size: 13, weight: .medium).monospacedDigit())
+                        .foregroundStyle(inkColor.opacity(0.68))
+                        .padding(.horizontal, 8)
+                        .frame(height: 44)
+                } else {
+                    Color.clear
+                        .frame(width: 6, height: 44)
                 }
-                .buttonStyle(.plain)
             }
+            .buttonStyle(.plain)
 
+            // 40×44 关闭按钮
             Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 audio.stop()
             } label: {
                 Image(systemName: "xmark")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(ReadingTheme.secondaryInk)
-                    .frame(width: 28, height: 28)
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(inkColor.opacity(0.75))
+                    .frame(width: 40, height: 44)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("停止朗读")
@@ -526,27 +568,30 @@ struct PureReadReaderFloatingAudioCapsule: View {
                 collapseButton
             }
         }
-        .padding(.horizontal, 10)
-        .frame(height: 54)
-        .background(.ultraThinMaterial, in: Capsule())
+        .padding(.leading, dockTrailing ? 6 : 4)
+        .padding(.trailing, dockTrailing ? 4 : 8)
+        .frame(height: 56)
+        .background(surfaceColor, in: Capsule())
         .overlay {
-            Capsule().strokeBorder(ReadingTheme.separator, lineWidth: 0.6)
+            Capsule().strokeBorder(inkColor.opacity(0.10), lineWidth: 0.5)
         }
-        .shadow(color: .black.opacity(0.16), radius: 12, y: 4)
+        .shadow(color: .black.opacity(0.18), radius: 10, y: 2)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("reader.floatingAudioCapsule")
     }
 
     private var collapseButton: some View {
         Button {
-            withAnimation(.spring(response: 0.26, dampingFraction: 0.85)) {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
                 isCollapsed = true
             }
         } label: {
             Image(systemName: dockTrailing ? "chevron.right" : "chevron.left")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(ReadingTheme.secondaryInk)
-                .frame(width: 22, height: 32)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(inkColor.opacity(0.55))
+                .frame(width: 28, height: 44)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("收起听书浮窗")
@@ -554,26 +599,29 @@ struct PureReadReaderFloatingAudioCapsule: View {
 
     private var collapsedEdgeTab: some View {
         Button {
-            withAnimation(.spring(response: 0.26, dampingFraction: 0.85)) {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
                 isCollapsed = false
             }
         } label: {
             VStack(spacing: 4) {
-                Circle()
-                    .fill(audio.isPlaying ? Color.green : ReadingTheme.tertiaryInk)
-                    .frame(width: 6, height: 6)
                 Image(systemName: dockTrailing ? "chevron.left" : "chevron.right")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(ReadingTheme.ink)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(inkColor.opacity(0.85))
+                Circle()
+                    .fill(audio.isPlaying ? ReadingTheme.accent : inkColor.opacity(0.32))
+                    .frame(width: 4, height: 4)
             }
             .frame(width: 26, height: 48)
-            .background(.ultraThinMaterial)
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .background(
+                surfaceColor.opacity(0.95),
+                in: PureReadEdgeDockTabShape(dockTrailing: dockTrailing, radius: 14)
+            )
             .overlay {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(ReadingTheme.separator, lineWidth: 0.6)
+                PureReadEdgeDockTabShape(dockTrailing: dockTrailing, radius: 14)
+                    .stroke(inkColor.opacity(0.14), lineWidth: 0.5)
             }
-            .shadow(color: .black.opacity(0.14), radius: 8, y: 2)
+            .shadow(color: .black.opacity(0.18), radius: 8, y: 2)
         }
         .buttonStyle(.plain)
         .accessibilityLabel("展开听书浮窗")

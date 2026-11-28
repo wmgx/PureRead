@@ -13,6 +13,7 @@ struct PureReadImmersiveAudioSheet: View {
     let book: PureReadBook
     let chapterTitle: String
     let chapterBody: String
+    var onRequestPreviousChapter: (() async -> (title: String, body: String)?)? = nil
     var onRequestNextChapter: (() async -> (title: String, body: String)?)? = nil
     var onOpenTOC: (() -> Void)? = nil
 
@@ -364,13 +365,36 @@ struct PureReadImmersiveAudioSheet: View {
     private var fiveButtonTransportControls: some View {
         HStack(spacing: 22) {
             Button {
-                audio.previousSegment()
+                if let prevLoader = onRequestPreviousChapter {
+                    Task {
+                        if let prev = await prevLoader() {
+                            let engine = container.ttsEngines.first(where: \.isDefault) ?? container.ttsEngines.first
+                            let apiKey: String? = if let id = engine?.id {
+                                await container.ttsConfigStore.loadAPIKey(forEngineId: id)
+                            } else {
+                                nil
+                            }
+                            audio.startReading(
+                                book: book,
+                                bookTitle: book.name,
+                                chapterTitle: prev.title,
+                                chapterIndex: audio.currentChapterIndex.map { max(0, $0 - 1) },
+                                text: prev.body,
+                                engine: engine,
+                                apiKey: apiKey
+                            )
+                        }
+                    }
+                } else {
+                    audio.previousSegment()
+                }
             } label: {
                 Image(systemName: "backward.end.fill")
                     .font(.system(size: 18))
                     .frame(width: 40, height: 40)
             }
-            .disabled(audio.currentSegmentIndex <= 0)
+            .disabled(onRequestPreviousChapter == nil && audio.currentSegmentIndex <= 0)
+            .accessibilityLabel(onRequestPreviousChapter != nil ? "上一章" : "上一句")
 
             Button {
                 audio.seekBySeconds(-15)
@@ -410,14 +434,36 @@ struct PureReadImmersiveAudioSheet: View {
             .disabled(audio.segments.isEmpty)
 
             Button {
-                audio.nextSegment()
+                if let nextLoader = onRequestNextChapter {
+                    Task {
+                        if let next = await nextLoader() {
+                            let engine = container.ttsEngines.first(where: \.isDefault) ?? container.ttsEngines.first
+                            let apiKey: String? = if let id = engine?.id {
+                                await container.ttsConfigStore.loadAPIKey(forEngineId: id)
+                            } else {
+                                nil
+                            }
+                            audio.startReading(
+                                book: book,
+                                bookTitle: book.name,
+                                chapterTitle: next.title,
+                                chapterIndex: audio.currentChapterIndex.map { $0 + 1 },
+                                text: next.body,
+                                engine: engine,
+                                apiKey: apiKey
+                            )
+                        }
+                    }
+                } else {
+                    audio.nextSegment()
+                }
             } label: {
                 Image(systemName: "forward.end.fill")
                     .font(.system(size: 18))
                     .frame(width: 40, height: 40)
             }
-            .disabled(audio.segments.isEmpty)
-            .accessibilityLabel("下一句")
+            .disabled(onRequestNextChapter == nil && audio.segments.isEmpty)
+            .accessibilityLabel(onRequestNextChapter != nil ? "下一章" : "下一句")
         }
         .foregroundStyle(ReadingTheme.ink)
         .padding(.vertical, 4)

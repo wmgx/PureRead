@@ -220,15 +220,18 @@ struct ReadingNavigationStack<Content: View>: View {
     }
 
     var body: some View {
-        Group {
-            if #available(iOS 16.0, *) {
-                NavigationStack(root: content)
-            } else {
-                NavigationView(content: content)
-                    .navigationViewStyle(.stack)
+        if #available(iOS 16.0, *) {
+            NavigationStack {
+                content()
+                    .background(PureReadInteractivePopEnabler())
             }
+        } else {
+            NavigationView {
+                content()
+                    .background(PureReadInteractivePopEnabler())
+            }
+            .navigationViewStyle(.stack)
         }
-        .background(PureReadInteractivePopEnabler())
     }
 }
 
@@ -237,6 +240,8 @@ struct ReadingNavigationStack<Content: View>: View {
 enum PureReadEdgeBackSettings {
     static let enabledKey = "pureread.edgeBackEnabled"
     static let bothSidesKey = "pureread.edgeBackBothSides"
+    /// 在阅读器正文内暂时抑制右侧边缘返回（避免与右边缘翻页冲突），左侧边缘阻尼返回始终生效。
+    @MainActor static var suppressRightEdgeBack: Bool = false
 
     static var isEnabled: Bool {
         UserDefaults.standard.object(forKey: enabledKey) as? Bool ?? true
@@ -353,6 +358,47 @@ final class PureReadEdgeBackBubbleView: UIView {
 }
 
 private struct PureReadInteractivePopEnabler: UIViewControllerRepresentable {
+    final class HostViewController: UIViewController {
+        var onAttach: ((UINavigationController) -> Void)?
+
+        override func didMove(toParent parent: UIViewController?) {
+            super.didMove(toParent: parent)
+            tryAttach()
+        }
+
+        override func viewWillAppear(_ animated: Bool) {
+            super.viewWillAppear(animated)
+            tryAttach()
+        }
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            tryAttach()
+        }
+
+        private func tryAttach() {
+            if let nav = findNavigationController() {
+                onAttach?(nav)
+            } else {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, let nav = self.findNavigationController() else { return }
+                    self.onAttach?(nav)
+                }
+            }
+        }
+
+        private func findNavigationController() -> UINavigationController? {
+            if let nav = navigationController { return nav }
+            var current = parent
+            while let p = current {
+                if let nav = p as? UINavigationController { return nav }
+                if let nav = p.navigationController { return nav }
+                current = p.parent
+            }
+            return nil
+        }
+    }
+
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         weak var navController: UINavigationController?
         weak var leftEdgeGesture: UIScreenEdgePanGestureRecognizer?
@@ -360,7 +406,40 @@ private struct PureReadInteractivePopEnabler: UIViewControllerRepresentable {
         weak var bubbleView: PureReadEdgeBackBubbleView?
         private var wasArmed = false
         private let haptic = UIImpactFeedbackGenerator(style: .light)
-        private let triggerThreshold: CGFloat = 62
+        private let triggerThreshold: CGFloat = 58
+
+        @MainActor
+        func attach(to nav: UINavigationController) {
+            guard let hostView = nav.view else { return }
+            navController = nav
+            nav.interactivePopGestureRecognizer?.isEnabled = true
+            nav.interactivePopGestureRecognizer?.delegate = self
+
+            if bubbleView == nil || bubbleView?.superview !== hostView {
+                bubbleView?.removeFromSuperview()
+                let bubble = PureReadEdgeBackBubbleView()
+                hostView.addSubview(bubble)
+                bubbleView = bubble
+            }
+            if leftEdgeGesture == nil || leftEdgeGesture?.view !== hostView {
+                if let old = leftEdgeGesture { old.view?.removeGestureRecognizer(old) }
+                let left = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(handleEdgePan(_:)))
+                left.edges = .left
+                left.cancelsTouchesInView = true
+                left.delegate = self
+                hostView.addGestureRecognizer(left)
+                leftEdgeGesture = left
+            }
+            if rightEdgeGesture == nil || rightEdgeGesture?.view !== hostView {
+                if let old = rightEdgeGesture { old.view?.removeGestureRecognizer(old) }
+                let right = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(handleEdgePan(_:)))
+                right.edges = .right
+                right.cancelsTouchesInView = true
+                right.delegate = self
+                hostView.addGestureRecognizer(right)
+                rightEdgeGesture = right
+            }
+        }
 
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
             guard let nav = navController, nav.viewControllers.count > 1 else { return false }
@@ -372,9 +451,23 @@ private struct PureReadInteractivePopEnabler: UIViewControllerRepresentable {
                 return dampedEnabled
             }
             if gestureRecognizer === rightEdgeGesture {
-                return dampedEnabled && PureReadEdgeBackSettings.allowBothSides
+                return dampedEnabled && PureReadEdgeBackSettings.allowBothSides && !PureReadEdgeBackSettings.suppressRightEdgeBack
             }
             return true
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            // 让屏幕边缘阻尼返回优先于页面内 ScrollView / SwiftUI DragGesture
+            if gestureRecognizer === leftEdgeGesture || gestureRecognizer === rightEdgeGesture {
+                if otherGestureRecognizer is UIScreenEdgePanGestureRecognizer {
+                    return false
+                }
+                return otherGestureRecognizer is UIPanGestureRecognizer
+            }
+            return false
         }
 
         @MainActor @objc func handleEdgePan(_ gesture: UIScreenEdgePanGestureRecognizer) {
@@ -407,7 +500,7 @@ private struct PureReadInteractivePopEnabler: UIViewControllerRepresentable {
                 }
             case .ended:
                 let velocity = gesture.velocity(in: hostView).x
-                let quickFlick = isRight ? (velocity < -520 && rawPull > 26) : (velocity > 520 && rawPull > 26)
+                let quickFlick = isRight ? (velocity < -480 && rawPull > 24) : (velocity > 480 && rawPull > 24)
                 bubbleView?.hideAnimated()
                 wasArmed = false
                 if armed || quickFlick {
@@ -424,37 +517,20 @@ private struct PureReadInteractivePopEnabler: UIViewControllerRepresentable {
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
-    func makeUIViewController(context: Context) -> UIViewController {
-        UIViewController()
+    func makeUIViewController(context: Context) -> HostViewController {
+        let vc = HostViewController()
+        vc.onAttach = { [coord = context.coordinator] nav in
+            coord.attach(to: nav)
+        }
+        return vc
     }
 
-    func updateUIViewController(_ uiViewController: UIViewController, context: Context) {
-        DispatchQueue.main.async {
-            guard let nav = uiViewController.navigationController, let hostView = nav.view else { return }
-            let coord = context.coordinator
-            coord.navController = nav
-            nav.interactivePopGestureRecognizer?.isEnabled = true
-            nav.interactivePopGestureRecognizer?.delegate = coord
-
-            if coord.bubbleView == nil {
-                let bubble = PureReadEdgeBackBubbleView()
-                hostView.addSubview(bubble)
-                coord.bubbleView = bubble
-            }
-            if coord.leftEdgeGesture == nil {
-                let left = UIScreenEdgePanGestureRecognizer(target: coord, action: #selector(Coordinator.handleEdgePan(_:)))
-                left.edges = .left
-                left.delegate = coord
-                hostView.addGestureRecognizer(left)
-                coord.leftEdgeGesture = left
-            }
-            if coord.rightEdgeGesture == nil {
-                let right = UIScreenEdgePanGestureRecognizer(target: coord, action: #selector(Coordinator.handleEdgePan(_:)))
-                right.edges = .right
-                right.delegate = coord
-                hostView.addGestureRecognizer(right)
-                coord.rightEdgeGesture = right
-            }
+    func updateUIViewController(_ uiViewController: HostViewController, context: Context) {
+        uiViewController.onAttach = { [coord = context.coordinator] nav in
+            coord.attach(to: nav)
+        }
+        if let nav = uiViewController.navigationController {
+            context.coordinator.attach(to: nav)
         }
     }
 }

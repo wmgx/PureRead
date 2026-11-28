@@ -40,7 +40,7 @@ final class PureReadE2EUITests: XCTestCase {
             }
         }
         if findTargetCell() == nil {
-            for label in ["Downloads", "下载项"] {
+            for label in ["下载", "Downloads", "下载项"] {
                 let loc = app.cells.staticTexts[label].firstMatch
                 if loc.exists {
                     loc.tap()
@@ -63,9 +63,15 @@ final class PureReadE2EUITests: XCTestCase {
                 let openBtn = app.navigationBars.buttons[openTitle].firstMatch
                 if openBtn.exists && openBtn.isEnabled {
                     openBtn.tap()
+                    sleep(1)
                     break
                 }
             }
+        }
+        let stillPickerCancel = app.navigationBars.buttons["取消"].firstMatch
+        if stillPickerCancel.exists {
+            stillPickerCancel.tap()
+            sleep(1)
         }
     }
 
@@ -185,21 +191,23 @@ final class PureReadE2EUITests: XCTestCase {
         sleep(1)
         centerCoord.tap()
 
-        // 7. 验证呼出菜单后的 AI 悬浮球 -> AI 伴读（前情提要 / 人物小传 / AI 问书）
+        // 7. 验证呼出菜单后的 AI 悬浮球 -> AI 伴读（讨论 / 回顾 / 图鉴）
         let aiBtn = app.buttons["reader.aiButton"].firstMatch
         XCTAssertTrue(aiBtn.waitForExistence(timeout: 6), "呼出菜单后未展示 AI 悬浮球")
         aiBtn.tap()
+        let recapTab = app.buttons["回顾"].firstMatch
+        XCTAssertTrue(recapTab.waitForExistence(timeout: 5), "AI 伴读缺少「回顾」分栏")
+        saveScreenshot(named: "04c-ai-companion-chat")
+
+        recapTab.tap()
         XCTAssertTrue(app.staticTexts["防剧透模式 · 仅基于已读正文"].waitForExistence(timeout: 5), "AI 伴读缺少防剧透提示横幅")
         saveScreenshot(named: "04-ai-companion-recap")
 
-        let charTab = app.buttons["人物小传"].firstMatch
-        XCTAssertTrue(charTab.waitForExistence(timeout: 4), "AI 伴读缺少「人物小传」分栏")
+        let charTab = app.buttons["图鉴"].firstMatch
+        XCTAssertTrue(charTab.waitForExistence(timeout: 4), "AI 伴读缺少「图鉴」分栏")
         charTab.tap()
         saveScreenshot(named: "04b-ai-companion-characters")
 
-        let qaTab = app.buttons["AI 问书"].firstMatch
-        XCTAssertTrue(qaTab.waitForExistence(timeout: 4), "AI 伴读缺少「AI 问书」分栏")
-        qaTab.tap()
         let closeAI = app.buttons["关闭"].firstMatch
         XCTAssertTrue(closeAI.waitForExistence(timeout: 4), "AI 面板缺少「关闭」按钮")
         closeAI.tap()
