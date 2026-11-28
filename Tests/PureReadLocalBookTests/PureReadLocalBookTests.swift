@@ -95,4 +95,93 @@ final class PureReadLocalBookTests: XCTestCase {
             }
         }
     }
+
+    func testRealSystemZipContainingTXTAndNestedBooksImportsCleanly() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PureReadZipTest-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let subDir = tmpDir.appendingPathComponent("合集", isDirectory: true)
+        try FileManager.default.createDirectory(at: subDir, withIntermediateDirectories: true)
+
+        let novelText = """
+        第一章 沛县起兵
+        秦末天下大乱，沛县群雄并起。
+
+        第二章 入关约法
+        与父老约，法三章耳。
+        """
+        let txtURL = subDir.appendingPathComponent("家父汉高祖.txt")
+        try Data(novelText.utf8).write(to: txtURL)
+
+        let zipURL = tmpDir.appendingPathComponent("测试小说合集.zip")
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
+        proc.currentDirectoryURL = tmpDir
+        proc.arguments = ["-rq", zipURL.path, "合集"]
+        try proc.run()
+        proc.waitUntilExit()
+        XCTAssertEqual(proc.terminationStatus, 0)
+
+        let zipData = try Data(contentsOf: zipURL)
+        let bundle = try PureReadMultiFormatParser.parseArchiveBundle(data: zipData, fallbackTitle: "测试小说合集")
+        XCTAssertEqual(bundle.count, 1)
+        XCTAssertEqual(bundle[0].book.name, "家父汉高祖")
+        XCTAssertEqual(bundle[0].chapters.count, 2)
+        XCTAssertTrue(bundle[0].chapterBodies[1].contains("法三章"))
+    }
+
+    func testSplitChapterTXTArchiveMergesNaturallyIntoSingleBook() throws {
+        let zipData = try PureReadZipArchive.createArchive(files: [
+            ("02_第二回.txt", Data("第二回正文内容。".utf8)),
+            ("01_第一回.txt", Data("第一回正文内容。".utf8)),
+            ("03_第三回.txt", Data("第三回正文内容。".utf8))
+        ])
+        let bundle = try PureReadMultiFormatParser.parseArchiveBundle(data: zipData, fallbackTitle: "分章打包小说")
+        XCTAssertEqual(bundle.count, 1)
+        XCTAssertEqual(bundle[0].book.name, "分章打包小说")
+        XCTAssertEqual(bundle[0].chapters.count, 3)
+        XCTAssertEqual(bundle[0].chapters[0].title, "01_第一回")
+        XCTAssertEqual(bundle[0].chapters[2].title, "03_第三回")
+    }
+
+    func testGBKChineseFilenameDecodingInZipArchive() throws {
+        // 构造一个 flags=0（非 UTF-8 标志）且文件名使用 GB18030 编码的真实 Windows 风格 ZIP
+        let gbEncoding = String.Encoding(
+            rawValue: CFStringConvertEncodingToNSStringEncoding(
+                CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
+            )
+        )
+        let nameData = try XCTUnwrap("中文小说.txt".data(using: gbEncoding))
+        let body = Data("第一章 开篇\n这是 GBK 文件名压缩包里的正文。".utf8)
+
+        var archive = Data()
+        func append16(_ v: UInt16) { var le = v.littleEndian; withUnsafeBytes(of: &le) { archive.append(contentsOf: $0) } }
+        func append32(_ v: UInt32) { var le = v.littleEndian; withUnsafeBytes(of: &le) { archive.append(contentsOf: $0) } }
+
+        // Local File Header (stored, flags = 0)
+        append32(0x04034B50); append16(20); append16(0); append16(0); append16(0); append16(0)
+        append32(0); append32(UInt32(body.count)); append32(UInt32(body.count))
+        append16(UInt16(nameData.count)); append16(0)
+        archive.append(nameData)
+        archive.append(body)
+
+        let cdOffset = UInt32(archive.count)
+        // Central Directory Header (flags = 0)
+        append32(0x02014B50); append16(20); append16(20); append16(0); append16(0); append16(0); append16(0)
+        append32(0); append32(UInt32(body.count)); append32(UInt32(body.count))
+        append16(UInt16(nameData.count)); append16(0); append16(0); append16(0); append16(0); append32(0); append32(0)
+        archive.append(nameData)
+        let cdSize = UInt32(archive.count) - cdOffset
+
+        // EOCD
+        append32(0x06054B50); append16(0); append16(0); append16(1); append16(1)
+        append32(cdSize); append32(cdOffset); append16(0)
+
+        let parsed = try PureReadZipArchive(data: archive)
+        XCTAssertEqual(parsed.entries.first?.path, "中文小说.txt")
+        let books = try PureReadMultiFormatParser.parseArchiveBundle(data: archive, fallbackTitle: "fallback")
+        XCTAssertEqual(books.first?.book.name, "中文小说")
+    }
 }

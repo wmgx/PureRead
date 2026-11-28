@@ -55,13 +55,29 @@ public final class PureReadZipArchive: Sendable {
         try self.init(data: data)
     }
 
+    public func entry(named path: String) -> PureReadZipEntry? {
+        let normalized = path
+            .replacingOccurrences(of: "\\", with: "/")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if let exact = entryMap[normalized] {
+            return exact
+        }
+        if let ci = entries.first(where: { $0.path.caseInsensitiveCompare(normalized) == .orderedSame }) {
+            return ci
+        }
+        let lowerTarget = normalized.lowercased()
+        return entries.first { entry in
+            guard !entry.isDirectory, !entry.path.contains("__MACOSX") else { return false }
+            let lower = entry.path.lowercased()
+            return lower == lowerTarget || lower.hasSuffix("/" + lowerTarget)
+        }
+    }
+
     public func data(forPath path: String) throws -> Data {
-        let normalized = path.hasPrefix("/") ? String(path.dropFirst()) : path
-        guard let entry = entryMap[normalized]
-                ?? entries.first(where: { $0.path.caseInsensitiveCompare(normalized) == .orderedSame }) else {
+        guard let found = entry(named: path) else {
             throw PureReadZipError.entryNotFound(path)
         }
-        return try extract(entry)
+        return try extract(found)
     }
 
     public static let defaultMaxEntryBytes: Int = 64 * 1024 * 1024
@@ -205,21 +221,51 @@ public final class PureReadZipArchive: Sendable {
         var entries: [PureReadZipEntry] = []
         entries.reserveCapacity(totalEntries)
         var cursor = cdOffset
-        for _ in 0..<totalEntries {
-            guard cursor + 46 <= data.count else { break }
-            guard readUInt32(data, at: cursor) == 0x02014B50 else { break }
+        while cursor + 46 <= data.count && readUInt32(data, at: cursor) == 0x02014B50 {
+            let flags = readUInt16(data, at: cursor + 8)
             let method = readUInt16(data, at: cursor + 10)
             let crc = readUInt32(data, at: cursor + 16)
-            let compSize = readUInt32(data, at: cursor + 20)
-            let uncompSize = readUInt32(data, at: cursor + 24)
+            var compSize = readUInt32(data, at: cursor + 20)
+            var uncompSize = readUInt32(data, at: cursor + 24)
             let nameLen = Int(readUInt16(data, at: cursor + 28))
             let extraLen = Int(readUInt16(data, at: cursor + 30))
             let commentLen = Int(readUInt16(data, at: cursor + 32))
-            let localHeaderOffset = readUInt32(data, at: cursor + 42)
+            var localHeaderOffset = readUInt32(data, at: cursor + 42)
             let nameStart = cursor + 46
             let nameEnd = nameStart + nameLen
-            guard nameEnd <= data.count else { break }
-            let path = String(decoding: data.subdata(in: nameStart..<nameEnd), as: UTF8.self)
+            let extraEnd = nameEnd + extraLen
+            guard extraEnd <= data.count else { break }
+
+            // 解析 ZIP64 扩展字段（0x0001），兼容大偏移或流式生成器
+            if compSize == 0xFFFF_FFFF || uncompSize == 0xFFFF_FFFF || localHeaderOffset == 0xFFFF_FFFF {
+                var ePos = nameEnd
+                while ePos + 4 <= extraEnd {
+                    let headerID = readUInt16(data, at: ePos)
+                    let blockSize = Int(readUInt16(data, at: ePos + 2))
+                    let blockStart = ePos + 4
+                    let blockEnd = blockStart + blockSize
+                    if headerID == 0x0001, blockEnd <= extraEnd {
+                        var fPos = blockStart
+                        if uncompSize == 0xFFFF_FFFF, fPos + 8 <= blockEnd {
+                            uncompSize = UInt32(clamping: readUInt64(data, at: fPos))
+                            fPos += 8
+                        }
+                        if compSize == 0xFFFF_FFFF, fPos + 8 <= blockEnd {
+                            compSize = UInt32(clamping: readUInt64(data, at: fPos))
+                            fPos += 8
+                        }
+                        if localHeaderOffset == 0xFFFF_FFFF, fPos + 8 <= blockEnd {
+                            localHeaderOffset = UInt32(clamping: readUInt64(data, at: fPos))
+                        }
+                        break
+                    }
+                    ePos = blockEnd
+                }
+            }
+
+            let rawName = data.subdata(in: nameStart..<nameEnd)
+            let path = decodeEntryPath(rawName, isUTF8Flagged: (flags & 0x0800) != 0)
+                .replacingOccurrences(of: "\\", with: "/")
             entries.append(PureReadZipEntry(
                 path: path,
                 compressionMethod: method,
@@ -228,9 +274,27 @@ public final class PureReadZipArchive: Sendable {
                 crc32: crc,
                 localHeaderOffset: localHeaderOffset
             ))
-            cursor = nameEnd + extraLen + commentLen
+            cursor = extraEnd + commentLen
+            if totalEntries != 0xFFFF && entries.count >= totalEntries { break }
         }
         return entries
+    }
+
+    private static func decodeEntryPath(_ raw: Data, isUTF8Flagged: Bool) -> String {
+        if let utf8 = String(data: raw, encoding: .utf8) {
+            return utf8
+        }
+        if !isUTF8Flagged {
+            let gb18030 = String.Encoding(
+                rawValue: CFStringConvertEncodingToNSStringEncoding(
+                    CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
+                )
+            )
+            if let gbk = String(data: raw, encoding: gb18030) {
+                return gbk
+            }
+        }
+        return String(decoding: raw, as: UTF8.self)
     }
 
     // MARK: - Raw Deflate / Inflate (zlib)
@@ -278,6 +342,9 @@ public final class PureReadZipArchive: Sendable {
 
         if exceededLimit {
             throw PureReadZipError.decompressionLimitExceeded(maxBytes)
+        }
+        if result == Z_BUF_ERROR && expectedSize > 0 && output.count == expectedSize {
+            return output
         }
         guard result == Z_STREAM_END || result == Z_OK else {
             throw PureReadZipError.decompressionFailed(result)
@@ -350,6 +417,12 @@ public final class PureReadZipArchive: Sendable {
             | (UInt32(data[offset + 1]) << 8)
             | (UInt32(data[offset + 2]) << 16)
             | (UInt32(data[offset + 3]) << 24)
+    }
+
+    private static func readUInt64(_ data: Data, at offset: Int) -> UInt64 {
+        let lo = UInt64(readUInt32(data, at: offset))
+        let hi = UInt64(readUInt32(data, at: offset + 4))
+        return lo | (hi << 32)
     }
 
     private static func appendUInt16(_ data: inout Data, _ value: UInt16) {

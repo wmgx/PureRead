@@ -55,12 +55,31 @@ targets:
       - package: PureReadCore
         product: PureReadSync
 
+  PureReadUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: UITests
+    dependencies:
+      - target: PureRead
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: top.wmgx.purereader.uitests
+        SWIFT_VERSION: "6.0"
+        CODE_SIGN_STYLE: Automatic
+
 schemes:
   PureRead:
     build:
       targets:
         PureRead: all
+        PureReadUITests: [test]
     run:
       config: Debug
+    test:
+      config: Debug
+      targets:
+        - PureReadUITests
     archive:
       config: Release

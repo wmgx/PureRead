@@ -61,12 +61,34 @@ public actor PureReadLocalBookStore {
         try? FileManager.default.removeItem(at: bookDirectory(for: bookUrl))
     }
 
-    /// 导入任意支持的本地书籍格式（TXT / MD / EPUB / DOCX / MOBI / AZW3 / CBZ / PDF）。
+    /// 导入任意支持的本地书籍格式（TXT / MD / EPUB / DOCX / MOBI / AZW3 / CBZ / ZIP / PDF）。
     public func importBookFile(at url: URL) throws -> (book: PureReadBook, chapters: [PureReadChapter], bodies: [String]) {
-        let scoped = url.startAccessingSecurityScopedResource()
-        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        let data = try Self.readCoordinatedData(from: url)
+        let title = url.deletingPathExtension().lastPathComponent
+        let ext = url.pathExtension.lowercased()
+        let bundle = try importBookBundle(from: data, fileName: title, fileExtension: ext)
+        guard let first = bundle.first else {
+            throw PureReadLocalBookError.emptyContent
+        }
+        return first
+    }
 
-        let parsed = try PureReadMultiFormatParser.parse(fileURL: url)
+    public func importBookBundle(
+        from data: Data,
+        fileName: String,
+        fileExtension: String
+    ) throws -> [(book: PureReadBook, chapters: [PureReadChapter], bodies: [String])] {
+        let ext = fileExtension.lowercased()
+        let parsedList: [PureReadParsedLocalBook]
+        if ext == "zip" {
+            parsedList = try PureReadMultiFormatParser.parseArchiveBundle(data: data, fallbackTitle: fileName)
+        } else {
+            parsedList = [try PureReadMultiFormatParser.parse(data: data, fileName: fileName, fileExtension: ext)]
+        }
+        return try parsedList.map { try persistParsedBook($0) }
+    }
+
+    private func persistParsedBook(_ parsed: PureReadParsedLocalBook) throws -> (book: PureReadBook, chapters: [PureReadChapter], bodies: [String]) {
         let dir = bookDirectory(for: parsed.book.bookUrl)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
 
@@ -87,6 +109,29 @@ public actor PureReadLocalBookStore {
             try saveChapterContent(body, bookUrl: parsed.book.bookUrl, chapterIndex: index)
         }
         return (parsed.book, parsed.chapters, parsed.chapterBodies)
+    }
+
+    public nonisolated static func readCoordinatedData(from url: URL) throws -> Data {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+
+        var coordinatorError: NSError?
+        var readResult: Result<Data, Error>?
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        coordinator.coordinate(readingItemAt: url, options: .withoutChanges, error: &coordinatorError) { coordinatedURL in
+            readResult = Result { try Data(contentsOf: coordinatedURL) }
+        }
+        if let readResult {
+            return try readResult.get()
+        }
+        if let coordinatorError {
+            // 部分第三方 File Provider 不支持协调读取时直接降级读取
+            if let fallback = try? Data(contentsOf: url) {
+                return fallback
+            }
+            throw coordinatorError
+        }
+        return try Data(contentsOf: url)
     }
 }
 
@@ -122,13 +167,25 @@ final class PureReadAppContainer: ObservableObject {
     var defaultTTSEngine: PureReadTTSEngineConfig? {
         ttsEngines.first(where: \.isDefault) ?? ttsEngines.first
     }
+    @Published var appThemeMode: String {
+        didSet { UserDefaults.standard.set(appThemeMode, forKey: "pureread.themeMode") }
+    }
     @Published var useOLEDPureBlack: Bool {
-        didSet { UserDefaults.standard.set(useOLEDPureBlack, forKey: "pureread.oledPureBlack") }
+        didSet { UserDefaults.standard.set(useOLEDPureBlack, forKey: ReadingTheme.oledPureBlackKey) }
     }
     @Published var statusBanner: String?
 
+    var preferredColorScheme: ColorScheme? {
+        switch appThemeMode {
+        case "1": return .light
+        case "2": return .dark
+        default: return nil
+        }
+    }
+
     init() {
-        self.useOLEDPureBlack = UserDefaults.standard.bool(forKey: "pureread.oledPureBlack")
+        self.appThemeMode = UserDefaults.standard.string(forKey: "pureread.themeMode") ?? "0"
+        self.useOLEDPureBlack = UserDefaults.standard.bool(forKey: ReadingTheme.oledPureBlackKey)
 
         let store: PureReadLibraryStore
         do {
@@ -328,25 +385,98 @@ final class PureReadAppContainer: ObservableObject {
 
     func importLocalFile(at url: URL) async {
         do {
-            let imported = try await localBookStore.importBookFile(at: url)
-            try await libraryStore.upsertBook(imported.book)
-            try await libraryStore.replaceChapters(imported.chapters, forBookUrl: imported.book.bookUrl)
-            for (chapter, body) in zip(imported.chapters, imported.bodies) {
-                try await libraryStore.fts.indexChapterContent(
-                    bookUrl: imported.book.bookUrl,
-                    chapterUrl: chapter.url,
-                    chapterIndex: chapter.index,
-                    title: chapter.title,
-                    content: body
-                )
+            let data = try PureReadLocalBookStore.readCoordinatedData(from: url)
+            let ext = url.pathExtension.lowercased()
+            let title = url.deletingPathExtension().lastPathComponent
+            let isPKZip = data.count >= 4
+                && data[data.startIndex] == 0x50
+                && data[data.startIndex + 1] == 0x4B
+                && (data[data.startIndex + 2] == 0x03 || data[data.startIndex + 2] == 0x05)
+
+            // 1. 单独导入 .json 书源
+            if ext == "json" {
+                let rawJSON = PureReadTextDecoder.decode(data: data)
+                let count = try await importSourcesJSON(rawJSON)
+                statusBanner = "已导入 \(count) 条书源"
+                Toast.show("已导入 \(count) 条书源")
+                return
+            }
+
+            // 2. 智能识别 .zip：备份归档 -> 书源归档 -> 电子书/漫画压缩包（支持多本）
+            if ext == "zip" || (ext.isEmpty && isPKZip) {
+                if PureReadBackupArchiver.isBackupArchive(data) {
+                    let payload = try PureReadBackupArchiver.importZIP(data)
+                    await restoreBackupPayload(payload)
+                    let summary = "已从 ZIP 备份恢复：\(payload.books.count) 本书、\(payload.sources.count) 条书源、\(payload.replaceRules.count) 条净化规则"
+                    PureReadDiagnostics.shared.record(.info, category: "import", message: summary)
+                    statusBanner = summary
+                    Toast.show(summary)
+                    return
+                }
+
+                // 若 ZIP 中仅包含 JSON 书源（如打包分享的书源合集）
+                if let archive = try? PureReadZipArchive(data: data) {
+                    let jsonEntries = archive.entries.filter {
+                        !$0.isDirectory && !$0.path.contains("__MACOSX") && ($0.path as NSString).pathExtension.lowercased() == "json"
+                    }
+                    let hasBooks = archive.entries.contains {
+                        let e = ($0.path as NSString).pathExtension.lowercased()
+                        return PureReadMultiFormatParser.supportedExtensions.contains(e)
+                    }
+                    if !jsonEntries.isEmpty && !hasBooks {
+                        var totalSources = 0
+                        for entry in jsonEntries {
+                            if let jsonData = try? archive.extract(entry),
+                               let count = try? await importSourcesJSON(PureReadTextDecoder.decode(data: jsonData)) {
+                                totalSources += count
+                            }
+                        }
+                        if totalSources > 0 {
+                            statusBanner = "已从 ZIP 导入 \(totalSources) 条书源"
+                            Toast.show("已从 ZIP 导入 \(totalSources) 条书源")
+                            return
+                        }
+                    }
+                }
+            }
+
+            // 3. 本地书籍 / 压缩包内多本书籍导入
+            let importedList = try await localBookStore.importBookBundle(
+                from: data,
+                fileName: title.isEmpty ? "未命名书籍" : title,
+                fileExtension: ext.isEmpty && isPKZip ? "zip" : ext
+            )
+            for imported in importedList {
+                try await libraryStore.upsertBook(imported.book)
+                try await libraryStore.replaceChapters(imported.chapters, forBookUrl: imported.book.bookUrl)
+                for (chapter, body) in zip(imported.chapters, imported.bodies) {
+                    try await libraryStore.fts.indexChapterContent(
+                        bookUrl: imported.book.bookUrl,
+                        chapterUrl: chapter.url,
+                        chapterIndex: chapter.index,
+                        title: chapter.title,
+                        content: body
+                    )
+                }
             }
             try await libraryStore.fts.flushPendingIndexes()
             await reloadAll()
-            PureReadDiagnostics.shared.record(.info, category: "import", message: "导入本地书籍《\(imported.book.name)》共 \(imported.chapters.count) 章")
-            statusBanner = "已导入《\(imported.book.name)》（\(imported.chapters.count) 章）"
+
+            if importedList.count == 1, let only = importedList.first {
+                let msg = "已导入《\(only.book.name)》（\(only.chapters.count) 章）"
+                PureReadDiagnostics.shared.record(.info, category: "import", message: msg)
+                statusBanner = msg
+                Toast.show(msg)
+            } else {
+                let msg = "已从压缩包导入 \(importedList.count) 本书籍"
+                PureReadDiagnostics.shared.record(.info, category: "import", message: msg)
+                statusBanner = msg
+                Toast.show(msg)
+            }
         } catch {
             PureReadDiagnostics.shared.record(.error, category: "import", message: error.localizedDescription)
             statusBanner = "导入失败：\(error.localizedDescription)"
+            Toast.show("导入失败：\(error.localizedDescription)", kind: .warning)
         }
     }
 
@@ -435,6 +565,10 @@ struct PureReadApp: App {
         WindowGroup {
             PureReadRootView()
                 .environmentObject(container)
+                .preferredColorScheme(container.preferredColorScheme)
+                .onOpenURL { url in
+                    Task { await container.importLocalFile(at: url) }
+                }
         }
     }
 }

@@ -14,6 +14,7 @@ struct PureReadSyncAndBackupView: View {
     @State private var remoteBackups: [WebDAVEntry] = []
     @State private var isBusy = false
     @State private var statusMessage: String? = nil
+    @State private var localBackupStatus: String? = nil
     @State private var showImportZIP = false
     @State private var exportDocument: PureReadZIPDocument? = nil
     @State private var showExporter = false
@@ -29,6 +30,9 @@ struct PureReadSyncAndBackupView: View {
             iCloudSection
             localBackupSection
         }
+        .safeAreaInset(edge: .bottom) {
+            Color.clear.frame(height: 56)
+        }
         .navigationTitle("云同步与备份")
         .task {
             let acc = await container.syncCoordinator.loadWebDAVAccount()
@@ -37,13 +41,14 @@ struct PureReadSyncAndBackupView: View {
             webdavPassword = acc.password
             webdavSubDir = acc.subDirectory
         }
-        .fileImporter(
-            isPresented: $showImportZIP,
-            allowedContentTypes: [.zip],
-            allowsMultipleSelection: false
-        ) { result in
-            guard case .success(let urls) = result, let url = urls.first else { return }
-            Task { await importLocalZIP(from: url) }
+        .sheet(isPresented: $showImportZIP) {
+            PureReadDocumentPicker(
+                contentTypes: PureReadDocumentPicker.zipArchiveTypes,
+                allowsMultipleSelection: false
+            ) { urls in
+                guard let url = urls.first else { return }
+                Task { await importLocalZIP(from: url) }
+            }
         }
         .fileExporter(
             isPresented: $showExporter,
@@ -61,20 +66,28 @@ struct PureReadSyncAndBackupView: View {
     }
 
     private var webdavConfigSection: some View {
-        Section("WebDAV 网盘配置（坚果云 / Alist / 自建）") {
-            TextField("服务器地址（如 https://dav.jianguoyun.com/dav/）", text: $webdavURL)
-                .keyboardType(.URL)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
+        Section {
+            TextField(text: $webdavURL, prompt: Text(verbatim: "服务器地址（如 dav.jianguoyun.com/dav/）")) {
+                Text("服务器地址")
+            }
+            .keyboardType(.URL)
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+
             TextField("用户名 / 邮箱", text: $webdavUser)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
             SecureField("应用密码（仅保存在本机）", text: $webdavPassword)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
-            TextField("远端子目录", text: $webdavSubDir)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
+            HStack {
+                Text("远端目录")
+                    .foregroundStyle(.secondary)
+                TextField("pureread", text: $webdavSubDir)
+                    .multilineTextAlignment(.trailing)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+            }
 
             HStack {
                 Button("保存并测试连接") {
@@ -95,11 +108,14 @@ struct PureReadSyncAndBackupView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+        } header: {
+            Text("WebDAV 网盘配置（坚果云 / AList / 自建）")
+                .textCase(nil)
         }
     }
 
     private var webdavRemoteSection: some View {
-        Section("WebDAV 远端备份列表") {
+        Section {
             Button("刷新远端备份列表") {
                 Task { await refreshRemoteList() }
             }
@@ -122,23 +138,28 @@ struct PureReadSyncAndBackupView: View {
                     .disabled(isBusy)
                 }
             }
+        } header: {
+            Text("WebDAV 远端备份列表")
+                .textCase(nil)
         }
     }
 
     private var iCloudSection: some View {
-        Section("iCloud 跨设备进度同步") {
+        Section {
             Button("立即同步阅读进度到 iCloud") {
                 Task { await syncICloudNow() }
             }
             .disabled(isBusy)
+        } header: {
+            Text("iCloud 跨设备进度同步")
+                .textCase(nil)
+        } footer: {
             Text("按每本书最新阅读时间戳自动合并进度，避免多设备覆盖冲突。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
         }
     }
 
     private var localBackupSection: some View {
-        Section("本地 ZIP 完整备份与恢复") {
+        Section {
             Button("导出本地完整备份（.zip）") {
                 Task {
                     do {
@@ -154,9 +175,17 @@ struct PureReadSyncAndBackupView: View {
             Button("从本地 .zip 备份恢复") {
                 showImportZIP = true
             }
+            .accessibilityIdentifier("sync.importZipButton")
+            if let localBackupStatus {
+                Text(localBackupStatus)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        } header: {
+            Text("本地 ZIP 完整备份与恢复")
+                .textCase(nil)
+        } footer: {
             Text("备份包含：书架书籍与阅读进度、书源规则、正文净化规则、TTS 引擎配置、知识库划线批注及阅读统计会话。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
         }
     }
 
@@ -238,14 +267,15 @@ struct PureReadSyncAndBackupView: View {
     }
 
     private func importLocalZIP(from url: URL) async {
-        let scoped = url.startAccessingSecurityScopedResource()
-        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         do {
-            let data = try Data(contentsOf: url)
+            let data = try PureReadLocalBookStore.readCoordinatedData(from: url)
             let payload = try PureReadBackupArchiver.importZIP(data)
             await container.restoreBackupPayload(payload)
-            Toast.show("已恢复 \(payload.books.count) 本书、\(payload.sources.count) 条书源")
+            let msg = "已恢复 \(payload.books.count) 本书、\(payload.sources.count) 条书源、\(payload.replaceRules.count) 条净化规则"
+            localBackupStatus = msg
+            Toast.show(msg)
         } catch {
+            localBackupStatus = "备份恢复失败：\(error.localizedDescription)"
             Toast.show("备份恢复失败：\(error.localizedDescription)", kind: .warning)
         }
     }

@@ -2,6 +2,7 @@ import Foundation
 import XCTest
 @testable import PureReadFoundation
 @testable import PureReadLibrary
+@testable import PureReadLocalBook
 @testable import PureReadModels
 @testable import PureReadSync
 
@@ -98,5 +99,103 @@ final class PureReadSyncTests: XCTestCase {
         XCTAssertFalse(header.contains("secret-token-123"))
         XCTAssertFalse(header.contains("abc12345"))
         XCTAssertTrue(header.contains("Accept"))
+    }
+
+    func testGenericCrossAppBackupZIPWithNestedFolderRestoresAllEntities() throws {
+        let bookshelfJSON = """
+        [
+          {
+            "bookUrl": "https://book.example/han",
+            "tocUrl": "https://book.example/han/toc",
+            "origin": "https://source.example",
+            "originName": "测试源",
+            "name": "家父汉高祖",
+            "author": "历史系之狼",
+            "durChapterIndex": 12,
+            "durChapterTitle": "第十三章 长安风云",
+            "totalChapterNum": 950
+          }
+        ]
+        """
+        let bookSourceJSON = """
+        [
+          {
+            "bookSourceUrl": "https://source.example",
+            "bookSourceName": "测试源",
+            "bookSourceType": 0,
+            "enabled": true
+          }
+        ]
+        """
+        let replaceRuleJSON = """
+        [
+          {
+            "name": "去除广告",
+            "pattern": "请收藏本站",
+            "replacement": "",
+            "isEnabled": true
+          }
+        ]
+        """
+        let httpTTSJSON = """
+        [
+          {
+            "id": 1001,
+            "name": "自建 TTS",
+            "url": "https://tts.wmgx.top/v1/audio/speech",
+            "header": "{\\"Authorization\\":\\"Bearer leak-me\\",\\"Content-Type\\":\\"application/json\\"}"
+          }
+        ]
+        """
+        let readRecordJSON = """
+        [
+          {
+            "bookName": "家父汉高祖",
+            "readTime": 1800000,
+            "lastRead": 1730000000000
+          }
+        ]
+        """
+
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PureReadBackupTest-\(UUID().uuidString)", isDirectory: true)
+        let innerDir = tmpDir.appendingPathComponent("backup_20261128", isDirectory: true)
+        try FileManager.default.createDirectory(at: innerDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        try Data(bookshelfJSON.utf8).write(to: innerDir.appendingPathComponent("bookshelf.json"))
+        try Data(bookSourceJSON.utf8).write(to: innerDir.appendingPathComponent("bookSource.json"))
+        try Data(replaceRuleJSON.utf8).write(to: innerDir.appendingPathComponent("replaceRule.json"))
+        try Data(httpTTSJSON.utf8).write(to: innerDir.appendingPathComponent("httpTTS.json"))
+        try Data(readRecordJSON.utf8).write(to: innerDir.appendingPathComponent("readRecord.json"))
+
+        let zipURL = tmpDir.appendingPathComponent("standard-backup.zip")
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
+        proc.currentDirectoryURL = tmpDir
+        proc.arguments = ["-rq", zipURL.path, "backup_20261128"]
+        try proc.run()
+        proc.waitUntilExit()
+        XCTAssertEqual(proc.terminationStatus, 0)
+
+        let zipData = try Data(contentsOf: zipURL)
+        XCTAssertTrue(PureReadBackupArchiver.isBackupArchive(zipData))
+
+        let restored = try PureReadBackupArchiver.importZIP(zipData)
+        XCTAssertEqual(restored.books.count, 1)
+        XCTAssertEqual(restored.books.first?.name, "家父汉高祖")
+        XCTAssertEqual(restored.books.first?.currentChapterIndex, 12)
+        XCTAssertEqual(restored.sources.count, 1)
+        XCTAssertEqual(restored.replaceRules.count, 1)
+        XCTAssertEqual(restored.ttsEngines.count, 1)
+        XCTAssertFalse(restored.ttsEngines.first?.headerJSON?.contains("leak-me") ?? false)
+        XCTAssertEqual(restored.readingSessions.count, 1)
+        XCTAssertEqual(restored.readingSessions.first?.durationSeconds, 1800)
+    }
+
+    func testNonBackupZIPThrowsClearErrorOnRestore() throws {
+        let plainZip = try PureReadZipArchive.createArchive(files: [("readme.txt", Data("hello".utf8))])
+        XCTAssertFalse(PureReadBackupArchiver.isBackupArchive(plainZip))
+        XCTAssertThrowsError(try PureReadBackupArchiver.importZIP(plainZip))
     }
 }

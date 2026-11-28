@@ -8,6 +8,7 @@ import SwiftUI
 import UIKit
 
 enum PureReadTheme: String, CaseIterable, Identifiable {
+    case system = "跟随系统"
     case paper = "纸色"
     case cream = "羊皮"
     case sage = "护眼绿"
@@ -21,6 +22,13 @@ enum PureReadTheme: String, CaseIterable, Identifiable {
 
     var uiBackgroundColor: UIColor {
         switch self {
+        case .system:
+            return UIColor { traits in
+                if traits.userInterfaceStyle == .dark {
+                    return ReadingTheme.usesOLEDPureBlackChrome ? .black : UIColor(red: 0.12, green: 0.13, blue: 0.14, alpha: 1)
+                }
+                return UIColor(red: 0.98, green: 0.97, blue: 0.95, alpha: 1)
+            }
         case .paper: return UIColor(red: 0.98, green: 0.97, blue: 0.95, alpha: 1)
         case .cream: return UIColor(red: 0.95, green: 0.91, blue: 0.83, alpha: 1)
         case .sage: return UIColor(red: 0.88, green: 0.93, blue: 0.88, alpha: 1)
@@ -31,6 +39,15 @@ enum PureReadTheme: String, CaseIterable, Identifiable {
 
     var uiTextColor: UIColor {
         switch self {
+        case .system:
+            return UIColor { traits in
+                if traits.userInterfaceStyle == .dark {
+                    return ReadingTheme.usesOLEDPureBlackChrome
+                        ? UIColor(red: 0.78, green: 0.78, blue: 0.78, alpha: 1)
+                        : UIColor(red: 0.84, green: 0.85, blue: 0.86, alpha: 1)
+                }
+                return UIColor(red: 0.14, green: 0.14, blue: 0.14, alpha: 1)
+            }
         case .paper, .cream, .sage: return UIColor(red: 0.14, green: 0.14, blue: 0.14, alpha: 1)
         case .slate: return UIColor(red: 0.84, green: 0.85, blue: 0.86, alpha: 1)
         case .oled: return UIColor(red: 0.78, green: 0.78, blue: 0.78, alpha: 1)
@@ -170,7 +187,7 @@ struct PureReadReaderView: View {
     @AppStorage("pureread.horizontalPadding") private var horizontalPadding: Double = 22
     @AppStorage("pureread.showHeader") private var showHeader: Bool = true
     @AppStorage("pureread.showFooter") private var showFooter: Bool = true
-    @AppStorage("pureread.theme") private var themeRaw: String = PureReadTheme.paper.rawValue
+    @AppStorage("pureread.theme") private var themeRaw: String = PureReadTheme.system.rawValue
     @AppStorage("pureread.pageMode") private var pageModeRaw: String = PureReadPageMode.cover.rawValue
     @AppStorage("pureread.returnToChapterStart") private var returnToChapterStart: Bool = false
     @AppStorage("pureread.useSystemBrightness") private var useSystemBrightness: Bool = true
@@ -184,7 +201,7 @@ struct PureReadReaderView: View {
     @StateObject private var volumeKeyController = ReaderVolumeKeyController()
 
     private var theme: PureReadTheme {
-        PureReadTheme(rawValue: themeRaw) ?? .paper
+        PureReadTheme(rawValue: themeRaw) ?? .system
     }
 
     private var pageMode: PureReadPageMode {
@@ -795,6 +812,7 @@ struct PureReadReaderView: View {
                 } label: {
                     Image(systemName: "sparkles")
                 }
+                .accessibilityIdentifier("reader.aiButton")
                 Button { showKnowledgeHub = true } label: {
                     Image(systemName: "highlighter")
                 }
@@ -848,6 +866,7 @@ struct PureReadReaderView: View {
                     toolbarButton(title: container.audioController.isPlaying ? "听书中" : "朗读", icon: container.audioController.isPlaying ? "waveform" : "headphones") {
                         showAudioSheet = true
                     }
+                    .accessibilityIdentifier("reader.audioButton")
                     Spacer()
                     toolbarButton(title: "下载", icon: "arrow.down.circle") {
                         showDownloadSheet = true

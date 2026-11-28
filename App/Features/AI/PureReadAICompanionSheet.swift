@@ -378,7 +378,7 @@ struct PureReadAICompanionSheet: View {
 
     private var wholeBookBackgroundView: some View {
         List {
-            Section("后台增量分析任务") {
+            Section {
                 if let snap = jobSnapshot, snap.state != .idle {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
@@ -407,8 +407,7 @@ struct PureReadAICompanionSheet: View {
                                 Button("断点继续") {
                                     startBackgroundAnalysis(includeUnread: allowSpoilerWholeBook)
                                 }
-                                .buttonStyle(.borderedProminent)
-                                .tint(ReadingTheme.accent)
+                                .readingProminentButtonStyle()
                             }
                         }
                     }
@@ -416,21 +415,29 @@ struct PureReadAICompanionSheet: View {
                 }
 
                 Toggle("包含未读章节（可能剧透）", isOn: $allowSpoilerWholeBook)
+                    .tint(ReadingTheme.toggleTint)
 
                 Button {
                     startBackgroundAnalysis(includeUnread: allowSpoilerWholeBook)
                 } label: {
-                    Label(
-                        allowSpoilerWholeBook
-                            ? "后台分析全书（共 \(chapters.count) 章）"
-                            : "后台分析已读进度（第 1 ~ \(chapterIndex + 1) 章，防剧透）",
-                        systemImage: "cpu"
-                    )
+                    HStack {
+                        Label(
+                            allowSpoilerWholeBook
+                                ? "后台分析全书（共 \(chapters.count) 章）"
+                                : "后台分析已读进度（第 1 ~ \(chapterIndex + 1) 章，防剧透）",
+                            systemImage: "cpu"
+                        )
+                        .font(.subheadline.weight(.medium))
+                        Spacer()
+                        Image(systemName: "play.circle.fill")
+                            .foregroundStyle(ReadingTheme.accent)
+                    }
                 }
-
+                .foregroundStyle(ReadingTheme.ink)
+            } header: {
+                Text("后台增量分析任务")
+            } footer: {
                 Text("分析完全在后台线程分批运行并实时保存断点，你可以随时关闭此窗口继续看书，绝不卡死界面。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
 
             if !wiki.digests.isEmpty {

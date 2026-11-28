@@ -70,8 +70,14 @@ public enum PureReadMultiFormatParser {
             return try parseEPUB(data: data, fallbackTitle: fileName)
         case "docx":
             return try parseDOCX(data: data, fallbackTitle: fileName)
-        case "cbz", "zip":
+        case "cbz":
             return try parseComicArchive(data: data, fallbackTitle: fileName, ext: ext)
+        case "zip":
+            let bundle = try parseArchiveBundle(data: data, fallbackTitle: fileName)
+            guard let first = bundle.first else {
+                throw PureReadLocalBookError.invalidStructure("压缩包中未发现可阅读的书籍或漫画文件")
+            }
+            return first
         case "mobi", "azw3", "prc":
             return try parseMOBI(data: data, fallbackTitle: fileName, ext: ext)
         case "pdf":
@@ -79,6 +85,134 @@ public enum PureReadMultiFormatParser {
         default:
             throw PureReadLocalBookError.unsupportedFormat(ext)
         }
+    }
+
+    /// 通用 ZIP 智能解包：自动识别内含的 EPUB/PDF/DOCX/MOBI/TXT/MD 电子书（支持多本或分章 TXT 打包）与漫画图片包。
+    public static func parseArchiveBundle(
+        data: Data,
+        fallbackTitle: String,
+        depth: Int = 0
+    ) throws -> [PureReadParsedLocalBook] {
+        guard depth <= 2 else {
+            throw PureReadLocalBookError.invalidStructure("ZIP 嵌套层级过深")
+        }
+        let archive = try PureReadZipArchive(data: data)
+        let validEntries = archive.entries.filter { entry in
+            guard !entry.isDirectory,
+                  !entry.path.contains("__MACOSX"),
+                  !(entry.path as NSString).lastPathComponent.hasPrefix(".") else {
+                return false
+            }
+            return true
+        }
+
+        // 1. 优先提取压缩包内标准电子书格式（EPUB / PDF / DOCX / MOBI / AZW3 / CBZ）
+        let richBookExts: Set<String> = ["epub", "pdf", "docx", "mobi", "azw3", "prc", "cbz"]
+        let richEntries = validEntries
+            .filter { richBookExts.contains(($0.path as NSString).pathExtension.lowercased()) }
+            .sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+
+        var results: [PureReadParsedLocalBook] = []
+        for entry in richEntries {
+            let innerData = try archive.extract(entry)
+            let innerName = ((entry.path as NSString).lastPathComponent as NSString).deletingPathExtension
+            let innerExt = (entry.path as NSString).pathExtension.lowercased()
+            if let parsed = try? parse(data: innerData, fileName: innerName.isEmpty ? fallbackTitle : innerName, fileExtension: innerExt) {
+                results.append(parsed)
+            }
+        }
+
+        // 2. 提取压缩包内 TXT / Markdown 文本文件
+        let textExts: Set<String> = ["txt", "md", "markdown"]
+        let textEntries = validEntries
+            .filter { textExts.contains(($0.path as NSString).pathExtension.lowercased()) }
+            .sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+
+        if textEntries.count == 1, let only = textEntries.first {
+            let txtData = try archive.extract(only)
+            let baseName = ((only.path as NSString).lastPathComponent as NSString).deletingPathExtension
+            let title = baseName.isEmpty ? fallbackTitle : baseName
+            let ext = (only.path as NSString).pathExtension.lowercased()
+            results.append(try parsePlainText(data: txtData, fallbackTitle: title, ext: ext))
+        } else if textEntries.count > 1 {
+            // 若多个 TXT 中大多较短且内部无分章标题，按自然顺序合并为同一本书的多章节；否则分别作为独立书籍导入
+            var extractedTexts: [(title: String, ext: String, data: Data, text: String, chapterCount: Int)] = []
+            for entry in textEntries {
+                let txtData = try archive.extract(entry)
+                let decoded = PureReadTextDecoder.decode(data: txtData)
+                let trimmed = decoded.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+                let baseName = ((entry.path as NSString).lastPathComponent as NSString).deletingPathExtension
+                let ext = (entry.path as NSString).pathExtension.lowercased()
+                let splitCount = splitTextChapters(from: trimmed, fallbackTitle: baseName).count
+                extractedTexts.append((baseName, ext, txtData, trimmed, splitCount))
+            }
+            let looksLikeSplitChapters = extractedTexts.count >= 2 && extractedTexts.allSatisfy { $0.chapterCount <= 2 && $0.text.count < 80_000 }
+            if looksLikeSplitChapters {
+                let bookUrl = "pureread-local://txt/\(UUID().uuidString)"
+                let chapters = extractedTexts.enumerated().map { idx, item in
+                    PureReadChapter(
+                        bookUrl: bookUrl,
+                        url: "\(bookUrl)#\(idx)",
+                        title: item.title.isEmpty ? "第 \(idx + 1) 章" : item.title,
+                        index: idx,
+                        wordCount: "\(item.text.count) 字",
+                        isDownloaded: true
+                    )
+                }
+                let totalWords = extractedTexts.reduce(0) { $0 + $1.text.count }
+                let book = PureReadBook(
+                    bookUrl: bookUrl,
+                    tocUrl: bookUrl,
+                    origin: "local",
+                    originName: "本地 ZIP 文本",
+                    kind: .localTXT,
+                    name: fallbackTitle,
+                    author: "本地书籍",
+                    intro: String((extractedTexts.first?.text ?? "").prefix(160)),
+                    wordCount: "\(totalWords) 字",
+                    latestChapterTitle: chapters.last?.title,
+                    totalChapters: chapters.count
+                )
+                results.append(PureReadParsedLocalBook(
+                    book: book,
+                    chapters: chapters,
+                    chapterBodies: extractedTexts.map(\.text),
+                    sourceFileExtension: "txt"
+                ))
+            } else {
+                for item in extractedTexts {
+                    if let parsed = try? parsePlainText(data: item.data, fallbackTitle: item.title.isEmpty ? fallbackTitle : item.title, ext: item.ext) {
+                        results.append(parsed)
+                    }
+                }
+            }
+        }
+
+        if !results.isEmpty {
+            return results
+        }
+
+        // 3. 若压缩包内包含漫画图片，按漫画图包解析
+        let hasImages = validEntries.contains { comicImageExts.contains(($0.path as NSString).pathExtension.lowercased()) }
+        if hasImages {
+            return [try parseComicArchive(data: data, fallbackTitle: fallbackTitle, ext: "zip")]
+        }
+
+        // 4. 兼容嵌套一层 ZIP
+        if depth < 2 {
+            let nestedZips = validEntries.filter { ($0.path as NSString).pathExtension.lowercased() == "zip" }
+            for nested in nestedZips {
+                let nestedData = try archive.extract(nested)
+                let nestedName = ((nested.path as NSString).lastPathComponent as NSString).deletingPathExtension
+                if let sub = try? parseArchiveBundle(data: nestedData, fallbackTitle: nestedName.isEmpty ? fallbackTitle : nestedName, depth: depth + 1) {
+                    results.append(contentsOf: sub)
+                }
+            }
+            if !results.isEmpty { return results }
+        }
+
+        throw PureReadLocalBookError.invalidStructure("压缩包中未发现可阅读的书籍（TXT/EPUB/PDF/DOCX/MOBI）或漫画图片")
     }
 
     // MARK: - 1. TXT / Markdown 智能分章
