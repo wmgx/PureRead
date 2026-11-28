@@ -1,4 +1,5 @@
 import CoreGraphics
+import CryptoKit
 import Foundation
 import SwiftUI
 #if canImport(UIKit)
@@ -27,8 +28,8 @@ enum ReadingTheme {
         oledDark: UIColor.black
     )
     static let canvas = adaptive(0xFFFFFF, dark: 0x111113, oledDark: 0x000000)
-    static let profileCanvas = adaptive(0xF7F7F7, dark: 0x111113, oledDark: 0x000000)
-    static let flatCard = adaptive(0xF4F4F5, dark: 0x1C1C1F, oledDark: 0x141416)
+    static let profileCanvas = adaptive(0xF9F9FB, dark: 0x111113, oledDark: 0x000000)
+    static let flatCard = adaptive(0xF4F4F6, dark: 0x1C1C1F, oledDark: 0x141416)
     static let groupedCanvas = adaptive(0xF2F2F4, dark: 0x1C1C1F, oledDark: 0x111111)
     static let surface = adaptive(0xFFFFFF, dark: 0x232326, oledDark: 0x121214)
     static let elevatedSurface = adaptive(0xFFFFFF, dark: 0x26262A, oledDark: 0x161618)
@@ -110,42 +111,42 @@ struct PureReadPageHeader<Actions: View>: View {
     }
 }
 
-/// 圆形单色顶部工具按钮。
+/// 圆形单色顶部工具按钮（44×44pt 标准触控热区）。
 struct PureReadToolbarIcon: View {
     let systemName: String
-    @ScaledMetric(relativeTo: .body) private var iconSize: CGFloat = 18
+    @ScaledMetric(relativeTo: .body) private var iconSize: CGFloat = 19
 
     var body: some View {
         Image(systemName: systemName)
             .font(.system(size: min(iconSize, 24), weight: .regular))
             .foregroundStyle(ReadingTheme.accent)
-            .frame(width: 42, height: 42)
+            .frame(width: 44, height: 44)
             .background(ReadingTheme.groupedCanvas, in: Circle())
             .accessibilityHidden(true)
     }
 }
 
-/// 卡片式设置分组容器（18pt 圆角白卡，轻微自然阴影，标题与卡片左缘齐平）。
+/// 卡片式设置分组容器（18pt 圆角白卡，通透悬浮轻阴影，标题与卡片左缘齐平）。
 struct PureReadSettingsSection<Content: View>: View {
     let title: String
     @ViewBuilder var content: () -> Content
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 12) {
             Text(title)
-                .font(.system(size: 15, weight: .regular))
+                .font(.system(size: 16, weight: .regular))
                 .foregroundStyle(ReadingTheme.secondaryInk)
                 .accessibilityAddTraits(.isHeader)
             VStack(spacing: 0) {
                 content()
             }
             .background(ReadingTheme.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-            .shadow(color: .black.opacity(0.025), radius: 12, x: 0, y: 4)
+            .shadow(color: .black.opacity(0.028), radius: 18, x: 0, y: 6)
         }
     }
 }
 
-/// 卡片式设置标准行（单色 SF Symbol + 54pt 舒展行高 + 左侧缩进发丝分割线）。
+/// 卡片式设置标准行（19pt 层次图标 + 54pt 舒展行高 + 左侧 62pt 缩进发丝分割线）。
 struct PureReadSettingsRow: View {
     let title: String
     let icon: String
@@ -157,9 +158,10 @@ struct PureReadSettingsRow: View {
     @ScaledMetric(relativeTo: .body) private var rowHeight: CGFloat = 54
 
     var body: some View {
-        HStack(spacing: 16) {
+        HStack(spacing: 18) {
             Image(systemName: icon)
-                .font(.system(size: 17, weight: .regular))
+                .symbolRenderingMode(.hierarchical)
+                .font(.system(size: 19, weight: .regular))
                 .foregroundStyle(ReadingTheme.accent)
                 .frame(width: 26, height: 24)
                 .accessibilityHidden(true)
@@ -180,7 +182,7 @@ struct PureReadSettingsRow: View {
                     if showsChevron {
                         Image(systemName: "chevron.right")
                             .font(.caption.weight(.medium))
-                            .foregroundStyle(ReadingTheme.secondaryInk.opacity(0.6))
+                            .foregroundStyle(ReadingTheme.secondaryInk.opacity(0.55))
                             .accessibilityHidden(true)
                     }
                 }
@@ -201,7 +203,7 @@ struct PureReadSettingsRow: View {
                 Rectangle()
                     .fill(ReadingTheme.separator)
                     .frame(height: 0.5)
-                    .padding(.leading, 60)
+                    .padding(.leading, 62)
                     .padding(.trailing, 18)
                     .accessibilityHidden(true)
             }
@@ -231,13 +233,192 @@ struct ReadingNavigationStack<Content: View>: View {
 }
 
 #if canImport(UIKit)
+/// 全局侧边阻尼返回偏好键（默认开启，支持仅左侧 / 左右双侧）。
+enum PureReadEdgeBackSettings {
+    static let enabledKey = "pureread.edgeBackEnabled"
+    static let bothSidesKey = "pureread.edgeBackBothSides"
+
+    static var isEnabled: Bool {
+        UserDefaults.standard.object(forKey: enabledKey) as? Bool ?? true
+    }
+
+    static var allowBothSides: Bool {
+        UserDefaults.standard.object(forKey: bothSidesKey) as? Bool ?? true
+    }
+}
+
+/// 仿安卓全局侧边阻尼返回弧形水滴视图（非线性橡皮筋阻尼 + 过阈值高亮与触觉轻震）。
+@MainActor
+final class PureReadEdgeBackBubbleView: UIView {
+    private let shapeLayer = CAShapeLayer()
+    private let arrowView = UIImageView()
+    private var isRightEdge: Bool = false
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        backgroundColor = .clear
+        layer.addSublayer(shapeLayer)
+
+        arrowView.contentMode = .scaleAspectFit
+        arrowView.tintColor = .white
+        addSubview(arrowView)
+        alpha = 0
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func update(
+        anchorY: CGFloat,
+        rawPull: CGFloat,
+        armed: Bool,
+        isRightEdge: Bool,
+        containerSize: CGSize
+    ) {
+        self.isRightEdge = isRightEdge
+        let clampedY = min(max(96, anchorY), max(96, containerSize.height - 96))
+        // 非线性橡皮筋阻尼：初始顺滑拉出，越往内阻力越大
+        let maxDepth: CGFloat = 40
+        let dampedDepth = maxDepth * (1 - exp(-max(0, rawPull) / 56))
+        let bubbleHeight: CGFloat = 152 + dampedDepth * 0.65
+
+        let xOrigin: CGFloat = isRightEdge ? (containerSize.width - dampedDepth - 4) : 0
+        frame = CGRect(x: xOrigin, y: clampedY - bubbleHeight / 2, width: dampedDepth + 4, height: bubbleHeight)
+        alpha = min(1, max(0, rawPull / 18))
+
+        let w = bounds.width
+        let h = bounds.height
+        let midY = h / 2
+        let path = UIBezierPath()
+        if !isRightEdge {
+            let depth = dampedDepth
+            path.move(to: CGPoint(x: 0, y: 0))
+            path.addCurve(
+                to: CGPoint(x: depth, y: midY),
+                controlPoint1: CGPoint(x: 0, y: h * 0.28),
+                controlPoint2: CGPoint(x: depth, y: h * 0.34)
+            )
+            path.addCurve(
+                to: CGPoint(x: 0, y: h),
+                controlPoint1: CGPoint(x: depth, y: h * 0.66),
+                controlPoint2: CGPoint(x: 0, y: h * 0.72)
+            )
+            path.close()
+        } else {
+            let rightX = w
+            let tipX = w - dampedDepth
+            path.move(to: CGPoint(x: rightX, y: 0))
+            path.addCurve(
+                to: CGPoint(x: tipX, y: midY),
+                controlPoint1: CGPoint(x: rightX, y: h * 0.28),
+                controlPoint2: CGPoint(x: tipX, y: h * 0.34)
+            )
+            path.addCurve(
+                to: CGPoint(x: rightX, y: h),
+                controlPoint1: CGPoint(x: tipX, y: h * 0.66),
+                controlPoint2: CGPoint(x: rightX, y: h * 0.72)
+            )
+            path.close()
+        }
+
+        let isDark = traitCollection.userInterfaceStyle == .dark
+        let fill: UIColor = armed
+            ? (isDark ? UIColor(white: 0.90, alpha: 0.94) : UIColor(white: 0.12, alpha: 0.90))
+            : (isDark ? UIColor(white: 0.26, alpha: 0.84) : UIColor(white: 0.14, alpha: 0.64))
+        shapeLayer.path = path.cgPath
+        shapeLayer.fillColor = fill.cgColor
+
+        let cfg = UIImage.SymbolConfiguration(pointSize: armed ? 14 : 12.5, weight: .bold)
+        arrowView.image = UIImage(systemName: isRightEdge ? "chevron.right" : "chevron.left", withConfiguration: cfg)
+        arrowView.tintColor = armed && isDark ? UIColor(white: 0.08, alpha: 1) : .white
+        let arrowSize: CGFloat = 18
+        let arrowCenterX = isRightEdge ? (w - dampedDepth * 0.56) : (dampedDepth * 0.56)
+        arrowView.frame = CGRect(
+            x: arrowCenterX - arrowSize / 2,
+            y: midY - arrowSize / 2,
+            width: arrowSize,
+            height: arrowSize
+        )
+        arrowView.alpha = min(1, max(0, (dampedDepth - 8) / 14))
+        let scale: CGFloat = armed ? 1.08 : 0.92
+        arrowView.transform = CGAffineTransform(scaleX: scale, y: scale)
+    }
+
+    func hideAnimated() {
+        UIView.animate(withDuration: 0.20, delay: 0, usingSpringWithDamping: 0.86, initialSpringVelocity: 0.2, options: [.beginFromCurrentState]) {
+            self.alpha = 0
+            self.arrowView.alpha = 0
+        }
+    }
+}
+
 private struct PureReadInteractivePopEnabler: UIViewControllerRepresentable {
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         weak var navController: UINavigationController?
+        weak var leftEdgeGesture: UIScreenEdgePanGestureRecognizer?
+        weak var rightEdgeGesture: UIScreenEdgePanGestureRecognizer?
+        weak var bubbleView: PureReadEdgeBackBubbleView?
+        private var wasArmed = false
+        private let haptic = UIImpactFeedbackGenerator(style: .light)
+        private let triggerThreshold: CGFloat = 62
 
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-            guard let nav = navController else { return true }
-            return nav.viewControllers.count > 1
+            guard let nav = navController, nav.viewControllers.count > 1 else { return false }
+            let dampedEnabled = PureReadEdgeBackSettings.isEnabled
+            if gestureRecognizer === nav.interactivePopGestureRecognizer {
+                return !dampedEnabled
+            }
+            if gestureRecognizer === leftEdgeGesture {
+                return dampedEnabled
+            }
+            if gestureRecognizer === rightEdgeGesture {
+                return dampedEnabled && PureReadEdgeBackSettings.allowBothSides
+            }
+            return true
+        }
+
+        @MainActor @objc func handleEdgePan(_ gesture: UIScreenEdgePanGestureRecognizer) {
+            guard let nav = navController, let hostView = nav.view, nav.viewControllers.count > 1 else {
+                bubbleView?.hideAnimated()
+                return
+            }
+            let isRight = (gesture.edges == .right)
+            let translation = gesture.translation(in: hostView)
+            let rawPull = isRight ? -translation.x : translation.x
+            let location = gesture.location(in: hostView)
+            let armed = rawPull >= triggerThreshold
+
+            switch gesture.state {
+            case .began:
+                wasArmed = false
+                haptic.prepare()
+                if let bubble = bubbleView {
+                    hostView.bringSubviewToFront(bubble)
+                    bubble.update(anchorY: location.y, rawPull: max(0, rawPull), armed: armed, isRightEdge: isRight, containerSize: hostView.bounds.size)
+                }
+            case .changed:
+                if armed != wasArmed {
+                    wasArmed = armed
+                    haptic.impactOccurred(intensity: armed ? 0.85 : 0.45)
+                }
+                if let bubble = bubbleView {
+                    hostView.bringSubviewToFront(bubble)
+                    bubble.update(anchorY: location.y, rawPull: max(0, rawPull), armed: armed, isRightEdge: isRight, containerSize: hostView.bounds.size)
+                }
+            case .ended:
+                let velocity = gesture.velocity(in: hostView).x
+                let quickFlick = isRight ? (velocity < -520 && rawPull > 26) : (velocity > 520 && rawPull > 26)
+                bubbleView?.hideAnimated()
+                wasArmed = false
+                if armed || quickFlick {
+                    nav.popViewController(animated: true)
+                }
+            case .cancelled, .failed:
+                bubbleView?.hideAnimated()
+                wasArmed = false
+            default:
+                break
+            }
         }
     }
 
@@ -249,11 +430,148 @@ private struct PureReadInteractivePopEnabler: UIViewControllerRepresentable {
 
     func updateUIViewController(_ uiViewController: UIViewController, context: Context) {
         DispatchQueue.main.async {
-            guard let nav = uiViewController.navigationController else { return }
-            context.coordinator.navController = nav
+            guard let nav = uiViewController.navigationController, let hostView = nav.view else { return }
+            let coord = context.coordinator
+            coord.navController = nav
             nav.interactivePopGestureRecognizer?.isEnabled = true
-            nav.interactivePopGestureRecognizer?.delegate = context.coordinator
+            nav.interactivePopGestureRecognizer?.delegate = coord
+
+            if coord.bubbleView == nil {
+                let bubble = PureReadEdgeBackBubbleView()
+                hostView.addSubview(bubble)
+                coord.bubbleView = bubble
+            }
+            if coord.leftEdgeGesture == nil {
+                let left = UIScreenEdgePanGestureRecognizer(target: coord, action: #selector(Coordinator.handleEdgePan(_:)))
+                left.edges = .left
+                left.delegate = coord
+                hostView.addGestureRecognizer(left)
+                coord.leftEdgeGesture = left
+            }
+            if coord.rightEdgeGesture == nil {
+                let right = UIScreenEdgePanGestureRecognizer(target: coord, action: #selector(Coordinator.handleEdgePan(_:)))
+                right.edges = .right
+                right.delegate = coord
+                hostView.addGestureRecognizer(right)
+                coord.rightEdgeGesture = right
+            }
         }
+    }
+}
+
+/// 用于模态/阅读器等独立全屏页面的侧边阻尼返回宿主（平滑回调触发退出动画，绝不吞噬正文翻页）。
+struct PureReadDampedEdgeBackOverlay: UIViewRepresentable {
+    var enabled: Bool = true
+    var allowRightEdge: Bool = false
+    var onProgress: ((CGFloat) -> Void)? = nil
+    var onTriggerBack: () -> Void
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var enabled: Bool = true
+        var allowRightEdge: Bool = false
+        var onProgress: ((CGFloat) -> Void)?
+        var onTriggerBack: () -> Void
+        weak var bubbleView: PureReadEdgeBackBubbleView?
+        weak var leftGesture: UIScreenEdgePanGestureRecognizer?
+        weak var rightGesture: UIScreenEdgePanGestureRecognizer?
+        private var wasArmed = false
+        private let haptic = UIImpactFeedbackGenerator(style: .light)
+        private let triggerThreshold: CGFloat = 62
+
+        init(onTriggerBack: @escaping () -> Void) {
+            self.onTriggerBack = onTriggerBack
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard enabled && PureReadEdgeBackSettings.isEnabled else { return false }
+            if gestureRecognizer === rightGesture {
+                return allowRightEdge && PureReadEdgeBackSettings.allowBothSides
+            }
+            return true
+        }
+
+        @MainActor @objc func handlePan(_ gesture: UIScreenEdgePanGestureRecognizer) {
+            guard let host = gesture.view else { return }
+            let isRight = (gesture.edges == .right)
+            let translation = gesture.translation(in: host)
+            let rawPull = isRight ? -translation.x : translation.x
+            let loc = gesture.location(in: host)
+            let armed = rawPull >= triggerThreshold
+
+            switch gesture.state {
+            case .began:
+                wasArmed = false
+                haptic.prepare()
+                bubbleView?.update(anchorY: loc.y, rawPull: max(0, rawPull), armed: armed, isRightEdge: isRight, containerSize: host.bounds.size)
+            case .changed:
+                if armed != wasArmed {
+                    wasArmed = armed
+                    haptic.impactOccurred(intensity: armed ? 0.85 : 0.45)
+                }
+                bubbleView?.update(anchorY: loc.y, rawPull: max(0, rawPull), armed: armed, isRightEdge: isRight, containerSize: host.bounds.size)
+                onProgress?(max(0, min(1, rawPull / 140)))
+            case .ended:
+                let velocity = gesture.velocity(in: host).x
+                let quickFlick = isRight ? (velocity < -520 && rawPull > 26) : (velocity > 520 && rawPull > 26)
+                bubbleView?.hideAnimated()
+                wasArmed = false
+                onProgress?(0)
+                if armed || quickFlick {
+                    onTriggerBack()
+                }
+            case .cancelled, .failed:
+                bubbleView?.hideAnimated()
+                wasArmed = false
+                onProgress?(0)
+            default:
+                break
+            }
+        }
+    }
+
+    final class PassThroughEdgeView: UIView {
+        var allowRightEdge: Bool = false
+        override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+            guard PureReadEdgeBackSettings.isEnabled else { return nil }
+            let edgeWidth: CGFloat = 24
+            if point.x <= edgeWidth { return self }
+            if allowRightEdge && PureReadEdgeBackSettings.allowBothSides && point.x >= bounds.width - edgeWidth {
+                return self
+            }
+            return nil
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(onTriggerBack: onTriggerBack) }
+
+    func makeUIView(context: Context) -> PassThroughEdgeView {
+        let view = PassThroughEdgeView()
+        view.backgroundColor = .clear
+        view.allowRightEdge = allowRightEdge
+        let bubble = PureReadEdgeBackBubbleView()
+        view.addSubview(bubble)
+        context.coordinator.bubbleView = bubble
+
+        let left = UIScreenEdgePanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePan(_:)))
+        left.edges = .left
+        left.delegate = context.coordinator
+        view.addGestureRecognizer(left)
+        context.coordinator.leftGesture = left
+
+        let right = UIScreenEdgePanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePan(_:)))
+        right.edges = .right
+        right.delegate = context.coordinator
+        view.addGestureRecognizer(right)
+        context.coordinator.rightGesture = right
+        return view
+    }
+
+    func updateUIView(_ uiView: PassThroughEdgeView, context: Context) {
+        uiView.allowRightEdge = allowRightEdge
+        context.coordinator.enabled = enabled
+        context.coordinator.allowRightEdge = allowRightEdge
+        context.coordinator.onProgress = onProgress
+        context.coordinator.onTriggerBack = onTriggerBack
     }
 }
 #else
@@ -324,6 +642,36 @@ extension View {
         }
     }
 
+    /// 兼容 iOS 15+ 的声明式导航栈 Push（用于书籍进入阅读器时保留原生水平推入与阻尼返回动画）。
+    @ViewBuilder
+    func readingPushDestination<Item: Identifiable, Destination: View>(
+        item: Binding<Item?>,
+        @ViewBuilder destination: @escaping (Item) -> Destination
+    ) -> some View {
+        let isActive = Binding<Bool>(
+            get: { item.wrappedValue != nil },
+            set: { if !$0 { item.wrappedValue = nil } }
+        )
+        if #available(iOS 16.0, *) {
+            self.navigationDestination(isPresented: isActive) {
+                if let value = item.wrappedValue {
+                    destination(value)
+                }
+            }
+        } else {
+            self.background(
+                NavigationLink(isActive: isActive) {
+                    if let value = item.wrappedValue {
+                        destination(value)
+                    }
+                } label: {
+                    EmptyView()
+                }
+                .hidden()
+            )
+        }
+    }
+
     func readingProminentButtonStyle() -> some View {
         self.buttonStyle(.borderedProminent)
             .tint(ReadingTheme.accentFill)
@@ -346,15 +694,108 @@ extension View {
     }
 }
 
-/// 统一书籍封面组件：优先加载真封面图，缺失时呈现深沉细腻的出版级纵渐变书脊封面（无灰白线框与重复杂乱排版）。
+#if canImport(UIKit)
+/// 两级封面图片缓存（L1 同步内存 NSCache + L2 持久化磁盘缓存 + 并发请求去重），彻底解决书架重绘/切页时封面闪跳。
+@MainActor
+final class PureReadCoverImageCache {
+    static let shared = PureReadCoverImageCache()
+
+    private let memory = NSCache<NSString, UIImage>()
+    private let diskDirectory: URL
+    private var inFlight: [URL: Task<UIImage?, Never>] = [:]
+
+    private init() {
+        memory.countLimit = 240
+        memory.totalCostLimit = 64 * 1024 * 1024
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dir = caches.appendingPathComponent("PureReadCoverCache", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        self.diskDirectory = dir
+    }
+
+    private func diskURL(for url: URL) -> URL {
+        let digest = SHA256.hash(data: Data(url.absoluteString.utf8))
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        return diskDirectory.appendingPathComponent(hex).appendingPathExtension("img")
+    }
+
+    /// 同步读取 L1 内存缓存（及本地 file:// 文件），首帧即直出零闪烁。
+    func memoryImage(for url: URL) -> UIImage? {
+        let key = url.absoluteString as NSString
+        if let hit = memory.object(forKey: key) {
+            return hit
+        }
+        if url.isFileURL, let data = try? Data(contentsOf: url), let img = UIImage(data: data) {
+            let cost = Int(img.size.width * img.size.height * img.scale * img.scale * 4)
+            memory.setObject(img, forKey: key, cost: cost)
+            return img
+        }
+        return nil
+    }
+
+    /// 异步加载：先命中 L2 磁盘，再走去重网络拉取并回写双层缓存。
+    func loadImage(for url: URL) async -> UIImage? {
+        if let mem = memoryImage(for: url) {
+            return mem
+        }
+        if let existing = inFlight[url] {
+            return await existing.value
+        }
+        let targetDiskURL = diskURL(for: url)
+        let task = Task<UIImage?, Never> {
+            // L2 磁盘读取（后台线程解码）
+            let diskImg: UIImage? = await Task.detached(priority: .userInitiated) {
+                guard let data = try? Data(contentsOf: targetDiskURL),
+                      let img = UIImage(data: data) else {
+                    return nil
+                }
+                return img
+            }.value
+            if let diskImg {
+                return diskImg
+            }
+            guard !url.isFileURL else { return nil }
+            var req = URLRequest(url: url)
+            req.cachePolicy = .returnCacheDataElseLoad
+            req.timeoutInterval = 15
+            do {
+                let (data, response) = try await URLSession.shared.data(for: req)
+                if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                    return nil
+                }
+                guard let img = UIImage(data: data) else { return nil }
+                try? data.write(to: targetDiskURL, options: .atomic)
+                return img
+            } catch {
+                return nil
+            }
+        }
+        inFlight[url] = task
+        let loaded = await task.value
+        inFlight.removeValue(forKey: url)
+        if let loaded {
+            let cost = Int(loaded.size.width * loaded.size.height * loaded.scale * loaded.scale * 4)
+            memory.setObject(loaded, forKey: url.absoluteString as NSString, cost: cost)
+        }
+        return loaded
+    }
+}
+#endif
+
+/// 统一书籍封面组件：优先同步读取 L1 内存缓存（零闪烁）+ L2 磁盘持久化，缺失时呈现出版级纵渐变书脊封面。
 struct PureReadBookCoverView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     let title: String
     let author: String
     let coverURL: String?
-    var cornerRadius: CGFloat = 6
-    var showsTitleOverlay: Bool = false
+    var cornerRadius: CGFloat = 4
+    var showsTitleOverlay: Bool = true
+
+    #if canImport(UIKit)
+    @State private var loadedImage: UIImage? = nil
+    #endif
 
     private static let editorialGradients: [(top: Color, bottom: Color)] = [
         (Color(red: 0.25, green: 0.43, blue: 0.43), Color(red: 0.14, green: 0.25, blue: 0.28)),
@@ -383,37 +824,49 @@ struct PureReadBookCoverView: View {
 
     var body: some View {
         ZStack {
-            if let url = resolvedURL {
-                AsyncImage(url: url, transaction: Transaction(animation: .easeInOut(duration: 0.18))) { phase in
-                    switch phase {
-                    case .success(let image):
-                        image
-                            .resizable()
-                            .scaledToFill()
-                    default:
-                        editorialGradientCover
-                    }
-                }
+            #if canImport(UIKit)
+            if let url = resolvedURL, let img = loadedImage ?? PureReadCoverImageCache.shared.memoryImage(for: url) {
+                Image(uiImage: img)
+                    .resizable()
+                    .scaledToFill()
             } else {
                 editorialGradientCover
             }
+            #else
+            editorialGradientCover
+            #endif
         }
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         .overlay {
             ZStack(alignment: .leading) {
                 LinearGradient(
-                    colors: [.black.opacity(0.18), .white.opacity(0.08), .clear],
+                    colors: [.black.opacity(0.14), .white.opacity(0.06), .clear],
                     startPoint: .leading,
                     endPoint: .trailing
                 )
-                .frame(width: 7)
+                .frame(width: 4)
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(Color.black.opacity(colorScheme == .dark ? 0.35 : 0.08), lineWidth: 0.5)
+                    .strokeBorder(Color.black.opacity(colorScheme == .dark ? 0.32 : 0.08), lineWidth: 0.5)
             }
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
             .allowsHitTesting(false)
         }
-        .shadow(color: .black.opacity(colorScheme == .dark ? 0.22 : 0.06), radius: 3, x: 0, y: 1.5)
+        #if canImport(UIKit)
+        .task(id: resolvedURL) {
+            guard let url = resolvedURL else {
+                loadedImage = nil
+                return
+            }
+            if let mem = PureReadCoverImageCache.shared.memoryImage(for: url) {
+                if loadedImage !== mem { loadedImage = mem }
+                return
+            }
+            let fetched = await PureReadCoverImageCache.shared.loadImage(for: url)
+            if !Task.isCancelled {
+                loadedImage = fetched
+            }
+        }
+        #endif
     }
 
     private var editorialGradientCover: some View {
@@ -423,37 +876,29 @@ struct PureReadBookCoverView: View {
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
             )
-            RoundedRectangle(cornerRadius: max(2, cornerRadius - 2), style: .continuous)
-                .strokeBorder(.white.opacity(0.14), lineWidth: 0.6)
-                .padding(6)
 
             if showsTitleOverlay {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(title.isEmpty ? "无题" : title)
-                        .font(.system(size: 13, weight: .semibold, design: .serif))
+                        .font(.system(size: 12.5, weight: .semibold, design: .serif))
                         .foregroundStyle(.white.opacity(0.92))
                         .lineLimit(3)
+                        .multilineTextAlignment(.leading)
                     Spacer(minLength: 0)
                     if !author.isEmpty {
                         Text(author)
-                            .font(.system(size: 9))
-                            .foregroundStyle(.white.opacity(0.68))
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(.white.opacity(0.66))
                             .lineLimit(1)
                     }
                 }
-                .padding(11)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 10)
             } else {
-                VStack {
-                    Spacer()
-                    HStack {
-                        Spacer()
-                        Text(String(title.prefix(1)))
-                            .font(.system(size: 28, weight: .regular, design: .serif))
-                            .foregroundStyle(.white.opacity(0.24))
-                            .padding(.trailing, 10)
-                            .padding(.bottom, 8)
-                    }
-                }
+                Text(String(title.prefix(1)).isEmpty ? "书" : String(title.prefix(1)))
+                    .font(.system(size: 16, weight: .semibold, design: .serif))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
     }

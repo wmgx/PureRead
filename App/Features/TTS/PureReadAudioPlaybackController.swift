@@ -281,7 +281,7 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
     func audition(
         engine: PureReadTTSEngineConfig,
         apiKey: String?,
-        sampleText: String = "春风拂过长安城外，历史的长河正缓缓展开。"
+        sampleText: String = "微风拂过青石巷口，远山暮色正缓缓降临。"
     ) async throws {
         configureAudioSession()
         let data = try await httpTTS.synthesize(

@@ -101,31 +101,31 @@ final class PureReadStorageTests: XCTestCase {
         defer { stack.pool.close() }
 
         try await stack.fts.indexChapterContent(
-            bookUrl: "book://han",
+            bookUrl: "book://sample-journey",
             chapterUrl: "ch://1",
             chapterIndex: 0,
-            title: "第一章 沛县起兵",
-            content: "刘邦与萧何商议大计，准备进军咸阳。"
+            title: "第一章 山门初行",
+            content: "林远与沈墨商议行程，准备启程前往云川。"
         )
         try await stack.fts.indexChapterContent(
-            bookUrl: "book://han",
+            bookUrl: "book://sample-journey",
             chapterUrl: "ch://2",
             chapterIndex: 1,
-            title: "第二章 鸿门宴",
-            content: "项羽设宴款待刘邦，范增屡次示意，张良暗中化解危机。"
+            title: "第二章 石桥听雨",
+            content: "苏晴设茶款待林远，众人共话山中旧闻与古图线索。"
         )
         try await stack.fts.indexChapterContent(
-            bookUrl: "book://han",
+            bookUrl: "book://sample-journey",
             chapterUrl: "ch://3",
             chapterIndex: 2,
-            title: "第三章 萧何筹粮",
-            content: "韩信明修栈道暗度陈仓，直取关中。萧何连夜筹措粮草，萧何坐镇后方，萧何功不可没。"
+            title: "第三章 沈墨绘卷",
+            content: "晨雾散去，舟行碧波。沈墨连夜整理图录，沈墨细校山川，沈墨功不可没。"
         )
 
         // Traditional Chinese query matches simplified indexed content
         let tradHits = try await stack.fts.searchChapterURLs(
-            bookUrl: "book://han",
-            query: "劉邦",
+            bookUrl: "book://sample-journey",
+            query: "林遠",
             limit: 20,
             maxChapterIndex: nil,
             orderByRelevance: false
@@ -134,8 +134,8 @@ final class PureReadStorageTests: XCTestCase {
 
         // Anti-spoiler ceiling excludes chapter index 2
         let antiSpoilerHits = try await stack.fts.searchChapterURLs(
-            bookUrl: "book://han",
-            query: "萧何",
+            bookUrl: "book://sample-journey",
+            query: "沈墨",
             limit: 20,
             maxChapterIndex: 1,
             orderByRelevance: false
@@ -144,8 +144,8 @@ final class PureReadStorageTests: XCTestCase {
 
         // BM25 relevance ranks chapter with higher frequency first
         let relevanceHits = try await stack.fts.searchChapterURLs(
-            bookUrl: "book://han",
-            query: "萧何",
+            bookUrl: "book://sample-journey",
+            query: "沈墨",
             limit: 20,
             maxChapterIndex: nil,
             orderByRelevance: true
@@ -155,18 +155,18 @@ final class PureReadStorageTests: XCTestCase {
 
         // Single-character query works
         let singleCharHits = try await stack.fts.searchChapterURLs(
-            bookUrl: "book://han",
-            query: "韩",
+            bookUrl: "book://sample-journey",
+            query: "舟",
             limit: 10,
             maxChapterIndex: nil,
             orderByRelevance: false
         )
         XCTAssertEqual(singleCharHits, ["ch://3"])
 
-        try await stack.fts.removeIndexes(forBookUrl: "book://han")
+        try await stack.fts.removeIndexes(forBookUrl: "book://sample-journey")
         let afterRemove = try await stack.fts.searchChapterURLs(
-            bookUrl: "book://han",
-            query: "刘邦",
+            bookUrl: "book://sample-journey",
+            query: "林远",
             limit: 10,
             maxChapterIndex: nil,
             orderByRelevance: false

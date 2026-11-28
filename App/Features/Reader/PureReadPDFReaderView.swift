@@ -157,7 +157,17 @@ struct PureReadPDFReaderView: View {
                     .background(.ultraThinMaterial)
                 }
             }
+
+            PureReadDampedEdgeBackOverlay(enabled: true, allowRightEdge: false) {
+                dismiss()
+            }
+            .ignoresSafeArea()
         }
+        .navigationBarBackButtonHidden(true)
+        .readingHideNavBar()
+        .readingHideTabBar()
+        .onAppear { container.isReaderPresented = true }
+        .onDisappear { container.isReaderPresented = false }
         .task {
             let url = await container.localBookStore.binaryFileURL(bookUrl: book.bookUrl, ext: "pdf")
             if let doc = PDFDocument(url: url) {

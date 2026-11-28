@@ -124,127 +124,160 @@ struct PureReadBookshelfView: View {
     var body: some View {
         ReadingNavigationStack {
             VStack(spacing: 0) {
-                PureReadPageHeader(title: isSelecting ? "已选 \(selectedURLs.count) 本" : "书架") {
-                    if isSelecting {
-                        Button("完成") {
-                            isSelecting = false
-                            selectedURLs.removeAll()
-                        }
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(ReadingTheme.accent)
-                    } else {
-                        if container.isCheckingUpdates {
-                            ProgressView()
-                                .controlSize(.small)
-                                .padding(.trailing, 4)
-                        }
-                        Button {
-                            showImporter = true
-                        } label: {
-                            PureReadToolbarIcon(systemName: "plus")
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("bookshelf.importButton")
-
-                        Menu {
-                            Button {
-                                Task {
-                                    let count = await container.checkBookUpdates()
-                                    Toast.show(count > 0 ? "发现 \(count) 本书籍有新章节" : "书架目录已是最新")
-                                }
-                            } label: {
-                                Label("更新书架目录", systemImage: "arrow.clockwise")
-                            }
-
-                            Picker("排序方式", selection: $sortModeRaw) {
-                                ForEach(SortMode.allCases) { mode in
-                                    Text(mode.rawValue).tag(mode.rawValue)
-                                }
-                            }
-
-                            Picker("布局样式", selection: $layoutRaw) {
-                                ForEach(LayoutStyle.allCases) { style in
-                                    Text(style.rawValue).tag(style.rawValue)
-                                }
-                            }
-
-                            Divider()
-
-                            Button {
-                                showGroupManager = true
-                            } label: {
-                                Label("书架分组管理", systemImage: "folder")
-                            }
-
-                            Button {
-                                showPrivateShelf = true
-                            } label: {
-                                Label(
-                                    container.privateBooks.isEmpty ? "私密书架" : "私密书架（\(container.privateBooks.count)）",
-                                    systemImage: "lock.shield"
-                                )
-                            }
-
-                            if !container.books.isEmpty {
-                                Button {
-                                    isSelecting = true
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        PureReadPageHeader(title: isSelecting ? "已选 \(selectedURLs.count) 本" : "书架") {
+                            if isSelecting {
+                                Button("完成") {
+                                    isSelecting = false
                                     selectedURLs.removeAll()
-                                } label: {
-                                    Label("批量管理", systemImage: "checkmark.circle")
                                 }
-                            }
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(ReadingTheme.accent)
+                            } else {
+                                if container.isCheckingUpdates {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                        .padding(.trailing, 4)
+                                }
 
-                            Divider()
+                                Button {
+                                    withAnimation(.easeInOut(duration: 0.18)) {
+                                        showSearchBar.toggle()
+                                        if showSearchBar {
+                                            shelfSearchFocused = true
+                                        } else {
+                                            query = ""
+                                            shelfSearchFocused = false
+                                        }
+                                    }
+                                } label: {
+                                    PureReadToolbarIcon(systemName: showSearchBar ? "xmark" : "magnifyingglass")
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(showSearchBar ? "关闭搜索" : "搜书架")
 
-                            Button {
-                                showImporter = true
-                            } label: {
-                                Label("导入本地书籍 / ZIP", systemImage: "doc.badge.plus")
+                                Menu {
+                                    Section {
+                                        Button {
+                                            showImporter = true
+                                        } label: {
+                                            Label("导入本地书籍 / ZIP", systemImage: "doc.badge.plus")
+                                        }
+                                        Button {
+                                            showWiFiTransfer = true
+                                        } label: {
+                                            Label("Wi-Fi 局域网传书", systemImage: "wifi")
+                                        }
+                                        Button {
+                                            Task {
+                                                let count = await container.checkBookUpdates()
+                                                Toast.show(count > 0 ? "发现 \(count) 本书籍有新章节" : "书架目录已是最新")
+                                            }
+                                        } label: {
+                                            Label("更新书架目录", systemImage: "arrow.clockwise")
+                                        }
+                                    }
+
+                                    Section {
+                                        Menu {
+                                            Picker("排序方式", selection: $sortModeRaw) {
+                                                ForEach(SortMode.allCases) { mode in
+                                                    Text(mode.rawValue).tag(mode.rawValue)
+                                                }
+                                            }
+                                        } label: {
+                                            Label("排序：\(sortMode.rawValue)", systemImage: "arrow.up.arrow.down")
+                                        }
+
+                                        Menu {
+                                            Picker("布局样式", selection: $layoutRaw) {
+                                                ForEach(LayoutStyle.allCases) { style in
+                                                    Text(style.rawValue).tag(style.rawValue)
+                                                }
+                                            }
+                                        } label: {
+                                            Label("布局：\(layoutStyle.rawValue)", systemImage: "square.grid.2x2")
+                                        }
+                                    }
+
+                                    Section {
+                                        Button {
+                                            showGroupManager = true
+                                        } label: {
+                                            Label("书架分组管理", systemImage: "folder")
+                                        }
+
+                                        Button {
+                                            showPrivateShelf = true
+                                        } label: {
+                                            Label(
+                                                container.privateBooks.isEmpty ? "私密书架" : "私密书架（\(container.privateBooks.count)）",
+                                                systemImage: "lock.shield"
+                                            )
+                                        }
+
+                                        if !container.books.isEmpty {
+                                            Button {
+                                                isSelecting = true
+                                                selectedURLs.removeAll()
+                                            } label: {
+                                                Label("批量管理", systemImage: "checkmark.circle")
+                                            }
+                                        }
+                                    }
+                                } label: {
+                                    PureReadToolbarIcon(systemName: "ellipsis")
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityIdentifier("bookshelf.moreMenuButton")
                             }
-                            Button {
-                                showWiFiTransfer = true
-                            } label: {
-                                Label("Wi-Fi 局域网传书", systemImage: "wifi")
-                            }
-                            Button {
-                                showSourcesManager = true
-                            } label: {
-                                Label("书源管理", systemImage: "globe")
-                            }
-                        } label: {
-                            PureReadToolbarIcon(systemName: "ellipsis")
                         }
-                        .buttonStyle(.plain)
-                    }
-                }
 
-                if showSearchBar && !isSelecting {
-                    searchBar
-                }
-
-                if !container.books.isEmpty {
-                    filterChipsBar
-                    sectionSummaryRow
-                }
-
-                Group {
-                    if container.books.isEmpty {
-                        emptyState
-                    } else if filteredBooks.isEmpty {
-                        VStack(spacing: 10) {
-                            Image(systemName: "books.vertical")
-                                .font(.title2)
-                                .foregroundStyle(ReadingTheme.secondaryInk)
-                            Text("当前筛选下暂无书籍")
-                                .font(.subheadline)
-                                .foregroundStyle(ReadingTheme.secondaryInk)
+                        if showSearchBar && !isSelecting {
+                            searchBar
                         }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    } else if layoutStyle.isGrid {
-                        gridContent
-                    } else {
-                        listContent
+
+                        if !container.books.isEmpty {
+                            if !container.bookGroups.isEmpty {
+                                customGroupTabsBar
+                            }
+                            filterChipsBar
+                            if activeGroupID == nil && filter == .all && query.isEmpty && !isSelecting && filteredBooks.count >= 4,
+                               let heroBook = filteredBooks.first {
+                                continueReadingHeroCard(heroBook)
+                            }
+                            sectionSummaryRow
+                        }
+
+                        if container.books.isEmpty {
+                            emptyState
+                                .padding(.top, 56)
+                        } else if filteredBooks.isEmpty {
+                            VStack(spacing: 10) {
+                                Image(systemName: "books.vertical")
+                                    .font(.title2)
+                                    .foregroundStyle(ReadingTheme.secondaryInk)
+                                Text("当前筛选下暂无书籍")
+                                    .font(.subheadline)
+                                    .foregroundStyle(ReadingTheme.secondaryInk)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 80)
+                        } else if layoutStyle.isGrid {
+                            gridContent
+                        } else {
+                            listContent
+                        }
                     }
+                    .frame(maxWidth: 1000)
+                    .frame(maxWidth: .infinity)
+                    .padding(.bottom, container.audioController.hasActiveSession ? 104 : 32)
+                }
+                .readingDismissKeyboardOnScroll()
+                .refreshable {
+                    let count = await container.checkBookUpdates()
+                    Toast.show(count > 0 ? "发现 \(count) 本书籍有新章节" : "书架已刷新")
                 }
 
                 if isSelecting {
@@ -327,14 +360,14 @@ struct PureReadBookshelfView: View {
                     }
                 }
             }
-            .fullScreenCover(item: $activeBook) { book in
+            .readingPushDestination(item: $activeBook) { book in
                 switch book.kind {
                 case .localPDF:
                     PureReadPDFReaderView(book: book).environmentObject(container)
                 case .localComic:
                     PureReadComicReaderView(book: book).environmentObject(container)
                 default:
-                    PureReadReaderView(book: book).environmentObject(container)
+                    PureReadReaderView(book: book, usesNavigationPush: true).environmentObject(container)
                 }
             }
             .alert("提示", isPresented: Binding(
@@ -371,34 +404,42 @@ struct PureReadBookshelfView: View {
         .padding(.bottom, 10)
     }
 
+    private var customGroupTabsBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 24) {
+                groupTabButton(title: "全部", isSelected: activeGroupID == nil) {
+                    withAnimation(.easeInOut(duration: 0.16)) { activeGroupID = nil }
+                }
+                ForEach(container.bookGroups) { group in
+                    groupTabButton(title: group.name, isSelected: activeGroupID == group.id) {
+                        withAnimation(.easeInOut(duration: 0.16)) { activeGroupID = group.id }
+                    }
+                }
+            }
+            .padding(.horizontal, 20)
+        }
+        .padding(.bottom, 12)
+    }
+
+    private func groupTabButton(title: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 6) {
+                Text(title)
+                    .font(.subheadline.weight(isSelected ? .semibold : .regular))
+                    .foregroundStyle(isSelected ? ReadingTheme.ink : ReadingTheme.secondaryInk)
+                Rectangle()
+                    .fill(isSelected ? ReadingTheme.accent : Color.clear)
+                    .frame(height: 2)
+                    .clipShape(Capsule())
+            }
+            .frame(minHeight: 36)
+        }
+        .buttonStyle(.plain)
+    }
+
     private var filterChipsBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                Button {
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        showSearchBar.toggle()
-                        if showSearchBar {
-                            shelfSearchFocused = true
-                        } else {
-                            query = ""
-                            shelfSearchFocused = false
-                        }
-                    }
-                } label: {
-                    Label("搜书架", systemImage: "magnifyingglass")
-                        .font(.footnote.weight(showSearchBar ? .semibold : .regular))
-                        .foregroundStyle(showSearchBar ? ReadingTheme.canvas : ReadingTheme.ink)
-                        .padding(.horizontal, 12)
-                        .frame(height: 34)
-                        .background(showSearchBar ? ReadingTheme.accent : ReadingTheme.flatCard, in: Capsule())
-                        .overlay {
-                            if !showSearchBar {
-                                Capsule().strokeBorder(ReadingTheme.separator.opacity(0.65), lineWidth: 0.5)
-                            }
-                        }
-                }
-                .buttonStyle(.plain)
-
                 ForEach(Filter.allCases) { item in
                     let selected = activeGroupID == nil && filter == item
                     let num = count(for: item)
@@ -413,88 +454,90 @@ struct PureReadBookshelfView: View {
                                 Text(item.rawValue)
                                 if num > 0 {
                                     Text("\(num)")
-                                        .font(.caption.monospacedDigit())
-                                        .opacity(selected ? 0.82 : 0.65)
+                                        .font(.caption2.monospacedDigit())
+                                        .opacity(selected ? 0.85 : 0.65)
                                 }
                             }
-                            .font(.footnote.weight(selected ? .semibold : .regular))
+                            .font(.caption.weight(selected ? .semibold : .medium))
                             .foregroundStyle(selected ? ReadingTheme.canvas : ReadingTheme.ink)
-                            .padding(.horizontal, 13)
-                            .frame(height: 34)
-                            .background(selected ? ReadingTheme.accent : ReadingTheme.flatCard, in: Capsule())
-                            .overlay {
-                                if !selected {
-                                    Capsule().strokeBorder(ReadingTheme.separator.opacity(0.65), lineWidth: 0.5)
-                                }
-                            }
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 32)
+                            .background(selected ? ReadingTheme.ink : ReadingTheme.flatCard, in: Capsule())
                         }
                         .buttonStyle(.plain)
                     }
                 }
-
-                ForEach(container.bookGroups) { group in
-                    let selected = activeGroupID == group.id
-                    let num = container.books.filter { ($0.groupMask & group.id) != 0 }.count
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.16)) {
-                            activeGroupID = group.id
-                        }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "folder")
-                                .font(.caption2)
-                            Text(group.name)
-                            if num > 0 {
-                                Text("\(num)")
-                                    .font(.caption.monospacedDigit())
-                                    .opacity(selected ? 0.82 : 0.65)
-                            }
-                        }
-                        .font(.footnote.weight(selected ? .semibold : .regular))
-                        .foregroundStyle(selected ? ReadingTheme.canvas : ReadingTheme.ink)
-                        .padding(.horizontal, 13)
-                        .frame(height: 34)
-                        .background(selected ? ReadingTheme.accent : ReadingTheme.flatCard, in: Capsule())
-                        .overlay {
-                            if !selected {
-                                Capsule().strokeBorder(ReadingTheme.separator.opacity(0.65), lineWidth: 0.5)
-                            }
-                        }
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                Button {
-                    showGroupManager = true
-                } label: {
-                    Image(systemName: "folder.badge.plus")
-                        .font(.footnote)
-                        .foregroundStyle(ReadingTheme.secondaryInk)
-                        .padding(.horizontal, 11)
-                        .frame(height: 34)
-                        .background(ReadingTheme.flatCard, in: Capsule())
-                        .overlay {
-                            Capsule().strokeBorder(ReadingTheme.separator.opacity(0.65), lineWidth: 0.5)
-                        }
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("管理分组")
             }
             .padding(.horizontal, 20)
-            .padding(.bottom, 14)
+            .padding(.bottom, 16)
+        }
+    }
+
+    private func continueReadingHeroCard(_ book: PureReadBook) -> some View {
+        Button {
+            handleTap(book)
+        } label: {
+            HStack(spacing: 16) {
+                PureReadBookCoverView(
+                    title: book.name,
+                    author: book.author,
+                    coverURL: book.customCoverUrl ?? book.coverUrl,
+                    cornerRadius: 4
+                )
+                .frame(width: 72, height: 102)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("最近阅读")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(ReadingTheme.secondaryInk)
+                    Text(book.name)
+                        .font(.headline)
+                        .foregroundStyle(ReadingTheme.ink)
+                        .lineLimit(1)
+                    Text(book.currentChapterTitle ?? (book.author.isEmpty ? "开始阅读" : book.author))
+                        .font(.caption)
+                        .foregroundStyle(ReadingTheme.secondaryInk)
+                        .lineLimit(1)
+                    progressBar(for: book)
+                        .padding(.top, 2)
+                    HStack {
+                        Text(percentageProgressLabel(for: book))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(ReadingTheme.secondaryInk)
+                        Spacer()
+                        Text("继续阅读")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(ReadingTheme.canvas)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 5)
+                            .background(ReadingTheme.ink, in: Capsule())
+                    }
+                    .padding(.top, 2)
+                }
+            }
+            .padding(16)
+            .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .padding(.horizontal, 20)
+            .padding(.bottom, 24)
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            if !isSelecting { bookContextMenu(for: book) }
         }
     }
 
     private var sectionSummaryRow: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text(activeSectionTitle)
-                .font(.system(size: 20, weight: .semibold))
-                .foregroundStyle(ReadingTheme.ink)
-            Text("\(filteredBooks.count) 本")
-                .font(.footnote)
-                .foregroundStyle(ReadingTheme.secondaryInk)
+        HStack(alignment: .center, spacing: 8) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(activeSectionTitle)
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(ReadingTheme.ink)
+                Text("\(filteredBooks.count) 本 · \(sortMode.rawValue)")
+                    .font(.caption)
+                    .foregroundStyle(ReadingTheme.secondaryInk)
+            }
             Spacer()
-            HStack(spacing: 14) {
+            HStack(spacing: 4) {
                 Button {
                     withAnimation(.easeInOut(duration: 0.18)) {
                         layoutRaw = layoutStyle == .grid3 ? LayoutStyle.grid4.rawValue : LayoutStyle.grid3.rawValue
@@ -502,10 +545,13 @@ struct PureReadBookshelfView: View {
                     }
                 } label: {
                     Image(systemName: layoutStyle.isGrid ? "square.grid.2x2.fill" : "square.grid.2x2")
-                        .font(.system(size: 16))
+                        .font(.system(size: 18))
                         .foregroundStyle(layoutStyle.isGrid ? ReadingTheme.ink : ReadingTheme.secondaryInk)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("网格布局")
 
                 Button {
                     withAnimation(.easeInOut(duration: 0.18)) {
@@ -514,14 +560,17 @@ struct PureReadBookshelfView: View {
                     }
                 } label: {
                     Image(systemName: "list.bullet")
-                        .font(.system(size: 16, weight: layoutStyle.isGrid ? .regular : .semibold))
+                        .font(.system(size: 18, weight: layoutStyle.isGrid ? .regular : .semibold))
                         .foregroundStyle(layoutStyle.isGrid ? ReadingTheme.secondaryInk : ReadingTheme.ink)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("列表布局")
             }
         }
         .padding(.horizontal, 20)
-        .padding(.bottom, 12)
+        .padding(.bottom, 20)
     }
 
     private var emptyState: some View {
@@ -566,181 +615,174 @@ struct PureReadBookshelfView: View {
                 .readingSecondaryButtonStyle()
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .frame(maxWidth: .infinity)
     }
 
     private var listContent: some View {
         let compact = layoutStyle == .compactList
-        return ScrollView {
-            LazyVStack(spacing: 0) {
-                ForEach(Array(filteredBooks.enumerated()), id: \.element.id) { idx, book in
-                    Button {
-                        handleTap(book)
-                    } label: {
-                        HStack(spacing: compact ? 10 : 14) {
-                            if isSelecting {
-                                Image(systemName: selectedURLs.contains(book.bookUrl) ? "checkmark.circle.fill" : "circle")
-                                    .font(.title3)
-                                    .foregroundStyle(ReadingTheme.accent)
-                            }
-                            if !compact {
-                                PureReadBookCoverView(
-                                    title: book.name,
-                                    author: book.author,
-                                    coverURL: book.customCoverUrl ?? book.coverUrl,
-                                    cornerRadius: 5
-                                )
-                                .frame(width: 50, height: 70)
-                            }
-
-                            VStack(alignment: .leading, spacing: compact ? 3 : 5) {
-                                HStack(spacing: 6) {
-                                    if book.isPinned {
-                                        Image(systemName: "pin.fill")
-                                            .font(.caption2)
-                                            .foregroundStyle(ReadingTheme.coral)
-                                    }
-                                    Text(book.name)
-                                        .font(compact ? .subheadline.weight(.semibold) : .body.weight(.semibold))
-                                        .foregroundStyle(ReadingTheme.ink)
-                                        .lineLimit(1)
-                                    if book.unreadUpdateCount > 0 {
-                                        Text("更新 \(book.unreadUpdateCount)")
-                                            .font(.system(size: 10, weight: .semibold))
-                                            .foregroundStyle(.white)
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 2)
-                                            .background(ReadingTheme.coral, in: Capsule())
-                                    }
-                                }
-                                Text(book.author.isEmpty ? (book.originName.isEmpty ? "本地书籍" : book.originName) : book.author)
-                                    .font(.caption)
-                                    .foregroundStyle(ReadingTheme.secondaryInk)
-                                    .lineLimit(1)
-                                if !compact {
-                                    progressBar(for: book)
-                                }
-                                Text(chapterProgressLabel(for: book))
-                                    .font(.caption2)
-                                    .foregroundStyle(ReadingTheme.secondaryInk)
-                                    .lineLimit(1)
-                            }
-                            Spacer(minLength: 0)
-                            if book.kind.isLocal {
-                                Text("本地")
-                                    .font(.caption2.weight(.medium))
-                                    .foregroundStyle(ReadingTheme.secondaryInk)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 3)
-                                    .background(ReadingTheme.flatCard, in: Capsule())
-                            }
+        return LazyVStack(spacing: 0) {
+            ForEach(Array(filteredBooks.enumerated()), id: \.element.id) { idx, book in
+                Button {
+                    handleTap(book)
+                } label: {
+                    HStack(spacing: compact ? 12 : 14) {
+                        if isSelecting {
+                            Image(systemName: selectedURLs.contains(book.bookUrl) ? "checkmark.circle.fill" : "circle")
+                                .font(.title3)
+                                .foregroundStyle(ReadingTheme.accent)
                         }
-                        .padding(.horizontal, 20)
-                        .padding(.vertical, compact ? 9 : 12)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .contextMenu {
-                        if !isSelecting { bookContextMenu(for: book) }
-                    }
+                        PureReadBookCoverView(
+                            title: book.name,
+                            author: book.author,
+                            coverURL: book.customCoverUrl ?? book.coverUrl,
+                            cornerRadius: 4,
+                            showsTitleOverlay: !compact
+                        )
+                        .frame(width: compact ? 40 : 52, height: compact ? 56 : 74)
 
-                    if idx < filteredBooks.count - 1 {
-                        Rectangle()
-                            .fill(ReadingTheme.separator)
-                            .frame(height: 0.5)
-                            .padding(.leading, compact ? 20 : 84)
-                            .padding(.trailing, 20)
-                    }
-                }
-            }
-            .frame(maxWidth: 1000)
-            .frame(maxWidth: .infinity)
-            .padding(.bottom, container.audioController.hasActiveSession ? 96 : 24)
-        }
-        .readingDismissKeyboardOnScroll()
-        .refreshable {
-            let count = await container.checkBookUpdates()
-            Toast.show(count > 0 ? "发现 \(count) 本书籍有新章节" : "书架已刷新")
-        }
-    }
-
-    private var gridContent: some View {
-        let cols: [GridItem] = layoutStyle == .grid4
-            ? Array(repeating: GridItem(.flexible(), spacing: 10), count: 4)
-            : [GridItem(.adaptive(minimum: 102, maximum: 132), spacing: 14)]
-        return ScrollView {
-            LazyVGrid(columns: cols, spacing: layoutStyle == .grid4 ? 14 : 20) {
-                ForEach(filteredBooks) { book in
-                    Button {
-                        handleTap(book)
-                    } label: {
-                        VStack(alignment: .leading, spacing: 5) {
-                            ZStack(alignment: .topTrailing) {
-                                PureReadBookCoverView(
-                                    title: book.name,
-                                    author: book.author,
-                                    coverURL: book.customCoverUrl ?? book.coverUrl,
-                                    cornerRadius: 5
-                                )
-                                .aspectRatio(0.71, contentMode: .fit)
-
-                                if isSelecting {
-                                    Image(systemName: selectedURLs.contains(book.bookUrl) ? "checkmark.circle.fill" : "circle")
-                                        .font(.title3)
-                                        .foregroundStyle(ReadingTheme.accent)
-                                        .background(Circle().fill(ReadingTheme.surface))
-                                        .padding(6)
-                                } else if book.unreadUpdateCount > 0 {
-                                    Text("+\(book.unreadUpdateCount)")
-                                        .font(.system(size: 10, weight: .bold).monospacedDigit())
+                        VStack(alignment: .leading, spacing: compact ? 3 : 5) {
+                            HStack(spacing: 6) {
+                                if book.isPinned {
+                                    Image(systemName: "pin.fill")
+                                        .font(.caption2)
+                                        .foregroundStyle(ReadingTheme.coral)
+                                }
+                                Text(book.name)
+                                    .font(compact ? .subheadline.weight(.semibold) : .body.weight(.semibold))
+                                    .foregroundStyle(ReadingTheme.ink)
+                                    .lineLimit(1)
+                                if book.unreadUpdateCount > 0 {
+                                    Text("更新 \(book.unreadUpdateCount)")
+                                        .font(.system(size: 10, weight: .semibold))
                                         .foregroundStyle(.white)
                                         .padding(.horizontal, 6)
                                         .padding(.vertical, 2)
                                         .background(ReadingTheme.coral, in: Capsule())
-                                        .padding(5)
-                                } else if book.isPinned {
-                                    Image(systemName: "pin.fill")
-                                        .font(.system(size: 9))
-                                        .foregroundStyle(.white)
-                                        .padding(4)
-                                        .background(Color.black.opacity(0.6), in: Circle())
-                                        .padding(5)
                                 }
                             }
-                            Text(book.name)
-                                .font(.system(size: layoutStyle == .grid4 ? 12 : 14, weight: .semibold))
-                                .foregroundStyle(ReadingTheme.ink)
-                                .lineLimit(2)
-                                .multilineTextAlignment(.leading)
-                                .padding(.top, 2)
                             Text(book.author.isEmpty ? (book.originName.isEmpty ? "本地书籍" : book.originName) : book.author)
-                                .font(.system(size: layoutStyle == .grid4 ? 10 : 12))
+                                .font(.caption)
                                 .foregroundStyle(ReadingTheme.secondaryInk)
                                 .lineLimit(1)
-                            progressBar(for: book)
-                                .padding(.top, 2)
                             Text(chapterProgressLabel(for: book))
-                                .font(.system(size: layoutStyle == .grid4 ? 10 : 11).monospacedDigit())
-                                .foregroundStyle(ReadingTheme.secondaryInk)
+                                .font(.caption2)
+                                .foregroundStyle(ReadingTheme.tertiaryInk)
                                 .lineLimit(1)
                         }
+                        Spacer(minLength: 0)
+                        if book.kind.isLocal {
+                            Text("本地")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(ReadingTheme.secondaryInk)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(ReadingTheme.flatCard, in: Capsule())
+                        }
                     }
-                    .buttonStyle(.plain)
-                    .contextMenu {
-                        if !isSelecting { bookContextMenu(for: book) }
-                    }
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, compact ? 10 : 12)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .contextMenu {
+                    if !isSelecting { bookContextMenu(for: book) }
+                }
+
+                if idx < filteredBooks.count - 1 {
+                    Rectangle()
+                        .fill(ReadingTheme.separator)
+                        .frame(height: 0.5)
+                        .padding(.leading, compact ? 72 : 86)
+                        .padding(.trailing, 20)
                 }
             }
-            .padding(.horizontal, 20)
-            .frame(maxWidth: 1000)
-            .frame(maxWidth: .infinity)
-            .padding(.bottom, container.audioController.hasActiveSession ? 96 : 24)
         }
-        .readingDismissKeyboardOnScroll()
-        .refreshable {
-            let count = await container.checkBookUpdates()
-            Toast.show(count > 0 ? "发现 \(count) 本书籍有新章节" : "书架已刷新")
+    }
+
+    private var gridContent: some View {
+        let isCompact4 = layoutStyle == .grid4
+        let cols: [GridItem] = {
+            if isCompact4 {
+                return Array(repeating: GridItem(.flexible(), spacing: 12, alignment: .top), count: 4)
+            }
+            if horizontalSizeClass == .regular {
+                return [GridItem(.adaptive(minimum: 128, maximum: 156), spacing: 20, alignment: .top)]
+            }
+            return Array(repeating: GridItem(.flexible(), spacing: 16, alignment: .top), count: 3)
+        }()
+        return LazyVGrid(columns: cols, spacing: isCompact4 ? 18 : 24) {
+            ForEach(filteredBooks) { book in
+                Button {
+                    handleTap(book)
+                } label: {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ZStack(alignment: .topTrailing) {
+                            PureReadBookCoverView(
+                                title: book.name,
+                                author: book.author,
+                                coverURL: book.customCoverUrl ?? book.coverUrl,
+                                cornerRadius: 4
+                            )
+                            .aspectRatio(0.70, contentMode: .fit)
+
+                            if isSelecting {
+                                Image(systemName: selectedURLs.contains(book.bookUrl) ? "checkmark.circle.fill" : "circle")
+                                    .font(.title3)
+                                    .foregroundStyle(ReadingTheme.accent)
+                                    .background(Circle().fill(ReadingTheme.surface))
+                                    .padding(6)
+                            } else if book.unreadUpdateCount > 0 {
+                                Text("+\(book.unreadUpdateCount)")
+                                    .font(.system(size: 10, weight: .bold).monospacedDigit())
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(ReadingTheme.coral, in: Capsule())
+                                    .padding(5)
+                            } else if book.isPinned {
+                                Image(systemName: "pin.fill")
+                                    .font(.system(size: 9))
+                                    .foregroundStyle(.white)
+                                    .padding(4)
+                                    .background(Color.black.opacity(0.6), in: Circle())
+                                    .padding(5)
+                            }
+                        }
+
+                        Spacer().frame(height: isCompact4 ? 7 : 9)
+
+                        Text(book.name)
+                            .font(.system(size: isCompact4 ? 11.5 : 13, weight: .semibold))
+                            .foregroundStyle(ReadingTheme.ink)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+
+                        Spacer().frame(height: 2)
+
+                        Text(book.author.isEmpty ? (book.originName.isEmpty ? "本地书籍" : book.originName) : book.author)
+                            .font(.system(size: isCompact4 ? 10 : 11))
+                            .foregroundStyle(ReadingTheme.secondaryInk)
+                            .lineLimit(1)
+
+                        Spacer().frame(height: isCompact4 ? 7 : 9)
+
+                        progressBar(for: book)
+
+                        Spacer().frame(height: 6)
+
+                        Text(percentageProgressLabel(for: book))
+                            .font(.system(size: isCompact4 ? 10 : 10.5).monospacedDigit())
+                            .foregroundStyle(ReadingTheme.secondaryInk)
+                            .lineLimit(1)
+                    }
+                }
+                .buttonStyle(.plain)
+                .contextMenu {
+                    if !isSelecting { bookContextMenu(for: book) }
+                }
+            }
         }
+        .padding(.horizontal, 20)
     }
 
     private var batchActionBar: some View {
@@ -952,15 +994,25 @@ struct PureReadBookshelfView: View {
                     .frame(width: geo.size.width * ratio)
             }
         }
-        .frame(height: 2.5)
+        .frame(height: 3)
+    }
+
+    private func percentageProgressLabel(for book: PureReadBook) -> String {
+        if book.status == .finished { return "已读完" }
+        if book.totalChapters > 0 {
+            let pct = Int((Double(book.currentChapterIndex + 1) / Double(book.totalChapters) * 100).rounded())
+            return "已读 \(min(100, max(1, pct)))%"
+        }
+        if book.lastReadAt != nil { return "在读" }
+        return "尚未阅读"
     }
 
     private func chapterProgressLabel(for book: PureReadBook) -> String {
-        if book.totalChapters > 0 {
-            return "\(book.currentChapterIndex + 1)/\(book.totalChapters) 章"
-        }
         if let title = book.currentChapterTitle, !title.isEmpty {
             return title
+        }
+        if book.totalChapters > 0 {
+            return "第 \(book.currentChapterIndex + 1) / \(book.totalChapters) 章"
         }
         return "尚未阅读"
     }

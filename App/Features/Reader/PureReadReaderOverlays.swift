@@ -339,7 +339,7 @@ struct PureReadReaderFloatingAudioCapsule: View {
     let onSpeakFromCurrentPage: () -> Void
 
     @State private var isCollapsed = false
-    @State private var dockTrailing = true
+    @State private var dockTrailing = false
     @State private var verticalOffset: CGFloat = 0
     @State private var dragDelta: CGSize = .zero
 
@@ -466,7 +466,8 @@ struct PureReadReaderFloatingAudioCapsule: View {
                     title: book.name,
                     author: book.author,
                     coverURL: book.resolvedCoverUrl,
-                    cornerRadius: 20
+                    cornerRadius: 20,
+                    showsTitleOverlay: false
                 )
                 .frame(width: 40, height: 40)
                 .clipShape(Circle())
@@ -883,5 +884,92 @@ struct PureReadReaderQuoteCardSheet: View {
             }
         }
         .readingScrollableHalfSheet(fraction: 0.68)
+    }
+}
+
+// MARK: - 5. 阅读器内 AI 悬浮球（呼出菜单时显示，44×44pt 可拖拽并吸附左右边缘，默认右停靠避开左侧听书胶囊）
+
+struct PureReadFloatingAIOrb: View {
+    let isRunningJob: Bool
+    let isDarkCanvas: Bool
+    let onTap: () -> Void
+
+    @AppStorage("pureread.aiOrbTrailing") private var dockTrailing: Bool = true
+    @AppStorage("pureread.aiOrbYRatio") private var yRatio: Double = 0.56
+
+    @State private var dragDelta: CGSize = .zero
+    @State private var isDragging: Bool = false
+    @State private var pulseScale: CGFloat = 1.0
+
+    var body: some View {
+        GeometryReader { geo in
+            let orbSize: CGFloat = 44
+            let edgeInset: CGFloat = 10
+            let minY = geo.size.height * 0.18
+            let maxY = geo.size.height * 0.66
+            let baseY = min(maxY, max(minY, geo.size.height * yRatio))
+            let baseX = dockTrailing
+                ? (geo.size.width - edgeInset - orbSize / 2)
+                : (edgeInset + orbSize / 2)
+            let liveX = min(geo.size.width - edgeInset - orbSize / 2, max(edgeInset + orbSize / 2, baseX + dragDelta.width))
+            let liveY = min(geo.size.height * 0.68, max(geo.size.height * 0.16, baseY + dragDelta.height))
+
+            ZStack {
+                if isRunningJob {
+                    Circle()
+                        .stroke(ReadingTheme.accent.opacity(0.45), lineWidth: 2)
+                        .frame(width: orbSize + 8, height: orbSize + 8)
+                        .scaleEffect(pulseScale)
+                        .opacity(2.0 - pulseScale)
+                        .onAppear {
+                            withAnimation(.easeOut(duration: 1.3).repeatForever(autoreverses: false)) {
+                                pulseScale = 1.45
+                            }
+                        }
+                }
+
+                Button(action: onTap) {
+                    ZStack {
+                        Circle()
+                            .fill(isDarkCanvas ? Color(white: 0.18).opacity(0.92) : Color.white.opacity(0.92))
+                            .overlay {
+                                Circle().strokeBorder(ReadingTheme.separator.opacity(0.85), lineWidth: 0.7)
+                            }
+                            .shadow(color: .black.opacity(isDarkCanvas ? 0.35 : 0.14), radius: 10, y: 4)
+                        if isRunningJob {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 18, weight: .medium))
+                                .foregroundStyle(ReadingTheme.ink)
+                        }
+                    }
+                    .frame(width: orbSize, height: orbSize)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("AI 伴读")
+                .accessibilityIdentifier("reader.aiButton")
+            }
+            .opacity(isDragging || isRunningJob ? 1.0 : 0.88)
+            .position(x: liveX, y: liveY)
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 10)
+                    .onChanged { val in
+                        isDragging = true
+                        dragDelta = val.translation
+                    }
+                    .onEnded { val in
+                        let finalX = baseX + val.translation.width
+                        let finalY = min(maxY, max(minY, baseY + val.translation.height))
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                            dockTrailing = finalX >= geo.size.width * 0.5
+                            yRatio = Double(finalY / max(1, geo.size.height))
+                            dragDelta = .zero
+                            isDragging = false
+                        }
+                    }
+            )
+        }
     }
 }

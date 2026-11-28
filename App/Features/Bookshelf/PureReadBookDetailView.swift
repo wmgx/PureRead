@@ -115,14 +115,14 @@ struct PureReadBookDetailView: View {
             await loadTOCPreview()
             await loadFootprints()
         }
-        .fullScreenCover(item: $activeReaderBook) { target in
+        .readingPushDestination(item: $activeReaderBook) { target in
             switch target.kind {
             case .localPDF:
                 PureReadPDFReaderView(book: target).environmentObject(container)
             case .localComic:
                 PureReadComicReaderView(book: target).environmentObject(container)
             default:
-                PureReadReaderView(book: target).environmentObject(container)
+                PureReadReaderView(book: target, usesNavigationPush: true).environmentObject(container)
             }
         }
         .sheet(isPresented: $showChangeSourceSheet) {

@@ -106,13 +106,13 @@ final class PureReadLocalBookTests: XCTestCase {
         try FileManager.default.createDirectory(at: subDir, withIntermediateDirectories: true)
 
         let novelText = """
-        第一章 沛县起兵
-        秦末天下大乱，沛县群雄并起。
+        第一章 青山初雪
+        清晨薄雾散去，山间小径泛起微光。
 
-        第二章 入关约法
-        与父老约，法三章耳。
+        第二章 云川夜渡
+        渡口灯火摇曳，一叶轻舟顺流而下。
         """
-        let txtURL = subDir.appendingPathComponent("家父汉高祖.txt")
+        let txtURL = subDir.appendingPathComponent("青山行记.txt")
         try Data(novelText.utf8).write(to: txtURL)
 
         let zipURL = tmpDir.appendingPathComponent("测试小说合集.zip")
@@ -127,9 +127,9 @@ final class PureReadLocalBookTests: XCTestCase {
         let zipData = try Data(contentsOf: zipURL)
         let bundle = try PureReadMultiFormatParser.parseArchiveBundle(data: zipData, fallbackTitle: "测试小说合集")
         XCTAssertEqual(bundle.count, 1)
-        XCTAssertEqual(bundle[0].book.name, "家父汉高祖")
+        XCTAssertEqual(bundle[0].book.name, "青山行记")
         XCTAssertEqual(bundle[0].chapters.count, 2)
-        XCTAssertTrue(bundle[0].chapterBodies[1].contains("法三章"))
+        XCTAssertTrue(bundle[0].chapterBodies[1].contains("一叶轻舟"))
     }
 
     func testSplitChapterTXTArchiveMergesNaturallyIntoSingleBook() throws {

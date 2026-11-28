@@ -168,6 +168,7 @@ final class PureReadAppContainer: ObservableObject {
     @Published var downloadSnapshots: [String: PureReadDownloadTaskSnapshot] = [:]
     @Published var aiJobSnapshots: [String: PureReadAIAnalysisJobSnapshot] = [:]
     @Published var aiWikiRevision: Int = 0
+    @Published var isReaderPresented: Bool = false
 
     var defaultTTSEngine: PureReadTTSEngineConfig? {
         ttsEngines.first(where: \.isDefault) ?? ttsEngines.first

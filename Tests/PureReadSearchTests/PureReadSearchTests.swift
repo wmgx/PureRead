@@ -120,24 +120,24 @@ final class PureReadSearchTests: XCTestCase {
 
         aggregator.ingest([
             TestSearchHit(
-                title: "家父汉高祖：外传",
-                author: "历史系之狼",
+                title: "青山行记：外传",
+                author: "云川散人",
                 sourceID: "low-quality",
                 coverURL: nil,
                 intro: "番外",
                 latestChapter: "第1章"
             ),
             TestSearchHit(
-                title: "家父汉高祖",
-                author: "历史系之狼",
+                title: "青山行记",
+                author: "云川散人",
                 sourceID: "low-quality",
                 coverURL: "https://img.example.com/cover.jpg",
                 intro: "这是一段非常详细的完整作品简介内容，用来验证简介自动补齐逻辑。",
                 latestChapter: "第950章 终局"
             ),
             TestSearchHit(
-                title: "家父 汉高祖",
-                author: "历史系之狼",
+                title: "青山 行记",
+                author: "云川散人",
                 sourceID: "high-quality",
                 coverURL: nil,
                 intro: "短简介",
@@ -146,7 +146,7 @@ final class PureReadSearchTests: XCTestCase {
         ])
 
         XCTAssertEqual(aggregator.count, 2)
-        let results = aggregator.rankedResults(for: "家父汉高祖")
+        let results = aggregator.rankedResults(for: "青山行记")
         XCTAssertEqual(results.count, 2)
 
         // Exact title match comes first, promoted to high-quality source, with cover/intro/latestChapter backfilled

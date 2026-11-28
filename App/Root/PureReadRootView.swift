@@ -26,18 +26,16 @@ enum PureReadTab: String, CaseIterable, Identifiable, Hashable {
 private enum PureReadSidebarDestination: String, CaseIterable, Identifiable, Hashable {
     case bookshelf = "书架"
     case search = "找书"
-    case sources = "书源管理"
-    case statistics = "阅读统计"
     case settings = "我的"
+    case statistics = "阅读统计"
 
     var id: String { rawValue }
     var icon: String {
         switch self {
         case .bookshelf: return "book.fill"
         case .search: return "magnifyingglass"
-        case .sources: return "globe"
-        case .statistics: return "chart.bar"
         case .settings: return "person.crop.circle"
+        case .statistics: return "chart.bar"
         }
     }
 }
@@ -60,11 +58,13 @@ struct PureReadRootView: View {
                 iPhoneTabShell
             }
 
-            PureReadGlobalMiniAudioBar(
-                audio: container.audioController,
-                bottomInset: horizontalSizeClass == .regular ? 16 : 58
-            ) {
-                showMiniPlayerSheet = true
+            if !container.isReaderPresented {
+                PureReadGlobalMiniAudioBar(
+                    audio: container.audioController,
+                    bottomInset: horizontalSizeClass == .regular ? 16 : 58
+                ) {
+                    showMiniPlayerSheet = true
+                }
             }
         }
         .tint(ReadingTheme.accent)
@@ -126,9 +126,19 @@ struct PureReadRootView: View {
     private var iPadSidebarShell: some View {
         if #available(iOS 16.0, *) {
             NavigationSplitView {
-                List(PureReadSidebarDestination.allCases, selection: $sidebarSelection) { dest in
-                    Label(dest.rawValue, systemImage: dest.icon)
-                        .tag(dest)
+                List(selection: $sidebarSelection) {
+                    Section {
+                        Label(PureReadSidebarDestination.bookshelf.rawValue, systemImage: PureReadSidebarDestination.bookshelf.icon)
+                            .tag(PureReadSidebarDestination.bookshelf)
+                        Label(PureReadSidebarDestination.search.rawValue, systemImage: PureReadSidebarDestination.search.icon)
+                            .tag(PureReadSidebarDestination.search)
+                        Label(PureReadSidebarDestination.settings.rawValue, systemImage: PureReadSidebarDestination.settings.icon)
+                            .tag(PureReadSidebarDestination.settings)
+                    }
+                    Section("统计") {
+                        Label(PureReadSidebarDestination.statistics.rawValue, systemImage: PureReadSidebarDestination.statistics.icon)
+                            .tag(PureReadSidebarDestination.statistics)
+                    }
                 }
                 .listStyle(.sidebar)
                 .navigationTitle("纯阅")
@@ -138,10 +148,6 @@ struct PureReadRootView: View {
                     PureReadBookshelfView()
                 case .search:
                     PureReadSearchView()
-                case .sources:
-                    ReadingNavigationStack {
-                        PureReadSourcesView()
-                    }
                 case .statistics:
                     ReadingNavigationStack {
                         PureReadStatisticsView()
@@ -169,7 +175,8 @@ struct PureReadGlobalMiniAudioBar: View {
                     title: audio.currentBookTitle,
                     author: audio.activeBook?.author ?? "",
                     coverURL: audio.activeBook?.customCoverUrl ?? audio.activeBook?.coverUrl,
-                    cornerRadius: 6
+                    cornerRadius: 6,
+                    showsTitleOverlay: false
                 )
                 .frame(width: 32, height: 42)
 

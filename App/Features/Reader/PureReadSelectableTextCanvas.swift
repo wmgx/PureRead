@@ -8,13 +8,8 @@ import UIKit
 struct PureReadSelectableTextCanvas: UIViewRepresentable {
     let text: String
     var chapterTitle: String? = nil
-    let fontSize: CGFloat
-    let lineSpacing: CGFloat
-    let paragraphSpacing: CGFloat
+    let spec: PureReadTypographySpec
     let textColor: UIColor
-    var fontName: String = ""
-    var letterSpacing: CGFloat = 0
-    var justified: Bool = true
     var highlights: [ReadingHighlight] = []
     var isDark: Bool = false
     @Binding var selectedText: String?
@@ -133,7 +128,13 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
     }
 
     func makeUIView(context: Context) -> UITextView {
-        let tv = SilentMenuTextView()
+        // 使用 TextKit 1 同步布局构造，彻底避免 iOS 16+ TextKit 2 首帧延后排版引起的行距/段距跳变
+        let tv: SilentMenuTextView
+        if #available(iOS 16.0, *) {
+            tv = SilentMenuTextView(usingTextLayoutManager: false)
+        } else {
+            tv = SilentMenuTextView()
+        }
         tv.isEditable = false
         tv.isSelectable = true
         tv.isScrollEnabled = false
@@ -158,6 +159,10 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
         tv.addGestureRecognizer(scrollPan)
 
         context.coordinator.textView = tv
+        // 首帧即写入完整富文本（行距/段距/标题样式/高亮），杜绝空视图闪屏或进入页面后二次重排跳变
+        let sig = computeRenderSignature()
+        context.coordinator.lastRenderSignature = sig
+        tv.attributedText = buildAttributedText()
         return tv
     }
 
@@ -180,79 +185,44 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
             }
         }
 
-        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
-        textColor.getRed(&r, green: &g, blue: &b, alpha: &a)
-        let hlSig = highlights.map { "\($0.id):\($0.color.rawValue):\($0.style.rawValue):\($0.quote.count)" }.joined(separator: ",")
-        let signature = "\(text.hashValue)|\(text.count)|\(chapterTitle ?? "")|\(fontName)|\(Int(fontSize * 10))|\(Int(lineSpacing * 10))|\(Int(paragraphSpacing * 10))|\(Int(letterSpacing * 10))|\(justified)|\(isDark)|\(Int(r * 255))-\(Int(g * 255))-\(Int(b * 255))|\(hlSig.hashValue)"
-
+        let signature = computeRenderSignature()
         guard context.coordinator.lastRenderSignature != signature else { return }
         context.coordinator.lastRenderSignature = signature
 
-        let style = NSMutableParagraphStyle()
-        style.lineSpacing = lineSpacing
-        style.paragraphSpacing = paragraphSpacing
-        style.alignment = justified ? .justified : .left
-        style.lineBreakMode = .byWordWrapping
-
-        let fontKind = PureReadReaderFont.resolve(fontName)
-        var baseAttrs: [NSAttributedString.Key: Any] = [
-            .font: fontKind.uiFont(size: fontSize, bold: false),
-            .foregroundColor: textColor,
-            .paragraphStyle: style
-        ]
-        if abs(letterSpacing) > 0.05 {
-            baseAttrs[.kern] = letterSpacing
-        }
-
-        let attributed = NSMutableAttributedString(string: text, attributes: baseAttrs)
-        if let title = chapterTitle, !title.isEmpty, text.hasPrefix(title) {
-            let titleRange = NSRange(location: 0, length: (title as NSString).length)
-            let titleStyle = NSMutableParagraphStyle()
-            titleStyle.lineSpacing = max(4, lineSpacing * 0.5)
-            titleStyle.paragraphSpacing = paragraphSpacing + 10
-            titleStyle.alignment = .left
-            attributed.addAttributes([
-                .font: fontKind.uiFont(size: fontSize + 5, bold: true),
-                .paragraphStyle: titleStyle
-            ], range: titleRange)
-        }
-
-        // 内联渲染本章所有保存的彩色高亮 / 下划线 / 波浪线
-        if !highlights.isEmpty {
-            let nsText = text as NSString
-            for hl in highlights {
-                let needle = hl.quote.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !needle.isEmpty else { continue }
-                var searchRange = NSRange(location: 0, length: nsText.length)
-                let rgb = hl.color.rgb(isDark: isDark)
-                let tint = UIColor(red: rgb.red, green: rgb.green, blue: rgb.blue, alpha: 1.0)
-                while searchRange.location < nsText.length {
-                    let found = nsText.range(of: needle, options: [], range: searchRange)
-                    guard found.location != NSNotFound, found.length > 0 else { break }
-                    switch hl.style {
-                    case .marker:
-                        attributed.addAttribute(
-                            .backgroundColor,
-                            value: tint.withAlphaComponent(isDark ? 0.34 : 0.36),
-                            range: found
-                        )
-                    case .underline:
-                        attributed.addAttributes([
-                            .underlineStyle: NSUnderlineStyle.single.rawValue,
-                            .underlineColor: tint
-                        ], range: found)
-                    case .wavy:
-                        attributed.addAttributes([
-                            .underlineStyle: (NSUnderlineStyle.patternDot.rawValue | NSUnderlineStyle.thick.rawValue),
-                            .underlineColor: tint
-                        ], range: found)
-                    }
-                    let nextLoc = found.location + found.length
-                    searchRange = NSRange(location: nextLoc, length: max(0, nsText.length - nextLoc))
-                }
+        UIView.performWithoutAnimation {
+            uiView.attributedText = buildAttributedText()
+            if uiView.bounds.width > 10 {
+                uiView.layoutManager.ensureLayout(for: uiView.textContainer)
             }
         }
-        uiView.attributedText = attributed
+    }
+
+    private func computeRenderSignature() -> String {
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        textColor.getRed(&r, green: &g, blue: &b, alpha: &a)
+        let hlSig = highlights.map { "\($0.id):\($0.color.rawValue):\($0.style.rawValue):\($0.quote.count)" }.joined(separator: ",")
+        return "\(text.hashValue)|\(text.count)|\(chapterTitle ?? "")|\(spec.signature)|\(isDark)|\(Int(r * 255))-\(Int(g * 255))-\(Int(b * 255))|\(hlSig.hashValue)"
+    }
+
+    private func buildAttributedText() -> NSAttributedString {
+        let inlineHighlights: [PureReadInlineHighlight] = highlights.map { hl in
+            let rgb = hl.color.rgb(isDark: isDark)
+            let tint = UIColor(red: rgb.red, green: rgb.green, blue: rgb.blue, alpha: 1.0)
+            let styleRaw: Int = switch hl.style {
+            case .marker: 0
+            case .underline: 1
+            case .wavy: 2
+            }
+            return PureReadInlineHighlight(quote: hl.quote, styleRaw: styleRaw, tint: tint)
+        }
+        return PureReadPaginator.buildAttributedString(
+            text: text,
+            chapterTitle: chapterTitle,
+            spec: spec,
+            textColor: textColor,
+            highlights: inlineHighlights,
+            isDark: isDark
+        )
     }
 }
 

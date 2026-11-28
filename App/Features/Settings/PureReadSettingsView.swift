@@ -100,17 +100,6 @@ struct PureReadSettingsView: View {
                             .buttonStyle(.plain)
 
                             NavigationLink {
-                                PureReadDownloadQueueView()
-                            } label: {
-                                PureReadSettingsRow(
-                                    title: "下载管理",
-                                    icon: "arrow.down.circle",
-                                    value: container.downloadSnapshots.isEmpty ? nil : "\(container.downloadSnapshots.count) 项"
-                                )
-                            }
-                            .buttonStyle(.plain)
-
-                            NavigationLink {
                                 PureReadAdvancedSettingsView()
                             } label: {
                                 PureReadSettingsRow(
@@ -138,6 +127,24 @@ struct PureReadSettingsView: View {
                                     title: "应用外观",
                                     icon: "circle.lefthalf.filled",
                                     value: appearanceTitle
+                                )
+                            }
+                            .buttonStyle(.plain)
+
+                            NavigationLink {
+                                PureReadStartupSettingsView()
+                            } label: {
+                                PureReadSettingsRow(title: "启动与手势", icon: "hand.draw")
+                            }
+                            .buttonStyle(.plain)
+
+                            NavigationLink {
+                                PureReadDownloadQueueView()
+                            } label: {
+                                PureReadSettingsRow(
+                                    title: "下载管理",
+                                    icon: "arrow.down.circle",
+                                    value: container.downloadSnapshots.isEmpty ? nil : "\(container.downloadSnapshots.count) 项"
                                 )
                             }
                             .buttonStyle(.plain)
@@ -922,7 +929,7 @@ struct PureReadGlobalReadingPreferencesView: View {
         Form {
             Section("排版预览") {
                 VStack(alignment: .leading, spacing: paragraphSpacing) {
-                    Text("\u{3000}\u{3000}秦末天下大乱，沛县风起云涌。阅读排版更改会立即应用到所有书籍正文。")
+                    Text("\u{3000}\u{3000}山风拂过青石小径，远处松涛阵阵。阅读排版更改会立即应用到所有书籍正文。")
                         .font(.system(size: fontSize))
                         .lineSpacing(lineSpacing)
                 }
@@ -1047,11 +1054,7 @@ struct PureReadAdvancedSettingsView: View {
 
     var body: some View {
         Form {
-            Section("启动与网络") {
-                NavigationLink("启动与书架偏好") { PureReadStartupSettingsView() }
-                NavigationLink("网络与请求设置") { PureReadNetworkSettingsView() }
-            }
-            Section("正文净化与文件") {
+            Section("规则与净化") {
                 NavigationLink {
                     PureReadReplaceRulesView()
                 } label: {
@@ -1063,11 +1066,11 @@ struct PureReadAdvancedSettingsView: View {
                             .foregroundStyle(.secondary)
                     }
                 }
-                NavigationLink("本地文件与书籍管理") { PureReadFileManagementView() }
+                NavigationLink("网络与请求设置") { PureReadNetworkSettingsView() }
             }
-            Section("扩展传书与书库") {
+            Section("文件与传书") {
+                NavigationLink("本地文件与书籍管理") { PureReadFileManagementView() }
                 NavigationLink("Wi-Fi 局域网传书") { PureReadWiFiTransferView() }
-                NavigationLink("OPDS 在线书库") { PureReadOPDSBrowserView() }
             }
         }
         .navigationTitle("高级设置")
@@ -1080,9 +1083,25 @@ private struct PureReadStartupSettingsView: View {
     @AppStorage("pureread.restoreLastReadingOnLaunch") private var restoreLastReading: Bool = false
     @AppStorage("pureread.autoRefreshShelfOnLaunch") private var autoRefreshShelf: Bool = false
     @AppStorage("pureread.autoDownloadNewChapters") private var autoDownloadNew: Bool = false
+    @AppStorage(PureReadEdgeBackSettings.enabledKey) private var edgeBackEnabled: Bool = true
+    @AppStorage(PureReadEdgeBackSettings.bothSidesKey) private var edgeBackBothSides: Bool = true
 
     var body: some View {
         Form {
+            Section {
+                Toggle("全局侧边阻尼返回", isOn: $edgeBackEnabled)
+                    .tint(ReadingTheme.toggleTint)
+                if edgeBackEnabled {
+                    Picker("触发边缘", selection: $edgeBackBothSides) {
+                        Text("左右双侧（阅读器仅左侧）").tag(true)
+                        Text("仅左边缘").tag(false)
+                    }
+                }
+            } header: {
+                Text("全局返回手势")
+            } footer: {
+                Text("开启后从屏幕侧边向内轻滑可拉出带阻尼与轻震反馈的返回指示器，松手即可平滑返回上一页；关闭则恢复系统默认左滑返回。")
+            }
             Section("启动行为") {
                 Picker("默认启动页面", selection: $defaultTab) {
                     Text("书架").tag(0)
@@ -1096,7 +1115,7 @@ private struct PureReadStartupSettingsView: View {
                 Toggle("发现新章节时自动缓存", isOn: $autoDownloadNew).tint(ReadingTheme.toggleTint)
             }
         }
-        .navigationTitle("启动与书架偏好")
+        .navigationTitle("启动与手势")
         .navigationBarTitleDisplayMode(.inline)
     }
 }

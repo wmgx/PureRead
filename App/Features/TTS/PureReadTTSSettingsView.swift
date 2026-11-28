@@ -48,7 +48,7 @@ struct PureReadTTSSettingsView: View {
     @AppStorage("pureread.speechDialogueUnknownVoice") private var unknownVoiceID: String = ""
     @AppStorage("pureread.speechDialogueAI") private var dialogueAIEnabled: Bool = false
 
-    @State private var auditionText: String = "刘邦笑了一声，抬眼望向沛县城楼。"
+    @State private var auditionText: String = "微风拂过青石巷口，远山暮色正缓缓降临。"
     @State private var isAuditioning = false
     @State private var auditionError: String? = nil
     @State private var showAmbientSheet = false
@@ -915,7 +915,7 @@ struct PureReadHttpTTSManagementView: View {
         defer { auditioningID = nil }
         let key = await container.ttsConfigStore.loadAPIKey(forEngineId: engine.id)
         do {
-            try await container.audioController.audition(engine: engine, apiKey: key, sampleText: "刘邦笑了一声，抬眼望向沛县城楼。")
+            try await container.audioController.audition(engine: engine, apiKey: key, sampleText: "微风拂过青石巷口，远山暮色正缓缓降临。")
         } catch {
             Toast.show("试听失败：\(error.localizedDescription)", kind: .warning)
         }
@@ -1146,7 +1146,7 @@ struct PureReadTTSEditorSheet: View {
     @State private var hasSavedKey: Bool = false
     @State private var selectedVoiceID: String = ""
     @State private var customVoiceID: String = ""
-    @State private var auditionText: String = "刘邦笑了一声，抬眼望向沛县城楼。"
+    @State private var auditionText: String = "微风拂过青石巷口，远山暮色正缓缓降临。"
     @State private var headerJSON: String = ""
     @State private var setAsDefault: Bool = true
     @State private var showAdvanced: Bool = false

@@ -72,8 +72,8 @@ final class PureReadAITests: XCTestCase {
     }
 
     func testSSEDeltaExtractionAndWikipediaCitationParsing() {
-        let sseLine = #"data: {"choices":[{"delta":{"content":"汉高祖刘邦"}}]}"#
-        XCTAssertEqual(PureReadAIService.extractSSEDelta(from: sseLine), "汉高祖刘邦")
+        let sseLine = #"data: {"choices":[{"delta":{"content":"青山行记"}}]}"#
+        XCTAssertEqual(PureReadAIService.extractSSEDelta(from: sseLine), "青山行记")
         XCTAssertNil(PureReadAIService.extractSSEDelta(from: "data: [DONE]"))
         XCTAssertNil(PureReadAIService.extractSSEDelta(from: ": keepalive"))
 
@@ -82,8 +82,8 @@ final class PureReadAITests: XCTestCase {
           "query": {
             "search": [
               {
-                "title": "鸿门宴",
-                "snippet": "<span class=\\"searchmatch\\">鸿门宴</span>发生于秦末楚汉之际，&quot;项庄舞剑&quot;典出于此。"
+                "title": "云川古道",
+                "snippet": "<span class=\\"searchmatch\\">云川古道</span>绵延百里，&quot;石桥听雨&quot;一景最为闻名。"
               }
             ]
           }
@@ -91,9 +91,9 @@ final class PureReadAITests: XCTestCase {
         """.data(using: .utf8)!
         let citations = PureReadWebSearchService.parseWikipediaSearchResponse(wikiJSON)
         XCTAssertEqual(citations.count, 1)
-        XCTAssertEqual(citations.first?.title, "鸿门宴")
+        XCTAssertEqual(citations.first?.title, "云川古道")
         XCTAssertFalse(citations.first?.snippet.contains("<span") ?? true)
-        XCTAssertTrue(citations.first?.snippet.contains("\"项庄舞剑\"") ?? false)
+        XCTAssertTrue(citations.first?.snippet.contains("\"石桥听雨\"") ?? false)
         XCTAssertTrue(citations.first?.url.hasPrefix("https://zh.wikipedia.org/wiki/") ?? false)
     }
 
@@ -102,17 +102,17 @@ final class PureReadAITests: XCTestCase {
         ```json
         {
           "digests": [
-            {"chapterIndex": 0, "chapterTitle": "第一章 沛县起兵", "summary": "刘邦于沛县聚众起事。"}
+            {"chapterIndex": 0, "chapterTitle": "第一章 山门初行", "summary": "林远离开青山小镇，踏上远游之路。"}
           ],
           "characters": [
             {
-              "name": "刘邦",
-              "aliases": ["刘季"],
-              "roleTitle": "沛公",
-              "faction": "汉营",
-              "summary": "起兵反秦的沛县首领。",
+              "name": "林远",
+              "aliases": ["阿远"],
+              "roleTitle": "游历书生",
+              "faction": "青山社",
+              "summary": "性格沉稳的年轻旅人。",
               "chapterIndices": [0],
-              "relations": [{"targetName": "萧何", "label": "股肱之臣"}]
+              "relations": [{"targetName": "沈墨", "label": "同行好友"}]
             }
           ]
         }
@@ -121,17 +121,17 @@ final class PureReadAITests: XCTestCase {
         let batch2JSON = """
         {
           "digests": [
-            {"chapterIndex": 2, "chapterTitle": "第三章 约法三章", "summary": "入关中后与百姓约法三章。"}
+            {"chapterIndex": 2, "chapterTitle": "第三章 云川夜谈", "summary": "抵达云川城后结识掌柜与画师。"}
           ],
           "characters": [
             {
-              "name": "刘邦",
-              "aliases": ["汉王"],
-              "roleTitle": "汉王",
-              "faction": "汉营",
-              "summary": "率军先入关中，深得民心。",
+              "name": "林远",
+              "aliases": ["青衫客"],
+              "roleTitle": "云川客卿",
+              "faction": "青山社",
+              "summary": "在云川城中协助整理古籍图录。",
               "chapterIndices": [2],
-              "relations": [{"targetName": "张良", "label": "谋主"}]
+              "relations": [{"targetName": "苏晴", "label": "旧识"}]
             }
           ]
         }
@@ -140,18 +140,18 @@ final class PureReadAITests: XCTestCase {
         let p1 = PureReadAIJobManager.parseExtractionJSON(batch1JSON, chapterIndices: [0])
         let p2 = PureReadAIJobManager.parseExtractionJSON(batch2JSON, chapterIndices: [2])
 
-        var wiki = PureReadBookWiki(bookUrl: "book://han")
+        var wiki = PureReadBookWiki(bookUrl: "book://sample-journey")
         wiki = PureReadAIJobManager.merge(wiki: wiki, with: p1)
         wiki = PureReadAIJobManager.merge(wiki: wiki, with: p2)
 
         XCTAssertEqual(wiki.digests.count, 2)
         XCTAssertEqual(wiki.characters.count, 1)
-        let liu = try! XCTUnwrap(wiki.characters.first)
-        XCTAssertEqual(liu.name, "刘邦")
-        XCTAssertEqual(liu.roleTitle, "汉王")
-        XCTAssertEqual(liu.aliases, ["刘季", "汉王"])
-        XCTAssertEqual(liu.firstSeenChapterIndex, 0)
-        XCTAssertEqual(liu.appearanceChapterIndices, [0, 2])
-        XCTAssertEqual(liu.relations.count, 2)
+        let hero = try! XCTUnwrap(wiki.characters.first)
+        XCTAssertEqual(hero.name, "林远")
+        XCTAssertEqual(hero.roleTitle, "云川客卿")
+        XCTAssertEqual(hero.aliases, ["阿远", "青衫客"])
+        XCTAssertEqual(hero.firstSeenChapterIndex, 0)
+        XCTAssertEqual(hero.appearanceChapterIndices, [0, 2])
+        XCTAssertEqual(hero.relations.count, 2)
     }
 }

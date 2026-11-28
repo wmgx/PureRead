@@ -251,7 +251,17 @@ struct PureReadComicReaderView: View {
                     .background(.ultraThinMaterial)
                 }
             }
+
+            PureReadDampedEdgeBackOverlay(enabled: true, allowRightEdge: false) {
+                dismiss()
+            }
+            .ignoresSafeArea()
         }
+        .navigationBarBackButtonHidden(true)
+        .readingHideNavBar()
+        .readingHideTabBar()
+        .onAppear { container.isReaderPresented = true }
+        .onDisappear { container.isReaderPresented = false }
         .task {
             pageURLs = await container.localBookStore.comicPageURLs(bookUrl: book.bookUrl)
             currentPageIndex = min(max(0, book.currentChapterIndex), max(0, pageURLs.count - 1))

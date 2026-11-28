@@ -1273,7 +1273,7 @@ struct PureReadSourceDebugSheet: View {
     @EnvironmentObject private var container: PureReadAppContainer
     let source: PureReadBookSource
 
-    @State private var keyword = "家父汉高祖"
+    @State private var keyword = "青山行记"
     @State private var isRunning = false
     @State private var logs: [String] = []
 

@@ -109,14 +109,14 @@ final class PureReadSyncTests: XCTestCase {
         let bookshelfJSON = """
         [
           {
-            "bookUrl": "https://book.example/han",
-            "tocUrl": "https://book.example/han/toc",
+            "bookUrl": "https://book.example/sample-journey",
+            "tocUrl": "https://book.example/sample-journey/toc",
             "origin": "https://source.example",
             "originName": "测试源",
-            "name": "家父汉高祖",
-            "author": "历史系之狼",
+            "name": "青山行记",
+            "author": "云川散人",
             "durChapterIndex": 12,
-            "durChapterTitle": "第十三章 长安风云",
+            "durChapterTitle": "第十三章 云川夜渡",
             "totalChapterNum": 950
           }
         ]
@@ -154,7 +154,7 @@ final class PureReadSyncTests: XCTestCase {
         let readRecordJSON = """
         [
           {
-            "bookName": "家父汉高祖",
+            "bookName": "青山行记",
             "readTime": 1800000,
             "lastRead": 1730000000000
           }
@@ -187,7 +187,7 @@ final class PureReadSyncTests: XCTestCase {
 
         let restored = try PureReadBackupArchiver.importZIP(zipData)
         XCTAssertEqual(restored.books.count, 1)
-        XCTAssertEqual(restored.books.first?.name, "家父汉高祖")
+        XCTAssertEqual(restored.books.first?.name, "青山行记")
         XCTAssertEqual(restored.books.first?.currentChapterIndex, 12)
         XCTAssertEqual(restored.sources.count, 1)
         XCTAssertEqual(restored.replaceRules.count, 1)

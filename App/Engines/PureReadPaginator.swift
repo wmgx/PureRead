@@ -77,6 +77,46 @@ enum PureReadChineseConvertMode: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+/// 统一排版规格（分页、主正文 UITextView、跟手拖页快照、3D 卷页四端严格共用，彻底消除首帧与翻页行距/段距跳变）。
+struct PureReadTypographySpec: Equatable, Sendable {
+    var fontSize: CGFloat = 19
+    var fontName: String = ""
+    /// -1 细体，0 正常，1 粗体
+    var fontWeightMode: Int = 0
+    var lineSpacing: CGFloat = 10
+    var paragraphSpacing: CGFloat = 12
+    var letterSpacing: CGFloat = 0
+    var justified: Bool = true
+    var cjkAutoSpacing: Bool = true
+    /// 0 关闭，1 实线，2 虚线
+    var underlineMode: Int = 0
+    /// 0 左对齐，1 居中，2 隐藏
+    var titleMode: Int = 0
+    var titleFontDelta: CGFloat = 4
+    var titleTopSpacing: CGFloat = 0
+    var titleBottomSpacing: CGFloat = 20
+
+    var signature: String {
+        "\(fontName)|\(fontWeightMode)|\(Int(fontSize * 10))|\(Int(lineSpacing * 10))|\(Int(paragraphSpacing * 10))|\(Int(letterSpacing * 10))|\(justified)|\(cjkAutoSpacing)|\(underlineMode)|\(titleMode)|\(Int(titleFontDelta * 10))|\(Int(titleTopSpacing * 10))|\(Int(titleBottomSpacing * 10))"
+    }
+
+    func bodyUIFont() -> UIFont {
+        let kind = PureReadReaderFont.resolve(fontName)
+        if fontWeightMode > 0 {
+            return kind.uiFont(size: fontSize, bold: true)
+        }
+        if fontWeightMode < 0 && kind == .system {
+            return UIFont.systemFont(ofSize: fontSize, weight: .light)
+        }
+        return kind.uiFont(size: fontSize, bold: false)
+    }
+
+    func titleUIFont() -> UIFont {
+        let kind = PureReadReaderFont.resolve(fontName)
+        return kind.uiFont(size: max(12, fontSize + titleFontDelta), bold: true)
+    }
+}
+
 /// 单个分页片段。
 struct PureReadPageSlice: Identifiable, Hashable, Sendable {
     let index: Int
@@ -85,45 +125,147 @@ struct PureReadPageSlice: Identifiable, Hashable, Sendable {
     var id: Int { index }
 }
 
-/// 基于 CoreText 的高速精确分页引擎。
+/// 基于 CoreText 的高速精确分页引擎（与正文视图共享同一套 `buildAttributedString`，实现首帧零跳变）。
 enum PureReadPaginator {
+    @MainActor
+    private static let snapshotCache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.countLimit = 24
+        return c
+    }()
+
+    /// 在中英文与数字边界自动插入轻量间距。
+    static func applyCJKAutoSpacing(_ text: String) -> String {
+        guard !text.isEmpty else { return text }
+        let scalars = Array(text.unicodeScalars)
+        var out = String.UnicodeScalarView()
+        out.reserveCapacity(scalars.count + scalars.count / 16)
+        func isCJK(_ s: UnicodeScalar) -> Bool {
+            (0x4E00...0x9FFF).contains(s.value) || (0x3400...0x4DBF).contains(s.value)
+        }
+        func isLatinOrDigit(_ s: UnicodeScalar) -> Bool {
+            (0x30...0x39).contains(s.value) || (0x41...0x5A).contains(s.value) || (0x61...0x7A).contains(s.value)
+        }
+        for i in scalars.indices {
+            let cur = scalars[i]
+            if i > 0 {
+                let prev = scalars[i - 1]
+                if (isCJK(prev) && isLatinOrDigit(cur)) || (isLatinOrDigit(prev) && isCJK(cur)) {
+                    out.append(" ")
+                }
+            }
+            out.append(cur)
+        }
+        return String(out)
+    }
+
+    /// 唯一规范的富文本构造器（分页器、UITextView、跟手拖页与 3D 卷页全部共用）。
+    static func buildAttributedString(
+        text: String,
+        chapterTitle: String? = nil,
+        spec: PureReadTypographySpec,
+        textColor: UIColor,
+        highlights: [PureReadInlineHighlight] = [],
+        isDark: Bool = false
+    ) -> NSAttributedString {
+        let style = NSMutableParagraphStyle()
+        style.lineSpacing = spec.lineSpacing
+        style.paragraphSpacing = spec.paragraphSpacing
+        style.alignment = spec.justified ? .justified : .left
+        style.lineBreakMode = .byWordWrapping
+
+        var baseAttrs: [NSAttributedString.Key: Any] = [
+            .font: spec.bodyUIFont(),
+            .foregroundColor: textColor,
+            .paragraphStyle: style
+        ]
+        if abs(spec.letterSpacing) > 0.05 {
+            baseAttrs[.kern] = spec.letterSpacing
+        }
+        if spec.underlineMode == 1 {
+            baseAttrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
+            baseAttrs[.underlineColor] = textColor.withAlphaComponent(0.32)
+        } else if spec.underlineMode == 2 {
+            baseAttrs[.underlineStyle] = (NSUnderlineStyle.single.rawValue | NSUnderlineStyle.patternDot.rawValue)
+            baseAttrs[.underlineColor] = textColor.withAlphaComponent(0.36)
+        }
+
+        let attributed = NSMutableAttributedString(string: text, attributes: baseAttrs)
+        if spec.titleMode != 2, let title = chapterTitle, !title.isEmpty, text.hasPrefix(title) {
+            let titleRange = NSRange(location: 0, length: (title as NSString).length)
+            let titleStyle = NSMutableParagraphStyle()
+            titleStyle.lineSpacing = max(4, spec.lineSpacing * 0.5)
+            titleStyle.paragraphSpacingBefore = spec.titleTopSpacing
+            titleStyle.paragraphSpacing = max(spec.paragraphSpacing, spec.titleBottomSpacing)
+            titleStyle.alignment = spec.titleMode == 1 ? .center : .left
+            var titleAttrs: [NSAttributedString.Key: Any] = [
+                .font: spec.titleUIFont(),
+                .foregroundColor: textColor,
+                .paragraphStyle: titleStyle,
+                .underlineStyle: 0
+            ]
+            if abs(spec.letterSpacing) > 0.05 {
+                titleAttrs[.kern] = spec.letterSpacing
+            }
+            attributed.addAttributes(titleAttrs, range: titleRange)
+        }
+
+        if !highlights.isEmpty {
+            let nsText = text as NSString
+            for hl in highlights {
+                let needle = hl.quote.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !needle.isEmpty else { continue }
+                var searchRange = NSRange(location: 0, length: nsText.length)
+                while searchRange.location < nsText.length {
+                    let found = nsText.range(of: needle, options: [], range: searchRange)
+                    guard found.location != NSNotFound, found.length > 0 else { break }
+                    switch hl.styleRaw {
+                    case 0:
+                        attributed.addAttribute(
+                            .backgroundColor,
+                            value: hl.tint.withAlphaComponent(isDark ? 0.34 : 0.36),
+                            range: found
+                        )
+                    case 1:
+                        attributed.addAttributes([
+                            .underlineStyle: NSUnderlineStyle.single.rawValue,
+                            .underlineColor: hl.tint
+                        ], range: found)
+                    default:
+                        attributed.addAttributes([
+                            .underlineStyle: (NSUnderlineStyle.patternDot.rawValue | NSUnderlineStyle.thick.rawValue),
+                            .underlineColor: hl.tint
+                        ], range: found)
+                    }
+                    let nextLoc = found.location + found.length
+                    searchRange = NSRange(location: nextLoc, length: max(0, nsText.length - nextLoc))
+                }
+            }
+        }
+        return attributed
+    }
+
     static func paginate(
         title: String,
         body: String,
-        fontSize: CGFloat,
-        lineSpacing: CGFloat,
-        paragraphSpacing: CGFloat,
-        contentSize: CGSize,
-        fontName: String = "",
-        letterSpacing: CGFloat = 0,
-        justified: Bool = true
+        spec: PureReadTypographySpec,
+        contentSize: CGSize
     ) -> [PureReadPageSlice] {
-        let trimmed = body.trimmingCharacters(in: .newlines)
+        let processedBody = spec.cjkAutoSpacing ? applyCJKAutoSpacing(body) : body
+        let trimmed = processedBody.trimmingCharacters(in: .newlines)
         guard !trimmed.isEmpty, contentSize.width > 40, contentSize.height > 40 else {
             return [PureReadPageSlice(index: 0, range: NSRange(location: 0, length: 0), text: trimmed)]
         }
 
-        let fullText = title.isEmpty ? trimmed : "\(title)\n\n\(trimmed)"
-        let paragraphStyle = NSMutableParagraphStyle()
-        paragraphStyle.lineSpacing = lineSpacing
-        paragraphStyle.paragraphSpacing = paragraphSpacing
-        paragraphStyle.alignment = justified ? .justified : .left
-        paragraphStyle.lineBreakMode = .byWordWrapping
-
-        let fontKind = PureReadReaderFont.resolve(fontName)
-        let font = fontKind.uiFont(size: fontSize, bold: false)
-        var attrs: [NSAttributedString.Key: Any] = [
-            .font: font,
-            .paragraphStyle: paragraphStyle
-        ]
-        if abs(letterSpacing) > 0.05 {
-            attrs[.kern] = letterSpacing
-        }
-        let attr = NSMutableAttributedString(string: fullText, attributes: attrs)
-        if !title.isEmpty {
-            let titleRange = NSRange(location: 0, length: (title as NSString).length)
-            attr.addAttribute(.font, value: fontKind.uiFont(size: fontSize + 4, bold: true), range: titleRange)
-        }
+        let effectiveTitle = spec.titleMode == 2 ? "" : title
+        // 使用单换行连接标题与正文，段距完全由 titleStyle.paragraphSpacing 精确控制，避免双空行跳变
+        let fullText = effectiveTitle.isEmpty ? trimmed : "\(effectiveTitle)\n\(trimmed)"
+        let attr = buildAttributedString(
+            text: fullText,
+            chapterTitle: effectiveTitle.isEmpty ? nil : effectiveTitle,
+            spec: spec,
+            textColor: .label
+        )
 
         let framesetter = CTFramesetterCreateWithAttributedString(attr)
         let nsText = fullText as NSString
@@ -148,62 +290,80 @@ enum PureReadPaginator {
     }
 
     @MainActor
+    static func renderPageImage(
+        text: String,
+        chapterTitle: String? = nil,
+        size: CGSize,
+        spec: PureReadTypographySpec,
+        backgroundColor: UIColor,
+        textColor: UIColor,
+        insets: UIEdgeInsets,
+        highlights: [PureReadInlineHighlight] = [],
+        isDark: Bool = false
+    ) -> UIImage {
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        backgroundColor.getRed(&r, green: &g, blue: &b, alpha: &a)
+        let cacheKey = "\(text.hashValue)|\(chapterTitle ?? "")|\(Int(size.width))x\(Int(size.height))|\(spec.signature)|\(Int(insets.top))-\(Int(insets.left))-\(Int(insets.bottom))-\(Int(insets.right))|\(Int(r*255))-\(Int(g*255))-\(Int(b*255))|\(highlights.count)" as NSString
+        if let cached = snapshotCache.object(forKey: cacheKey) {
+            return cached
+        }
+
+        let safeSize = CGSize(width: max(1, size.width), height: max(1, size.height))
+        let attributed = buildAttributedString(
+            text: text,
+            chapterTitle: chapterTitle,
+            spec: spec,
+            textColor: textColor,
+            highlights: highlights,
+            isDark: isDark
+        )
+        let renderer = UIGraphicsImageRenderer(size: safeSize)
+        let img = renderer.image { ctx in
+            backgroundColor.setFill()
+            ctx.fill(CGRect(origin: .zero, size: safeSize))
+            let drawRect = CGRect(
+                x: insets.left,
+                y: insets.top,
+                width: max(1, safeSize.width - insets.left - insets.right),
+                height: max(1, safeSize.height - insets.top - insets.bottom)
+            )
+            attributed.draw(with: drawRect, options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil)
+        }
+        snapshotCache.setObject(img, forKey: cacheKey)
+        return img
+    }
+
+    @MainActor
     static func renderPageSnapshot(
         text: String,
         chapterTitle: String? = nil,
         size: CGSize,
-        fontSize: CGFloat,
-        fontName: String = "",
-        lineSpacing: CGFloat,
-        paragraphSpacing: CGFloat = 12,
-        letterSpacing: CGFloat = 0,
-        justified: Bool = true,
+        spec: PureReadTypographySpec,
         backgroundColor: UIColor,
         textColor: UIColor,
         insets: UIEdgeInsets
     ) -> UIImageView {
-        let renderer = UIGraphicsImageRenderer(size: CGSize(width: max(1, size.width), height: max(1, size.height)))
-        let img = renderer.image { ctx in
-            backgroundColor.setFill()
-            ctx.fill(CGRect(origin: .zero, size: size))
-            let style = NSMutableParagraphStyle()
-            style.lineSpacing = lineSpacing
-            style.paragraphSpacing = paragraphSpacing
-            style.alignment = justified ? .justified : .left
-            style.lineBreakMode = .byWordWrapping
-            let fontKind = PureReadReaderFont.resolve(fontName)
-            var attrs: [NSAttributedString.Key: Any] = [
-                .font: fontKind.uiFont(size: fontSize, bold: false),
-                .foregroundColor: textColor,
-                .paragraphStyle: style
-            ]
-            if abs(letterSpacing) > 0.05 {
-                attrs[.kern] = letterSpacing
-            }
-            let attributed = NSMutableAttributedString(string: text, attributes: attrs)
-            if let title = chapterTitle, !title.isEmpty, text.hasPrefix(title) {
-                let titleRange = NSRange(location: 0, length: (title as NSString).length)
-                let titleStyle = NSMutableParagraphStyle()
-                titleStyle.lineSpacing = max(4, lineSpacing * 0.5)
-                titleStyle.paragraphSpacing = paragraphSpacing + 10
-                titleStyle.alignment = .left
-                attributed.addAttributes([
-                    .font: fontKind.uiFont(size: fontSize + 5, bold: true),
-                    .paragraphStyle: titleStyle
-                ], range: titleRange)
-            }
-            let drawRect = CGRect(
-                x: insets.left,
-                y: insets.top,
-                width: max(1, size.width - insets.left - insets.right),
-                height: max(1, size.height - insets.top - insets.bottom)
-            )
-            attributed.draw(with: drawRect, options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil)
-        }
+        let img = renderPageImage(
+            text: text,
+            chapterTitle: chapterTitle,
+            size: size,
+            spec: spec,
+            backgroundColor: backgroundColor,
+            textColor: textColor,
+            insets: insets
+        )
         let iv = UIImageView(image: img)
         iv.frame = CGRect(origin: .zero, size: size)
         return iv
     }
+}
+
+/// 轻量内联高亮描述（解耦 `PureReadPaginator` 与外部存储模型）。
+struct PureReadInlineHighlight {
+    let quote: String
+    /// 0 荧光标记，1 单下划线，2 波浪/点线
+    let styleRaw: Int
+    let tint: UIColor
 }
 
 /// 驱动已迁入的 `MetalPageCurlRenderer` 的 SwiftUI 3D 翻页载体视图（支持正反向卷页、归一化手指锚点与像素级排版对齐）。
@@ -215,16 +375,10 @@ struct PureReadMetalCurlCanvasView: UIViewRepresentable {
     let fraction: CGFloat
     let anchorY: CGFloat?
     let forward: Bool
-    let fontSize: CGFloat
-    var fontName: String = ""
-    let lineSpacing: CGFloat
-    var paragraphSpacing: CGFloat = 12
-    var letterSpacing: CGFloat = 0
-    var justified: Bool = true
+    let spec: PureReadTypographySpec
     let backgroundColor: UIColor
     let textColor: UIColor
-    let horizontalPadding: CGFloat
-    var verticalPadding: CGFloat = 10
+    let insets: UIEdgeInsets
 
     final class Coordinator {
         var rig: ReaderPageCurlRigProtocol?
@@ -249,20 +403,14 @@ struct PureReadMetalCurlCanvasView: UIViewRepresentable {
         let underTitle = forward ? backChapterTitle : frontChapterTitle
         let effectiveFraction = forward ? fraction : max(0, min(1, 1 - fraction))
 
-        let key = "\(movingText.hashValue)-\(underText.hashValue)-\(Int(size.width))x\(Int(size.height))-\(forward)-\(Int(fontSize))-\(fontName)-\(Int(verticalPadding))"
+        let key = "\(movingText.hashValue)-\(underText.hashValue)-\(Int(size.width))x\(Int(size.height))-\(forward)-\(spec.signature)-\(Int(insets.top))-\(Int(insets.left))-\(Int(insets.bottom))-\(Int(insets.right))"
         if context.coordinator.lastKey != key || context.coordinator.rig == nil {
             context.coordinator.rig?.teardown()
-            let insets = UIEdgeInsets(top: verticalPadding, left: horizontalPadding, bottom: verticalPadding, right: horizontalPadding)
             let moving = PureReadPaginator.renderPageSnapshot(
                 text: movingText,
                 chapterTitle: movingTitle,
                 size: size,
-                fontSize: fontSize,
-                fontName: fontName,
-                lineSpacing: lineSpacing,
-                paragraphSpacing: paragraphSpacing,
-                letterSpacing: letterSpacing,
-                justified: justified,
+                spec: spec,
                 backgroundColor: backgroundColor,
                 textColor: textColor,
                 insets: insets
@@ -271,12 +419,7 @@ struct PureReadMetalCurlCanvasView: UIViewRepresentable {
                 text: underText,
                 chapterTitle: underTitle,
                 size: size,
-                fontSize: fontSize,
-                fontName: fontName,
-                lineSpacing: lineSpacing,
-                paragraphSpacing: paragraphSpacing,
-                letterSpacing: letterSpacing,
-                justified: justified,
+                spec: spec,
                 backgroundColor: backgroundColor,
                 textColor: textColor,
                 insets: insets

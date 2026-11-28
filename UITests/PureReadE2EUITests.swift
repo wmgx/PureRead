@@ -80,24 +80,27 @@ final class PureReadE2EUITests: XCTestCase {
         let app = XCUIApplication()
         app.launch()
 
-        // 1. 书架点击「+」打开原生文件选择器并实际点选 PureReadTestBook.zip
-        let importBtn = app.buttons["bookshelf.importButton"]
-        XCTAssertTrue(importBtn.waitForExistence(timeout: 8), "未找到书架导入按钮")
-        importBtn.tap()
+        // 1. 书架点击右上角「…」菜单 -> 导入本地书籍 / ZIP，点选纯虚构测试包 PureReadSampleBook.zip
+        let moreMenuBtn = app.buttons["bookshelf.moreMenuButton"].firstMatch
+        XCTAssertTrue(moreMenuBtn.waitForExistence(timeout: 8), "未找到书架更多菜单按钮")
+        moreMenuBtn.tap()
+        let importMenuItem = app.buttons["导入本地书籍 / ZIP"].firstMatch
+        XCTAssertTrue(importMenuItem.waitForExistence(timeout: 5), "书架菜单缺少「导入本地书籍 / ZIP」")
+        importMenuItem.tap()
 
-        pickZipInDocumentPicker(app: app, fileNamePrefix: "PureReadTestBook", expectsOpenButton: true)
+        pickZipInDocumentPicker(app: app, fileNamePrefix: "PureReadSampleBook", expectsOpenButton: true)
 
         let okBtn = app.alerts.buttons["确定"]
         if okBtn.waitForExistence(timeout: 8) {
             okBtn.tap()
         }
 
-        // 2. 验证从 ZIP 解压出的书籍真正出现在书架上
-        let importedBook = app.staticTexts["汉高祖实录测试"].firstMatch
+        // 2. 验证从 ZIP 解压出的虚构示例书真正出现在书架上
+        let importedBook = app.staticTexts["青山行记测试"].firstMatch
         XCTAssertTrue(importedBook.waitForExistence(timeout: 8), "ZIP 导入的书籍未出现在书架上")
         saveScreenshot(named: "01-bookshelf-after-zip-import")
 
-        // 3. 点击打开阅读器，验证原生可选正文画布渲染 + 翻页手势 + 唤出菜单
+        // 3. 点击打开阅读器，验证原生可选正文画布渲染 + 正反向跟手翻页手势 + 唤出菜单与 AI 悬浮球
         importedBook.tap()
         let textView = app.textViews.firstMatch
         XCTAssertTrue(textView.waitForExistence(timeout: 8), "阅读器原生文本画布未渲染")
@@ -147,28 +150,33 @@ final class PureReadE2EUITests: XCTestCase {
         sleep(1)
         centerCoord.tap()
 
-        // 6. 验证全屏沉浸听书（6 键底部工具栏 + 点击播放后收起出现页内悬浮听书胶囊与底栏 5 键快捷朗读条）
+        // 6. 验证点击「朗读」先展开底栏 5 键朗读菜单，再通过「沉浸听书」进入全屏播放器，收起后展示页内悬浮胶囊
         let audioBtn = app.buttons["reader.audioButton"].firstMatch
         XCTAssertTrue(audioBtn.waitForExistence(timeout: 6), "阅读器菜单未展示「朗读」按钮")
         audioBtn.tap()
+        sleep(1)
+
+        let immersiveBtn = app.buttons["沉浸听书"].firstMatch
+        let immersiveText = app.staticTexts["沉浸听书"].firstMatch
+        XCTAssertTrue(immersiveText.waitForExistence(timeout: 6), "点击朗读后未在底栏展开 5 键快捷朗读条")
+        saveScreenshot(named: "03b-reader-chrome-speech-row")
+
+        if immersiveBtn.exists {
+            immersiveBtn.tap()
+        } else {
+            immersiveText.tap()
+        }
         for label in ["倍速", "定时", "氛围", "声源", "目录", "设置"] {
             XCTAssertTrue(app.staticTexts[label].waitForExistence(timeout: 5), "听书底部缺少统一文字标签：\(label)")
         }
         saveScreenshot(named: "03-audio-fullscreen")
 
-        let playBtn = app.buttons["audio.playPauseButton"].firstMatch
-        if playBtn.waitForExistence(timeout: 3) {
-            playBtn.tap()
-            sleep(1)
-        }
         let collapseAudio = app.buttons["收起"].firstMatch
         XCTAssertTrue(collapseAudio.waitForExistence(timeout: 4), "全屏听书缺少顶部收起按钮")
         collapseAudio.tap()
         sleep(1)
 
-        // 收起后验证底栏 5 键快捷朗读条 & 关闭菜单后验证页内悬浮听书胶囊
-        XCTAssertTrue(app.staticTexts["沉浸听书"].waitForExistence(timeout: 5), "朗读激活时阅读底栏缺少 5 键快捷朗读条")
-        saveScreenshot(named: "03b-reader-chrome-speech-row")
+        // 关闭阅读菜单后验证页内悬浮听书胶囊
         centerCoord.tap()
         sleep(1)
         XCTAssertTrue(app.buttons["展开沉浸听书"].waitForExistence(timeout: 5), "阅读页内缺少朗读悬浮胶囊")
@@ -177,9 +185,9 @@ final class PureReadE2EUITests: XCTestCase {
         sleep(1)
         centerCoord.tap()
 
-        // 7. 验证面向读者的 AI 伴读（前情提要 / 人物小传 / AI 问书）
+        // 7. 验证呼出菜单后的 AI 悬浮球 -> AI 伴读（前情提要 / 人物小传 / AI 问书）
         let aiBtn = app.buttons["reader.aiButton"].firstMatch
-        XCTAssertTrue(aiBtn.waitForExistence(timeout: 6), "阅读器菜单未展示「AI」按钮")
+        XCTAssertTrue(aiBtn.waitForExistence(timeout: 6), "呼出菜单后未展示 AI 悬浮球")
         aiBtn.tap()
         XCTAssertTrue(app.staticTexts["防剧透模式 · 仅基于已读正文"].waitForExistence(timeout: 5), "AI 伴读缺少防剧透提示横幅")
         saveScreenshot(named: "04-ai-companion-recap")

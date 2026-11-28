@@ -119,34 +119,34 @@ final class PureReadRuleEngineTests: XCTestCase {
         )
 
         let transport = StubBookTransport(routes: [
-            "https://demo.pureread.test/search?q=%E6%B1%89%E9%AB%98%E7%A5%96&p=1": """
-            <div class="row"><a href="/book/1">汉高祖传奇</a><span class="author">史官</span></div>
+            "https://demo.pureread.test/search?q=%E9%9D%92%E5%B1%B1&p=1": """
+            <div class="row"><a href="/book/1">青山行记</a><span class="author">云川散人</span></div>
             """,
             "https://demo.pureread.test/book/1": """
-            <div id="intro">一部波澜壮阔的历史长篇。</div>
+            <div id="intro">一部轻松悠然的山川行纪长篇。</div>
             <a id="toc-link" href="/book/1/toc">目录</a>
             """,
             "https://demo.pureread.test/book/1/toc": """
-            <div class="ch"><a href="/book/1/ch/1">第一章 沛县风起</a></div>
-            <div class="ch"><a href="/book/1/ch/2">第二章 关中定鼎</a></div>
+            <div class="ch"><a href="/book/1/ch/1">第一章 山门初行</a></div>
+            <div class="ch"><a href="/book/1/ch/2">第二章 雾渡云川</a></div>
             """,
             "https://demo.pureread.test/book/1/ch/1": """
-            <div id="chapter-body">大风起兮云飞扬。[推广水印]安得猛士兮守四方。</div>
+            <div id="chapter-body">山风穿林而过。[推广水印]远方石桥隐在晨雾之中。</div>
             """
         ])
 
         let service = PureReadBookSourceService(transport: transport)
-        let hits = await service.searchAll(keyword: "汉高祖", sources: [source])
+        let hits = await service.searchAll(keyword: "青山", sources: [source])
         XCTAssertEqual(hits.count, 1)
-        XCTAssertEqual(hits[0].title, "汉高祖传奇")
+        XCTAssertEqual(hits[0].title, "青山行记")
 
         let detailed = try await service.fetchBookDetail(book: hits[0].toBook(), source: source)
-        XCTAssertEqual(detailed.intro, "一部波澜壮阔的历史长篇。")
+        XCTAssertEqual(detailed.intro, "一部轻松悠然的山川行纪长篇。")
         XCTAssertEqual(detailed.tocUrl, "https://demo.pureread.test/book/1/toc")
 
         let chapters = try await service.fetchChapters(book: detailed, source: source)
         XCTAssertEqual(chapters.count, 2)
-        XCTAssertEqual(chapters[0].title, "第一章 沛县风起")
+        XCTAssertEqual(chapters[0].title, "第一章 山门初行")
 
         let purifyRule = PureReadReplaceRule(name: "去水印", pattern: #"\[推广水印\]"#, replacement: "")
         let content = try await service.fetchChapterContent(
@@ -155,7 +155,7 @@ final class PureReadRuleEngineTests: XCTestCase {
             source: source,
             replaceRules: [purifyRule]
         )
-        XCTAssertEqual(content, "大风起兮云飞扬。安得猛士兮守四方。")
+        XCTAssertEqual(content, "山风穿林而过。远方石桥隐在晨雾之中。")
 
         // Verify structured WAL-pooled PureReadLibraryStore persistence & fine-grained progress updates
         let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -219,15 +219,15 @@ final class PureReadRuleEngineTests: XCTestCase {
         <div id="list"><dl>
           <dd><a href="/new1">最新1</a></dd>
           <dd><a href="/new2">最新2</a></dd>
-          <dd><a href="/ch1">第一章 风起</a></dd>
-          <dd><a href="/ch2">第二章 沛县</a></dd>
+          <dd><a href="/ch1">第一章 山风</a></dd>
+          <dd><a href="/ch2">第二章 云川</a></dd>
         </dl></div>
         """
         let ddItems = try await engine.evaluateList(rule: "id.list@tag.dl@tag.dd!0:1", input: tocHTML)
         XCTAssertEqual(ddItems.count, 2)
         let firstTitle = try await engine.evaluateString(rule: "tag.a@text", input: ddItems[0])
         let firstHref = try await engine.evaluateString(rule: "tag.a@href", input: ddItems[0])
-        XCTAssertEqual(firstTitle, "第一章 风起")
+        XCTAssertEqual(firstTitle, "第一章 山风")
         XCTAssertEqual(firstHref, "/ch1")
 
         // 2. 多层嵌套 div 的 `id.all-chapter@div@a` 不得产生重复章节，且裸属性 `text`/`href` 可直接提取
@@ -247,9 +247,9 @@ final class PureReadRuleEngineTests: XCTestCase {
         XCTAssertEqual(bareHref, "/c1")
 
         // 3. 普通选择器带下标 `a.1`、方括号切片 `[0:1]`、`<tr>` 表格片段与 HTML 清洗
-        let infoHTML = "<div class='media-body'><a href='/x'>书名</a><a href='/author'>历史系之狼</a></div>"
+        let infoHTML = "<div class='media-body'><a href='/x'>书名</a><a href='/author'>云川散人</a></div>"
         let author = try await engine.evaluateString(rule: ".media-body@a.1@text", input: infoHTML)
-        XCTAssertEqual(author, "历史系之狼")
+        XCTAssertEqual(author, "云川散人")
 
         let trFragment = "<tr><td>书名A</td><td>作者A</td></tr>"
         let tdAuthor = try await engine.evaluateString(rule: "tag.td.1@text", input: trFragment)
@@ -264,6 +264,7 @@ final class PureReadRuleEngineTests: XCTestCase {
         guard ProcessInfo.processInfo.environment["PUREREAD_LIVE_TEST"] == "1" else {
             return
         }
+        let query = ProcessInfo.processInfo.environment["PUREREAD_LIVE_KEYWORD"] ?? "凡人修仙传"
         let path = ProcessInfo.processInfo.environment["PUREREAD_LIVE_SOURCES_PATH"]
             ?? "/Users/bytedance/code/PureRead/artifacts/test-data/full.json"
         let data = try Data(contentsOf: URL(fileURLWithPath: path))
@@ -291,14 +292,14 @@ final class PureReadRuleEngineTests: XCTestCase {
         )
 
         let subset = Array(candidates.prefix(40))
-        let hits = await service.searchAll(keyword: "家父汉高祖", page: 1, sources: subset)
-        print("[LIVE] Search hits for 《家父汉高祖》: \(hits.count)")
+        let hits = await service.searchAll(keyword: query, page: 1, sources: subset)
+        print("[LIVE] Search hits for 《\(query)》: \(hits.count)")
         for h in hits.prefix(6) {
             print("  - hit: \(h.title) / \(h.author) | source=\(h.sourceName) | origins=\(h.originCount) | url=\(h.bookUrl)")
         }
 
-        let targetHits = hits.filter { $0.title.contains("家父汉高祖") }
-        XCTAssertFalse(targetHits.isEmpty, "应从真实书源搜到《家父汉高祖》")
+        let targetHits = hits.filter { $0.title.contains(query) }
+        XCTAssertFalse(targetHits.isEmpty, "应从真实书源搜到《\(query)》")
 
         var fetchedBody: String?
         var fetchedChapterTitle: String?
@@ -325,7 +326,7 @@ final class PureReadRuleEngineTests: XCTestCase {
         }
 
         print("[LIVE] Chapter fetch result: source=\(fetchedSourceName ?? "none"), chapters=\(chapterTotal), first=\(fetchedChapterTitle ?? "none"), chars=\(fetchedBody?.count ?? 0)")
-        XCTAssertNotNil(fetchedBody, "应成功拉取《家父汉高祖》真实章节正文")
+        XCTAssertNotNil(fetchedBody, "应成功拉取《\(query)》真实章节正文")
         XCTAssertGreaterThanOrEqual(fetchedBody?.count ?? 0, 200)
     }
 }
