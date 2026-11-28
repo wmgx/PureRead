@@ -1,5 +1,6 @@
 import SwiftUI
 import PureReadFoundation
+import PureReadLibrary
 import PureReadModels
 import PureReadRuleEngine
 
@@ -555,9 +556,10 @@ struct PureReadStorageMaintenanceView: View {
     @AppStorage("pureread.cacheLimitMB") private var cacheLimitMB: Int = 256
     @AppStorage("pureread.prefetchChapterCount") private var prefetchChapterCount: Int = 3
     @State private var storageHealth: PureReadStorageHealth?
+    @State private var cacheSizes: (permanentBytes: Int64, tempCacheBytes: Int64) = (0, 0)
     @State private var compactStatus: String?
     @State private var isWorking = false
-    @State private var showClearAllConfirm = false
+    @State private var showClearCacheConfirm = false
 
     var body: some View {
         Form {
@@ -568,27 +570,33 @@ struct PureReadStorageMaintenanceView: View {
                     Text("512 MB").tag(512)
                     Text("1 GB").tag(1024)
                 }
+                .onChange(of: cacheLimitMB) { _ in
+                    Task {
+                        await container.chapterCacheStore.enforceTempCacheLimit()
+                        cacheSizes = await container.chapterCacheStore.storageSizes()
+                    }
+                }
                 Stepper("阅读预加载章节：\(prefetchChapterCount) 章", value: $prefetchChapterCount, in: 0...10)
             }
 
             Section {
-                Button {
-                    Task {
-                        await container.chapterCacheStore.clearTemporaryCache()
-                        Toast.show("已清理临时阅读缓存（离线下载已保留）")
-                    }
-                } label: {
-                    Label("仅清理临时阅读缓存", systemImage: "trash.slash")
+                PureReadLabeledRow("书架与私密书籍", value: "\(container.books.count + container.privateBooks.count) 本")
+                PureReadLabeledRow("离线下载（永久保留）", value: formatBytes(cacheSizes.permanentBytes))
+                PureReadLabeledRow("临时阅读缓存", value: formatBytes(cacheSizes.tempCacheBytes))
+                if let health = storageHealth {
+                    PureReadLabeledRow("数据库占用", value: formatBytes(health.databaseBytes + health.walBytes))
                 }
-                Button {
-                    URLCache.shared.removeAllCachedResponses()
-                    if let cookies = HTTPCookieStorage.shared.cookies {
-                        for c in cookies { HTTPCookieStorage.shared.deleteCookie(c) }
-                    }
-                    Toast.show("已清理网页缓存与临时 Cookie")
+            } header: {
+                Text("存储占用").textCase(nil)
+            }
+
+            Section {
+                Button(role: .destructive) {
+                    showClearCacheConfirm = true
                 } label: {
-                    Label("清理网页缓存与 Cookie", systemImage: "safari")
+                    Label("清理临时阅读与网页缓存", systemImage: "trash.slash")
                 }
+
                 Button {
                     Task { await compactDatabase() }
                 } label: {
@@ -596,45 +604,40 @@ struct PureReadStorageMaintenanceView: View {
                 }
                 .disabled(isWorking)
 
-                Button(role: .destructive) {
-                    showClearAllConfirm = true
-                } label: {
-                    Label("清空全部临时缓存", systemImage: "exclamationmark.triangle")
-                }
-
                 if let compactStatus {
                     Text(compactStatus)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
             } header: {
-                Text("缓存与维护")
+                Text("维护操作").textCase(nil)
             } footer: {
-                Text("清理缓存不会删除已主动离线下载的章节。")
-            }
-
-            if let health = storageHealth {
-                Section("本地数据") {
-                    PureReadLabeledRow("书架与私密书籍", value: "\(container.books.count + container.privateBooks.count) 本")
-                    PureReadLabeledRow("数据库占用", value: formatBytes(health.databaseBytes + health.walBytes))
-                }
+                Text("清理缓存仅移除临时阅读缓存与网页缓存，不会删除已主动离线下载的章节。")
             }
         }
         .navigationTitle("存储空间")
         .navigationBarTitleDisplayMode(.inline)
         .task {
-            storageHealth = try? await container.libraryStore.pool.healthSnapshot()
+            await refreshSizes()
         }
-        .confirmationDialog("清空缓存", isPresented: $showClearAllConfirm, titleVisibility: .visible) {
+        .confirmationDialog("清理临时缓存", isPresented: $showClearCacheConfirm, titleVisibility: .visible) {
             Button("确认清理", role: .destructive) {
                 Task {
                     await container.chapterCacheStore.clearTemporaryCache()
                     URLCache.shared.removeAllCachedResponses()
-                    Toast.show("全部缓存已清理")
+                    await refreshSizes()
+                    Toast.show("临时缓存已清理（离线下载已保留）")
                 }
             }
             Button("取消", role: .cancel) {}
+        } message: {
+            Text("将清理临时阅读缓存与网页缓存，主动离线下载的章节会完整保留。")
         }
+    }
+
+    private func refreshSizes() async {
+        storageHealth = try? await container.libraryStore.pool.healthSnapshot()
+        cacheSizes = await container.chapterCacheStore.storageSizes()
     }
 
     private func compactDatabase() async {
@@ -643,7 +646,7 @@ struct PureReadStorageMaintenanceView: View {
         do {
             try await container.libraryStore.pool.compact()
             compactStatus = "数据库整理完成"
-            storageHealth = try? await container.libraryStore.pool.healthSnapshot()
+            await refreshSizes()
             Toast.show("数据库整理完成")
         } catch {
             compactStatus = "整理失败：\(error.localizedDescription)"
@@ -904,9 +907,43 @@ struct PureReadReadingHistoryView: View {
 struct PureReadDownloadQueueView: View {
     @EnvironmentObject private var container: PureReadAppContainer
 
+    private var sortedSnapshots: [PureReadDownloadTaskSnapshot] {
+        func rank(_ state: PureReadDownloadState) -> Int {
+            switch state {
+            case .running: return 0
+            case .paused: return 1
+            case .completedWithFailures: return 2
+            case .completed: return 3
+            case .cancelled: return 4
+            case .idle: return 5
+            }
+        }
+        return container.downloadSnapshots.values.sorted { lhs, rhs in
+            if rank(lhs.state) != rank(rhs.state) {
+                return rank(lhs.state) < rank(rhs.state)
+            }
+            return lhs.bookTitle.localizedStandardCompare(rhs.bookTitle) == .orderedAscending
+        }
+    }
+
+    private var hasFinishedTasks: Bool {
+        container.downloadSnapshots.values.contains { $0.state != .running && $0.state != .paused }
+    }
+
+    private func stateLabel(_ state: PureReadDownloadState) -> (String, Color) {
+        switch state {
+        case .running: return ("下载中", ReadingTheme.accent)
+        case .paused: return ("已暂停", .orange)
+        case .completed: return ("已完成", .green)
+        case .completedWithFailures: return ("部分失败", .orange)
+        case .cancelled: return ("已取消", ReadingTheme.secondaryInk)
+        case .idle: return ("空闲", ReadingTheme.secondaryInk)
+        }
+    }
+
     var body: some View {
         List {
-            if container.downloadSnapshots.isEmpty {
+            if sortedSnapshots.isEmpty {
                 Section {
                     VStack(spacing: 8) {
                         Image(systemName: "arrow.down.circle")
@@ -923,33 +960,53 @@ struct PureReadDownloadQueueView: View {
                     .padding(.vertical, 24)
                 }
             } else {
-                ForEach(Array(container.downloadSnapshots.values), id: \.bookUrl) { snap in
+                ForEach(sortedSnapshots, id: \.bookUrl) { snap in
+                    let badge = stateLabel(snap.state)
                     VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Text(snap.bookTitle).font(.subheadline.weight(.semibold))
+                        HStack(spacing: 6) {
+                            Text(snap.bookTitle)
+                                .font(.subheadline.weight(.semibold))
+                                .lineLimit(1)
+                            Text(badge.0)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(badge.1)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(badge.1.opacity(0.14), in: Capsule())
                             Spacer()
                             Text("\(snap.completedCount) / \(snap.totalTargetCount) 章")
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }
                         ProgressView(value: snap.progress)
-                        HStack(spacing: 12) {
+                            .tint(badge.1)
+                        HStack(spacing: 10) {
                             if snap.state == .running {
                                 Button("暂停") {
                                     Task { await container.downloadManager.pause(bookUrl: snap.bookUrl) }
                                 }
-                                .font(.caption)
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
                             } else if snap.state == .paused {
                                 Button("继续") {
                                     Task { await container.downloadManager.resume(bookUrl: snap.bookUrl) }
                                 }
-                                .font(.caption)
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
                             }
                             if snap.failedCount > 0 {
                                 Button("重试 \(snap.failedCount) 章失败") {
                                     Task { await container.downloadManager.retryFailed(bookUrl: snap.bookUrl) }
                                 }
-                                .font(.caption)
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                            if snap.state == .running || snap.state == .paused {
+                                Button("取消", role: .destructive) {
+                                    Task { await container.downloadManager.cancel(bookUrl: snap.bookUrl) }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
                             }
                         }
                     }
@@ -959,6 +1016,16 @@ struct PureReadDownloadQueueView: View {
         }
         .navigationTitle("下载管理")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                if hasFinishedTasks {
+                    Button("清理已完成") {
+                        container.clearFinishedDownloads()
+                    }
+                    .font(.subheadline)
+                }
+            }
+        }
     }
 }
 
@@ -979,7 +1046,6 @@ struct PureReadAdvancedSettingsView: View {
                             .foregroundStyle(.secondary)
                     }
                 }
-                NavigationLink("网络与请求设置") { PureReadNetworkSettingsView() }
             }
             Section("文件与传书") {
                 NavigationLink("本地文件与书籍管理") { PureReadFileManagementView() }
@@ -995,7 +1061,6 @@ private struct PureReadStartupSettingsView: View {
     @AppStorage("pureread.defaultLaunchTab") private var defaultTab: Int = 0
     @AppStorage("pureread.restoreLastReadingOnLaunch") private var restoreLastReading: Bool = false
     @AppStorage("pureread.autoRefreshShelfOnLaunch") private var autoRefreshShelf: Bool = false
-    @AppStorage("pureread.autoDownloadNewChapters") private var autoDownloadNew: Bool = false
     @AppStorage(PureReadEdgeBackSettings.enabledKey) private var edgeBackEnabled: Bool = true
     @AppStorage(PureReadEdgeBackSettings.bothSidesKey) private var edgeBackBothSides: Bool = true
 
@@ -1006,7 +1071,7 @@ private struct PureReadStartupSettingsView: View {
                     .tint(ReadingTheme.toggleTint)
                 if edgeBackEnabled {
                     Picker("触发边缘", selection: $edgeBackBothSides) {
-                        Text("左右双侧（阅读器仅左侧）").tag(true)
+                        Text("左右双侧边缘").tag(true)
                         Text("仅左边缘").tag(false)
                     }
                 }
@@ -1025,34 +1090,9 @@ private struct PureReadStartupSettingsView: View {
             }
             Section("书架自动维护") {
                 Toggle("打开书架时自动检查更新", isOn: $autoRefreshShelf).tint(ReadingTheme.toggleTint)
-                Toggle("发现新章节时自动缓存", isOn: $autoDownloadNew).tint(ReadingTheme.toggleTint)
             }
         }
         .navigationTitle("启动与手势")
-        .navigationBarTitleDisplayMode(.inline)
-    }
-}
-
-private struct PureReadNetworkSettingsView: View {
-    @AppStorage("pureread.customUserAgent") private var userAgent: String = ""
-    @AppStorage("pureread.requestTimeoutSec") private var timeoutSec: Int = 15
-    @AppStorage("pureread.searchConcurrency") private var concurrency: Int = 8
-    @AppStorage("pureread.ignoreCertErrors") private var ignoreCertErrors: Bool = false
-
-    var body: some View {
-        Form {
-            Section("请求头与超时") {
-                TextField("自定义 User-Agent（留空使用系统默认）", text: $userAgent)
-                    .font(.caption)
-                    .textInputAutocapitalization(.never)
-                Stepper("单次请求超时：\(timeoutSec) 秒", value: $timeoutSec, in: 5...60, step: 5)
-                Stepper("多源搜索并发数：\(concurrency)", value: $concurrency, in: 2...20)
-            }
-            Section("安全选项") {
-                Toggle("忽略自签名证书错误（仅限内网书源）", isOn: $ignoreCertErrors).tint(ReadingTheme.toggleTint)
-            }
-        }
-        .navigationTitle("网络与请求设置")
         .navigationBarTitleDisplayMode(.inline)
     }
 }

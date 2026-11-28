@@ -1,3 +1,4 @@
+import CryptoKit
 import PureReadAI
 import PureReadFoundation
 import PureReadModels
@@ -44,10 +45,15 @@ private enum AICharacterSortOrder: String, CaseIterable, Identifiable {
 
 // MARK: - 按书持久化 AI 对话与前情提要缓存（关闭窗口不丢失）
 
-private enum PureReadAICompanionCache {
+enum PureReadAICompanionCache {
+    static func deterministicKey(prefix: String, bookUrl: String) -> String {
+        let digest = SHA256.hash(data: Data(bookUrl.utf8))
+        let hex = digest.prefix(16).map { String(format: "%02x", $0) }.joined()
+        return "pureread.ai.\(prefix).\(hex)"
+    }
+
     private static func key(prefix: String, bookUrl: String) -> String {
-        let hash = abs(bookUrl.hashValue)
-        return "pureread.ai.\(prefix).\(hash)"
+        deterministicKey(prefix: prefix, bookUrl: bookUrl)
     }
 
     static func loadMessages(bookUrl: String) -> [PureReadAIMessage] {
@@ -251,9 +257,22 @@ struct PureReadAICompanionSheet: View {
 
     @State private var wiki: PureReadBookWiki = PureReadBookWiki(bookUrl: "")
     @State private var showAISettings: Bool = false
+    @State private var hasAPIKey: Bool = true
 
     private var jobSnapshot: PureReadAIAnalysisJobSnapshot? {
         container.aiJobSnapshots[book.bookUrl]
+    }
+
+    private var topTierCharacterNames: Set<String> {
+        let ranked = wiki.characters
+            .filter { $0.appearanceChapterIndices.count >= 2 }
+            .sorted {
+                if $0.appearanceChapterIndices.count != $1.appearanceChapterIndices.count {
+                    return $0.appearanceChapterIndices.count > $1.appearanceChapterIndices.count
+                }
+                return $0.firstSeenChapterIndex < $1.firstSeenChapterIndex
+            }
+        return Set(ranked.prefix(2).map(\.name))
     }
 
     private var sortedAndFilteredCharacters: [PureReadCharacterProfile] {
@@ -302,23 +321,29 @@ struct PureReadAICompanionSheet: View {
     var body: some View {
         ReadingNavigationStack {
             VStack(spacing: 0) {
-                // 后台分析进行中贴顶状态条（非讨论页）
-                if activeSection != .qa, let snap = jobSnapshot, snap.state == .running {
-                    HStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
-                        Text("正在后台同步图鉴 · \(snap.completedChapters)/\(snap.totalTargetChapters) 章")
-                            .font(.caption.monospacedDigit())
+                if !hasAPIKey {
+                    HStack(spacing: 10) {
+                        Image(systemName: "key.fill")
+                            .font(.caption)
+                            .foregroundStyle(ReadingTheme.accent)
+                        Text("尚未配置 AI 密钥，配置后即可使用问答、回顾与人物图鉴")
+                            .font(.caption)
                             .foregroundStyle(ReadingTheme.ink)
-                        Spacer()
-                        Button("暂停") {
-                            Task { await container.aiJobManager.pause(bookUrl: book.bookUrl) }
+                            .lineLimit(2)
+                        Spacer(minLength: 4)
+                        Button("去配置") {
+                            showAISettings = true
                         }
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(.red)
+                        .foregroundStyle(ReadingTheme.onAccent)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(ReadingTheme.accentFill, in: Capsule())
+                        .buttonStyle(.plain)
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 8)
-                    .background(ReadingTheme.accentSoft.opacity(0.75))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .background(ReadingTheme.accentSoft.opacity(0.6))
                     Rectangle().fill(ReadingTheme.separator).frame(height: 0.5)
                 }
 
@@ -353,12 +378,22 @@ struct PureReadAICompanionSheet: View {
                 }
             }
             .task {
+                let key = await container.aiService.loadAPIKey()
+                hasAPIKey = !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 wiki = await container.aiService.loadWiki(bookUrl: book.bookUrl)
                 messages = PureReadAICompanionCache.loadMessages(bookUrl: book.bookUrl)
                 loadRecapForCurrentScope()
                 if let initialExcerpt, !initialExcerpt.isEmpty {
                     activeSection = .qa
                     activeExcerpt = initialExcerpt
+                }
+            }
+            .onChange(of: showAISettings) { presented in
+                if !presented {
+                    Task {
+                        let key = await container.aiService.loadAPIKey()
+                        hasAPIKey = !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    }
                 }
             }
             .onChange(of: container.aiWikiRevision) { _ in
@@ -375,9 +410,10 @@ struct PureReadAICompanionSheet: View {
                 }
             }
             .onChange(of: recapScope) { _ in
-                if !isGeneratingRecap {
-                    loadRecapForCurrentScope()
-                }
+                recapTask?.cancel()
+                recapTask = nil
+                isGeneratingRecap = false
+                loadRecapForCurrentScope()
             }
             .onChange(of: messages) { newList in
                 PureReadAICompanionCache.saveMessages(newList, bookUrl: book.bookUrl)
@@ -470,18 +506,21 @@ struct PureReadAICompanionSheet: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 11) {
-                        // 顶部语境切换 + 紧凑防剧透标识
-                        HStack(spacing: 7) {
-                            contextModePill(title: "本章语境", icon: "doc.text", active: !enableLocalRAG) {
-                                enableLocalRAG = false
+                        // 顶部语境切换（横向滚动适配窄屏与大字号）+ 紧凑防剧透标识
+                        HStack(spacing: 8) {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 7) {
+                                    contextModePill(title: "本章语境", icon: "doc.text", active: !enableLocalRAG) {
+                                        enableLocalRAG = false
+                                    }
+                                    contextModePill(title: "全书检索", icon: "text.magnifyingglass", active: enableLocalRAG) {
+                                        enableLocalRAG = true
+                                    }
+                                    contextModePill(title: "联网考据", icon: "globe", active: enableWebSearch) {
+                                        enableWebSearch.toggle()
+                                    }
+                                }
                             }
-                            contextModePill(title: "全书检索", icon: "text.magnifyingglass", active: enableLocalRAG) {
-                                enableLocalRAG = true
-                            }
-                            contextModePill(title: "联网考据", icon: "globe", active: enableWebSearch) {
-                                enableWebSearch.toggle()
-                            }
-                            Spacer(minLength: 4)
                             HStack(spacing: 3) {
                                 Image(systemName: "shield.lefthalf.filled")
                                     .font(.caption2)
@@ -490,6 +529,7 @@ struct PureReadAICompanionSheet: View {
                                     .font(.caption2.monospacedDigit())
                                     .foregroundStyle(ReadingTheme.secondaryInk)
                             }
+                            .fixedSize()
                         }
 
                         // 引用摘录置顶卡（从正文选句追问时出现）
@@ -572,6 +612,7 @@ struct PureReadAICompanionSheet: View {
                     .padding(.horizontal, 16)
                     .padding(.vertical, 12)
                 }
+                .readingDismissKeyboardOnScroll()
                 .onChange(of: messages.count) { _ in
                     if let lastID = messages.last?.id {
                         withAnimation(.easeOut(duration: 0.2)) {
@@ -583,12 +624,23 @@ struct PureReadAICompanionSheet: View {
 
             Rectangle().fill(ReadingTheme.separator).frame(height: 0.5)
 
-            // 底部单行精致输入栏
+            // 底部多行自适应输入栏（iOS 16+ 最多 4 行，iOS 15 自动回退单行）
             HStack(alignment: .bottom, spacing: 8) {
-                TextField(
-                    enableWebSearch ? "提问或查历史文化考据…" : "围绕已读剧情自由提问…",
-                    text: $inputText
-                )
+                Group {
+                    if #available(iOS 16.0, *) {
+                        TextField(
+                            enableWebSearch ? "提问或查历史文化考据…" : "围绕已读剧情自由提问…",
+                            text: $inputText,
+                            axis: .vertical
+                        )
+                        .lineLimit(1...4)
+                    } else {
+                        TextField(
+                            enableWebSearch ? "提问或查历史文化考据…" : "围绕已读剧情自由提问…",
+                            text: $inputText
+                        )
+                    }
+                }
                 .font(.subheadline)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 9)
@@ -616,9 +668,14 @@ struct PureReadAICompanionSheet: View {
                     Button {
                         sendChatMessage(task: .qa)
                     } label: {
-                        Image(systemName: "arrow.up.circle.fill")
-                            .font(.system(size: 30))
-                            .foregroundStyle(canSend ? ReadingTheme.accent : ReadingTheme.tertiaryInk.opacity(0.45))
+                        ZStack {
+                            Circle()
+                                .fill(canSend ? ReadingTheme.accentFill : Color(uiColor: .tertiarySystemFill))
+                                .frame(width: 30, height: 30)
+                            Image(systemName: "arrow.up")
+                                .font(.system(size: 14, weight: .bold))
+                                .foregroundStyle(canSend ? ReadingTheme.onAccent : Color(uiColor: .secondaryLabel))
+                        }
                     }
                     .buttonStyle(.plain)
                     .disabled(!canSend)
@@ -635,6 +692,8 @@ struct PureReadAICompanionSheet: View {
         Button(action: action) {
             Label(title, systemImage: icon)
                 .font(.caption.weight(.medium))
+                .lineLimit(1)
+                .fixedSize()
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
                 .background(active ? ReadingTheme.accentFill : ReadingTheme.flatCard, in: Capsule())
@@ -783,11 +842,17 @@ struct PureReadAICompanionSheet: View {
                         .font(.caption.weight(.medium))
                         .readingProminentButtonStyle()
                     }
+                    Button("取消") {
+                        Task { await container.aiJobManager.cancel(bookUrl: book.bookUrl) }
+                    }
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(ReadingTheme.secondaryInk)
+                    .buttonStyle(.plain)
                     if let err = snap.lastError, snap.state == .failed {
                         Text(err)
                             .font(.caption2)
                             .foregroundStyle(.red)
-                            .lineLimit(1)
+                            .lineLimit(2)
                     }
                 }
             }
@@ -877,7 +942,7 @@ struct PureReadAICompanionSheet: View {
                                 : "仅回顾已读至第 \(chapterIndex + 1) 章的内容"
                         )
                         .font(.caption2)
-                        .foregroundStyle(ReadingTheme.tertiaryInk)
+                        .foregroundStyle(ReadingTheme.secondaryInk)
                         .frame(maxWidth: .infinity, alignment: .center)
                     }
                 }
@@ -932,7 +997,7 @@ struct PureReadAICompanionSheet: View {
                 // 阶段章节精要时间线（支持查看全部已读章节）
                 if !readDigests.isEmpty {
                     let visibleDigests = showAllDigests ? readDigests : Array(readDigests.prefix(6))
-                    VStack(alignment: .leading, spacing: 10) {
+                    LazyVStack(alignment: .leading, spacing: 10) {
                         HStack {
                             Text("章节脉络（共 \(readDigests.count) 章）")
                                 .font(.caption.weight(.semibold))
@@ -1011,37 +1076,6 @@ struct PureReadAICompanionSheet: View {
                         }
                     }
                     .buttonStyle(.plain)
-
-                    if let snap = jobSnapshot, snap.state != .idle {
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack {
-                                Text(jobStateLabel(snap.state))
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(ReadingTheme.ink)
-                                Spacer()
-                                Text("\(snap.completedChapters) / \(snap.totalTargetChapters) 章")
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(ReadingTheme.secondaryInk)
-                            }
-                            ProgressView(value: snap.progress)
-                                .tint(ReadingTheme.accent)
-                            HStack(spacing: 10) {
-                                if snap.state == .running {
-                                    Button("暂停") {
-                                        Task { await container.aiJobManager.pause(bookUrl: book.bookUrl) }
-                                    }
-                                    .font(.caption.weight(.medium))
-                                    .readingSecondaryButtonStyle()
-                                } else if snap.state == .paused || snap.state == .failed {
-                                    Button("继续分析") {
-                                        startBackgroundAnalysis(includeUnread: allowSpoilerWholeBook)
-                                    }
-                                    .font(.caption.weight(.medium))
-                                    .readingProminentButtonStyle()
-                                }
-                            }
-                        }
-                    }
 
                     if showBackgroundAnalysisSection {
                         Divider()
@@ -1215,12 +1249,13 @@ struct PureReadAICompanionSheet: View {
                     .padding(.horizontal, 20)
                     .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
                 } else {
+                    let coreNames = topTierCharacterNames
                     LazyVStack(spacing: 8) {
-                        ForEach(Array(sortedAndFilteredCharacters.enumerated()), id: \.element.id) { idx, profile in
+                        ForEach(sortedAndFilteredCharacters) { profile in
                             NavigationLink {
                                 characterDetailDestination(for: profile)
                             } label: {
-                                characterDossierRow(profile, isTopTier: idx < 2 && profile.appearanceChapterIndices.count >= 2)
+                                characterDossierRow(profile, isTopTier: coreNames.contains(profile.name))
                             }
                             .buttonStyle(.plain)
                         }
@@ -1268,6 +1303,8 @@ struct PureReadAICompanionSheet: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(ReadingTheme.ink)
                         .lineLimit(1)
+                        .truncationMode(.tail)
+                        .layoutPriority(1)
 
                     if isTopTier {
                         Text("核心")
@@ -1276,6 +1313,8 @@ struct PureReadAICompanionSheet: View {
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1.5)
                             .background(ReadingTheme.accentFill, in: Capsule())
+                            .fixedSize()
+                            .layoutPriority(2)
                     }
 
                     let badgeText = !profile.faction.isEmpty ? profile.faction : profile.roleTitle
@@ -1284,6 +1323,7 @@ struct PureReadAICompanionSheet: View {
                             .font(.caption2.weight(.medium))
                             .foregroundStyle(ReadingTheme.accent)
                             .lineLimit(1)
+                            .truncationMode(.tail)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 1.5)
                             .background(ReadingTheme.accentSoft, in: Capsule())
@@ -1299,6 +1339,8 @@ struct PureReadAICompanionSheet: View {
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(ReadingTheme.tertiaryInk)
                     }
+                    .fixedSize()
+                    .layoutPriority(2)
                 }
 
                 if !profile.summary.isEmpty {
@@ -1408,6 +1450,10 @@ struct PureReadAICompanionSheet: View {
     }
 
     private func generateRecap() {
+        if !hasAPIKey {
+            showAISettings = true
+            return
+        }
         recapTask?.cancel()
         errorMessage = nil
 
@@ -1509,6 +1555,10 @@ struct PureReadAICompanionSheet: View {
     }
 
     private func startWindowCharacterAnalysis() {
+        if !hasAPIKey {
+            showAISettings = true
+            return
+        }
         let valid = chapters.filter { !$0.isVolume && $0.index <= chapterIndex }.map(\.index)
         let target: [Int]
         switch characterWindow {
@@ -1539,6 +1589,10 @@ struct PureReadAICompanionSheet: View {
     }
 
     private func sendChatMessage(task: PureReadAITaskKind) {
+        if !hasAPIKey {
+            showAISettings = true
+            return
+        }
         let q = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return }
         streamTask?.cancel()
@@ -1554,6 +1608,7 @@ struct PureReadAICompanionSheet: View {
             fullQuestion = q
         }
 
+        let priorHistory = Array(messages.filter { !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.suffix(8))
         messages.append(PureReadAIMessage(role: "user", content: fullQuestion))
         let assistantID = UUID()
         messages.append(PureReadAIMessage(id: assistantID, role: "assistant", content: ""))
@@ -1581,7 +1636,8 @@ struct PureReadAICompanionSheet: View {
                     task: task,
                     userQuestion: fullQuestion,
                     ragSnippets: ragSnippets,
-                    webCitations: webCitations
+                    webCitations: webCitations,
+                    history: priorHistory
                 )
                 for try await chunk in stream {
                     await MainActor.run {
@@ -1592,9 +1648,19 @@ struct PureReadAICompanionSheet: View {
                 }
                 await MainActor.run { self.isStreaming = false }
             } catch is CancellationError {
-                await MainActor.run { self.isStreaming = false }
+                await MainActor.run {
+                    if let idx = self.messages.firstIndex(where: { $0.id == assistantID }),
+                       self.messages[idx].content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        self.messages.remove(at: idx)
+                    }
+                    self.isStreaming = false
+                }
             } catch {
                 await MainActor.run {
+                    if let idx = self.messages.firstIndex(where: { $0.id == assistantID }),
+                       self.messages[idx].content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        self.messages.remove(at: idx)
+                    }
                     self.errorMessage = error.localizedDescription
                     self.isStreaming = false
                 }
@@ -1622,6 +1688,10 @@ struct PureReadAICompanionSheet: View {
     }
 
     private func startBackgroundAnalysis(includeUnread: Bool) {
+        if !hasAPIKey {
+            showAISettings = true
+            return
+        }
         let validChapters = chapters.filter { !$0.isVolume }
         let targetIndices = includeUnread
             ? validChapters.map(\.index)
@@ -1669,36 +1739,138 @@ private struct PureReadMarkdownText: View {
         self.raw = raw
     }
 
-    var body: some View {
+    private enum MarkdownBlock: Identifiable {
+        case spacer(Int)
+        case heading(Int, Int, String)
+        case bullet(Int, String)
+        case ordered(Int, String, String)
+        case quote(Int, String)
+        case code(Int, String)
+        case paragraph(Int, String)
+
+        var id: Int {
+            switch self {
+            case .spacer(let i), .heading(let i, _, _), .bullet(let i, _),
+                 .ordered(let i, _, _), .quote(let i, _), .code(let i, _), .paragraph(let i, _):
+                return i
+            }
+        }
+    }
+
+    private var blocks: [MarkdownBlock] {
         let lines = raw.components(separatedBy: .newlines)
+        var result: [MarkdownBlock] = []
+        var inCodeBlock = false
+        var codeLines: [String] = []
+        var blockId = 0
+
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("```") {
+                if inCodeBlock {
+                    result.append(.code(blockId, codeLines.joined(separator: "\n")))
+                    blockId += 1
+                    codeLines.removeAll()
+                    inCodeBlock = false
+                } else {
+                    inCodeBlock = true
+                }
+                continue
+            }
+            if inCodeBlock {
+                codeLines.append(line)
+                continue
+            }
+            if trimmed.isEmpty {
+                result.append(.spacer(blockId))
+            } else if trimmed.hasPrefix("#### ") {
+                result.append(.heading(blockId, 4, String(trimmed.dropFirst(5))))
+            } else if trimmed.hasPrefix("### ") {
+                result.append(.heading(blockId, 3, String(trimmed.dropFirst(4))))
+            } else if trimmed.hasPrefix("## ") {
+                result.append(.heading(blockId, 2, String(trimmed.dropFirst(3))))
+            } else if trimmed.hasPrefix("# ") {
+                result.append(.heading(blockId, 1, String(trimmed.dropFirst(2))))
+            } else if trimmed.hasPrefix("> ") {
+                result.append(.quote(blockId, String(trimmed.dropFirst(2))))
+            } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("• ") || trimmed.hasPrefix("* ") {
+                result.append(.bullet(blockId, String(trimmed.dropFirst(2))))
+            } else if let match = Self.parseOrderedItem(trimmed) {
+                result.append(.ordered(blockId, match.prefix, match.body))
+            } else {
+                result.append(.paragraph(blockId, trimmed))
+            }
+            blockId += 1
+        }
+        if !codeLines.isEmpty {
+            result.append(.code(blockId, codeLines.joined(separator: "\n")))
+        }
+        return result
+    }
+
+    private static func parseOrderedItem(_ line: String) -> (prefix: String, body: String)? {
+        guard let dotIdx = line.firstIndex(of: ".") else { return nil }
+        let numPart = String(line[..<dotIdx])
+        guard !numPart.isEmpty, numPart.count <= 3, numPart.allSatisfy(\.isNumber) else { return nil }
+        let afterDot = line.index(after: dotIdx)
+        guard afterDot < line.endIndex, line[afterDot] == " " else { return nil }
+        let body = String(line[line.index(after: afterDot)...]).trimmingCharacters(in: .whitespaces)
+        return ("\(numPart).", body)
+    }
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
-                let trimmed = line.trimmingCharacters(in: .whitespaces)
-                if trimmed.isEmpty {
+            ForEach(blocks) { block in
+                switch block {
+                case .spacer:
                     Spacer().frame(height: 2)
-                } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("• ") || trimmed.hasPrefix("* ") {
+                case .heading(_, let level, let text):
+                    styledInline(text)
+                        .font(level <= 2 ? .callout.weight(.semibold) : .subheadline.weight(.semibold))
+                        .foregroundStyle(ReadingTheme.ink)
+                        .padding(.top, level <= 2 ? 4 : 2)
+                case .bullet(_, let text):
                     HStack(alignment: .top, spacing: 8) {
                         Circle()
                             .fill(ReadingTheme.accent)
                             .frame(width: 5.5, height: 5.5)
                             .padding(.top, 7)
-                        styledInline(String(trimmed.dropFirst(2)))
+                        styledInline(text)
                             .font(.subheadline)
                             .foregroundStyle(ReadingTheme.ink)
                             .lineSpacing(4)
                     }
-                } else if trimmed.hasPrefix("### ") {
-                    styledInline(String(trimmed.dropFirst(4)))
-                        .font(.subheadline.weight(.semibold))
+                case .ordered(_, let prefix, let text):
+                    HStack(alignment: .top, spacing: 6) {
+                        Text(prefix)
+                            .font(.subheadline.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(ReadingTheme.accent)
+                            .frame(minWidth: 20, alignment: .trailing)
+                        styledInline(text)
+                            .font(.subheadline)
+                            .foregroundStyle(ReadingTheme.ink)
+                            .lineSpacing(4)
+                    }
+                case .quote(_, let text):
+                    HStack(alignment: .top, spacing: 8) {
+                        RoundedRectangle(cornerRadius: 1.5)
+                            .fill(ReadingTheme.accent.opacity(0.6))
+                            .frame(width: 3)
+                        styledInline(text)
+                            .font(.footnote)
+                            .foregroundStyle(ReadingTheme.secondaryInk)
+                            .lineSpacing(4)
+                    }
+                    .padding(.vertical, 2)
+                case .code(_, let code):
+                    Text(code)
+                        .font(.system(.caption, design: .monospaced))
                         .foregroundStyle(ReadingTheme.ink)
-                        .padding(.top, 2)
-                } else if trimmed.hasPrefix("## ") {
-                    styledInline(String(trimmed.dropFirst(3)))
-                        .font(.callout.weight(.semibold))
-                        .foregroundStyle(ReadingTheme.ink)
-                        .padding(.top, 4)
-                } else {
-                    styledInline(trimmed)
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(ReadingTheme.canvas.opacity(0.7), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                case .paragraph(_, let text):
+                    styledInline(text)
                         .font(.subheadline)
                         .foregroundStyle(ReadingTheme.ink)
                         .lineSpacing(5)
@@ -1774,6 +1946,7 @@ struct PureReadCharacterDetailView: View {
 
     @State private var isEnriching = false
     @State private var showEditSheet = false
+    @State private var showAllRelations = false
     @State private var ftsMatchedChapters: [PureReadChapter] = []
     @State private var hasRunFTSSearch: Bool = false
 
@@ -1967,17 +2140,28 @@ struct PureReadCharacterDetailView: View {
     @ViewBuilder
     private var relationsCapsuleCard: some View {
         let uniqueRelations = character.deduplicatedRelations
+        let visibleRelations = showAllRelations ? uniqueRelations : Array(uniqueRelations.prefix(10))
         if !uniqueRelations.isEmpty {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
-                    Text("人物关系")
+                    Text("人物关系（\(uniqueRelations.count)）")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(ReadingTheme.secondaryInk)
                     Spacer()
+                    if uniqueRelations.count > 10 {
+                        Button(showAllRelations ? "收起" : "展开全部") {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                showAllRelations.toggle()
+                            }
+                        }
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(ReadingTheme.accent)
+                        .buttonStyle(.plain)
+                    }
                 }
 
                 PureReadFlowWrap(spacing: 6) {
-                    ForEach(uniqueRelations) { rel in
+                    ForEach(visibleRelations) { rel in
                         let linked = allCharacters.first(where: {
                             $0.name == rel.targetName || $0.aliases.contains(rel.targetName)
                         })
@@ -2025,6 +2209,7 @@ struct PureReadCharacterDetailView: View {
                         }
                     }
                 }
+                .fixedSize(horizontal: false, vertical: true)
             }
             .padding(18)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -2079,10 +2264,11 @@ struct PureReadCharacterDetailView: View {
                 Spacer(minLength: 0)
             }
 
-            if !character.appearanceChapterIndices.isEmpty {
+            let safeAppearances = character.appearanceChapterIndices.filter { $0 <= currentChapterIndex }
+            if !safeAppearances.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
-                        ForEach(Array(character.appearanceChapterIndices.prefix(12)), id: \.self) { idx in
+                        ForEach(Array(safeAppearances.prefix(12)), id: \.self) { idx in
                             Button {
                                 onJumpToChapter(idx)
                             } label: {
@@ -2094,6 +2280,14 @@ struct PureReadCharacterDetailView: View {
                                     .background(ReadingTheme.flatCard, in: Capsule())
                             }
                             .buttonStyle(.plain)
+                        }
+                        if safeAppearances.count > 12 {
+                            Text("+\(safeAppearances.count - 12)")
+                                .font(.caption2.weight(.medium).monospacedDigit())
+                                .foregroundStyle(ReadingTheme.secondaryInk)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(ReadingTheme.flatCard, in: Capsule())
                         }
                     }
                 }
@@ -2154,6 +2348,20 @@ struct PureReadCharacterDetailView: View {
         defer { isEnriching = false }
         let prompt = "请严格基于截至第 \(currentChapterIndex + 1) 章的已读正文，用 80~140 字精炼概括「\(character.name)」的身份背景、性格特点与关键经历（防剧透，纯中文小传，不要标题与项目符号）。"
         do {
+            let urls = (try? await container.libraryStore.fts.searchChapterURLs(
+                bookUrl: book.bookUrl,
+                query: character.name,
+                limit: 3,
+                maxChapterIndex: currentChapterIndex,
+                orderByRelevance: true
+            )) ?? []
+            var snippets: [String] = []
+            for url in urls.prefix(3) {
+                guard let ch = chapters.first(where: { $0.url == url }) else { continue }
+                if let body = await container.loadCachedOrLocalChapterBody(book: book, chapterIndex: ch.index) {
+                    snippets.append("[\(ch.title)] \(String(body.prefix(450)))")
+                }
+            }
             var collected = ""
             let stream = try await container.aiService.streamRequest(
                 bookTitle: book.name,
@@ -2162,7 +2370,7 @@ struct PureReadCharacterDetailView: View {
                 chapterText: chapterBody,
                 task: .characters,
                 userQuestion: prompt,
-                ragSnippets: [],
+                ragSnippets: snippets,
                 webCitations: []
             )
             for try await chunk in stream {
@@ -2212,96 +2420,97 @@ private struct PureReadUnprofiledCharacterView: View {
     @State private var generatedProfile: PureReadCharacterProfile? = nil
 
     var body: some View {
-        VStack(spacing: 16) {
-            Spacer(minLength: 24)
-            PureReadMonogramAvatar(name: name, size: 54)
-            VStack(spacing: 6) {
-                Text(name)
-                    .font(.title3.weight(.semibold))
-                    .foregroundStyle(ReadingTheme.ink)
-                Text("与「\(relationFrom)」的关系：\(relationLabel)")
-                    .font(.caption)
-                    .foregroundStyle(ReadingTheme.secondaryInk)
-                Text("尚未建立独立档案")
-                    .font(.caption2)
-                    .foregroundStyle(ReadingTheme.tertiaryInk)
-            }
-
-            if let created = generatedProfile {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("已生成档案")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.green)
-                    Text(created.summary)
-                        .font(.subheadline)
+        ScrollView {
+            VStack(spacing: 16) {
+                PureReadMonogramAvatar(name: name, size: 54)
+                    .padding(.top, 20)
+                VStack(spacing: 6) {
+                    Text(name)
+                        .font(.title3.weight(.semibold))
                         .foregroundStyle(ReadingTheme.ink)
-                        .lineSpacing(5)
+                    Text("与「\(relationFrom)」的关系：\(relationLabel)")
+                        .font(.caption)
+                        .foregroundStyle(ReadingTheme.secondaryInk)
+                    Text("尚未建立独立档案")
+                        .font(.caption2)
+                        .foregroundStyle(ReadingTheme.tertiaryInk)
                 }
-                .padding(16)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            } else {
-                VStack(spacing: 10) {
-                    Button {
-                        Task { await generateNow() }
-                    } label: {
-                        HStack(spacing: 6) {
-                            if isGenerating {
-                                ProgressView().tint(ReadingTheme.onAccent)
-                            } else {
-                                Image(systemName: "sparkles")
-                            }
-                            Text(isGenerating ? "正在生成档案…" : "AI 立即生成此人档案")
-                                .font(.subheadline.weight(.semibold))
-                        }
-                        .foregroundStyle(ReadingTheme.onAccent)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 12)
-                        .background(ReadingTheme.accentFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                if let created = generatedProfile {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("已生成档案")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.green)
+                        Text(created.summary)
+                            .font(.subheadline)
+                            .foregroundStyle(ReadingTheme.ink)
+                            .lineSpacing(5)
                     }
-                    .buttonStyle(.plain)
-                    .disabled(isGenerating)
-
-                    HStack(spacing: 10) {
+                    .padding(16)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                } else {
+                    VStack(spacing: 10) {
                         Button {
-                            let blank = PureReadCharacterProfile(
-                                name: name,
-                                roleTitle: relationLabel,
-                                summary: "与\(relationFrom)关系为「\(relationLabel)」。",
-                                firstSeenChapterIndex: currentChapterIndex,
-                                appearanceChapterIndices: [currentChapterIndex],
-                                relations: [PureReadCharacterRelation(targetName: relationFrom, label: relationLabel)]
-                            )
-                            generatedProfile = blank
-                            onCreated(blank)
-                            Toast.show("已创建「\(name)」人物卡")
+                            Task { await generateNow() }
                         } label: {
-                            Text("手动建卡")
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(ReadingTheme.ink)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 10)
-                                .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                            HStack(spacing: 6) {
+                                if isGenerating {
+                                    ProgressView().tint(ReadingTheme.onAccent)
+                                } else {
+                                    Image(systemName: "sparkles")
+                                }
+                                Text(isGenerating ? "正在生成档案…" : "AI 立即生成此人档案")
+                                    .font(.subheadline.weight(.semibold))
+                            }
+                            .foregroundStyle(ReadingTheme.onAccent)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                            .background(ReadingTheme.accentFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                         }
                         .buttonStyle(.plain)
+                        .disabled(isGenerating)
 
-                        Button {
-                            onAskAI("请结合截至第 \(currentChapterIndex + 1) 章的已读内容，介绍「\(name)」以及 TA 与「\(relationFrom)」（\(relationLabel)）的关系（防剧透）。")
-                        } label: {
-                            Text("直接问 AI")
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(ReadingTheme.ink)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 10)
-                                .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                        HStack(spacing: 10) {
+                            Button {
+                                let blank = PureReadCharacterProfile(
+                                    name: name,
+                                    roleTitle: relationLabel,
+                                    summary: "与\(relationFrom)关系为「\(relationLabel)」。",
+                                    firstSeenChapterIndex: currentChapterIndex,
+                                    appearanceChapterIndices: [currentChapterIndex],
+                                    relations: [PureReadCharacterRelation(targetName: relationFrom, label: relationLabel)]
+                                )
+                                generatedProfile = blank
+                                onCreated(blank)
+                                Toast.show("已创建「\(name)」人物卡")
+                            } label: {
+                                Text("手动建卡")
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(ReadingTheme.ink)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 10)
+                                    .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                onAskAI("请结合截至第 \(currentChapterIndex + 1) 章的已读内容，介绍「\(name)」以及 TA 与「\(relationFrom)」（\(relationLabel)）的关系（防剧透）。")
+                            } label: {
+                                Text("直接问 AI")
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(ReadingTheme.ink)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 10)
+                                    .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
                     }
                 }
             }
-            Spacer()
+            .padding(20)
         }
-        .padding(20)
         .background(ReadingTheme.canvas.ignoresSafeArea())
         .navigationTitle(name)
         .navigationBarTitleDisplayMode(.inline)
@@ -2312,6 +2521,20 @@ private struct PureReadUnprofiledCharacterView: View {
         defer { isGenerating = false }
         let prompt = "请严格基于截至第 \(currentChapterIndex + 1) 章的已读正文，用 80~120 字生成人物「\(name)」（与\(relationFrom)关系为\(relationLabel)）的防剧透人物小传（纯中文一段，不要标题）。"
         do {
+            let urls = (try? await container.libraryStore.fts.searchChapterURLs(
+                bookUrl: book.bookUrl,
+                query: name,
+                limit: 3,
+                maxChapterIndex: currentChapterIndex,
+                orderByRelevance: true
+            )) ?? []
+            var snippets: [String] = []
+            for url in urls.prefix(3) {
+                guard let ch = chapters.first(where: { $0.url == url }) else { continue }
+                if let body = await container.loadCachedOrLocalChapterBody(book: book, chapterIndex: ch.index) {
+                    snippets.append("[\(ch.title)] \(String(body.prefix(450)))")
+                }
+            }
             var text = ""
             let stream = try await container.aiService.streamRequest(
                 bookTitle: book.name,
@@ -2320,7 +2543,7 @@ private struct PureReadUnprofiledCharacterView: View {
                 chapterText: chapterBody,
                 task: .characters,
                 userQuestion: prompt,
-                ragSnippets: [],
+                ragSnippets: snippets,
                 webCitations: []
             )
             for try await chunk in stream { text += chunk }

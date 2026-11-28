@@ -171,7 +171,7 @@ final class PureReadAppContainer: ObservableObject {
     @Published var isReaderPresented: Bool = false
 
     var defaultTTSEngine: PureReadTTSEngineConfig? {
-        ttsEngines.first(where: \.isDefault) ?? ttsEngines.first
+        ttsEngines.first(where: \.isDefault)
     }
     @Published var appThemeMode: String {
         didSet { UserDefaults.standard.set(appThemeMode, forKey: "pureread.themeMode") }
@@ -255,7 +255,8 @@ final class PureReadAppContainer: ObservableObject {
             .store(in: &cancellables)
 
         self.audioController.onRecordListeningSession = { [weak self] bookUrl, bookTitle, startedAt, duration in
-            guard let stats = self?.statsStore else { return }
+            let shouldRecord = UserDefaults.standard.object(forKey: "pureread.recordReadingDuration") as? Bool ?? true
+            guard shouldRecord, let stats = self?.statsStore else { return }
             let session = PureReadReadingSession(
                 bookUrl: bookUrl,
                 bookTitle: bookTitle,
@@ -434,7 +435,10 @@ final class PureReadAppContainer: ObservableObject {
 
     func saveTTSEngine(_ engine: PureReadTTSEngineConfig, apiKey: String, setAsDefault: Bool) async {
         try? await ttsConfigStore.saveEngine(engine, setAsDefault: setAsDefault)
-        try? await ttsConfigStore.saveAPIKey(apiKey, forEngineId: engine.id)
+        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedKey.isEmpty {
+            try? await ttsConfigStore.saveAPIKey(trimmedKey, forEngineId: engine.id)
+        }
         await reloadAll()
     }
 
@@ -486,16 +490,43 @@ final class PureReadAppContainer: ObservableObject {
         }
     }
 
+    func clearFinishedDownloads() {
+        downloadSnapshots = downloadSnapshots.filter { _, snap in
+            snap.state == .running || snap.state == .paused
+        }
+    }
+
     func buildBackupPayload() async -> PureReadBackupPayload {
+        let includeLocal = UserDefaults.standard.object(forKey: "pureread.backupIncludeLocalBooks") as? Bool ?? true
+        let includeSecrets = UserDefaults.standard.bool(forKey: "pureread.backupIncludeSecrets")
+        let allBooks = books + privateBooks
+        let exportedBooks = includeLocal ? allBooks : allBooks.filter { !$0.isLocal }
         let highlights = (try? await highlightStore.allHighlights()) ?? []
         let sessions = await statsStore.loadSessions()
+        var wikis: [PureReadBookWiki] = []
+        for b in exportedBooks {
+            let w = await aiService.loadWiki(bookUrl: b.bookUrl)
+            if !w.characters.isEmpty || !w.digests.isEmpty || !w.overallRecap.isEmpty {
+                wikis.append(w)
+            }
+        }
+        var secrets: [Int64: String] = [:]
+        if includeSecrets {
+            for eng in ttsEngines {
+                if let key = await ttsConfigStore.loadAPIKey(forEngineId: eng.id), !key.isEmpty {
+                    secrets[eng.id] = key
+                }
+            }
+        }
         return PureReadBackupPayload(
-            books: books,
+            books: exportedBooks,
             sources: sources,
             replaceRules: replaceRules,
             ttsEngines: ttsEngines,
             highlights: highlights,
-            readingSessions: sessions
+            readingSessions: sessions,
+            bookWikis: wikis,
+            ttsSecrets: secrets
         )
     }
 

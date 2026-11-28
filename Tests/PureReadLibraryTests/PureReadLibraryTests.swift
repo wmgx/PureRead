@@ -122,4 +122,21 @@ final class PureReadLibraryTests: XCTestCase {
         let empty = try await store.allHighlights()
         XCTAssertTrue(empty.isEmpty)
     }
+
+    func testDiagnosticsToggleRespectsUserDefaultsAndAlwaysRecord() {
+        let sink = PureReadInMemoryDiagnosticSink()
+        let diag = PureReadDiagnostics(sink: sink)
+        defer { UserDefaults.standard.removeObject(forKey: "pureread.diagnosticsEnabled") }
+
+        UserDefaults.standard.set(false, forKey: "pureread.diagnosticsEnabled")
+        diag.record(.info, category: "Test", message: "普通日志应被忽略")
+        XCTAssertTrue(diag.recentEvents().isEmpty)
+
+        diag.record(.error, category: "Test", message: "关键日志始终记录", alwaysRecord: true)
+        XCTAssertEqual(diag.recentEvents().count, 1)
+
+        UserDefaults.standard.set(true, forKey: "pureread.diagnosticsEnabled")
+        diag.record(.info, category: "Test", message: "开启后恢复记录")
+        XCTAssertEqual(diag.recentEvents().count, 2)
+    }
 }

@@ -46,6 +46,18 @@ public actor PureReadChapterCacheStore {
         try? fileManager.createDirectory(at: tempCacheRoot, withIntermediateDirectories: true)
     }
 
+    private var effectiveMaxTempCacheBytes: Int64 {
+        let configuredMB = UserDefaults.standard.integer(forKey: "pureread.cacheLimitMB")
+        if configuredMB > 0 {
+            return Int64(configuredMB) * 1024 * 1024
+        }
+        return maxTempCacheBytes
+    }
+
+    public func enforceTempCacheLimit() {
+        evictTempCacheIfNeeded()
+    }
+
     public static func defaultStore(kvStore: PureReadKeyValueEngine? = nil) -> PureReadChapterCacheStore {
         let fm = FileManager.default
         let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -215,9 +227,10 @@ public actor PureReadChapterCacheStore {
             entries.append((url, size, mtime))
             totalSize += size
         }
-        guard totalSize > maxTempCacheBytes else { return }
+        let limitBytes = effectiveMaxTempCacheBytes
+        guard totalSize > limitBytes else { return }
         let sorted = entries.sorted { $0.mtime < $1.mtime }
-        let targetBytes = Int64(Double(maxTempCacheBytes) * 0.75)
+        let targetBytes = Int64(Double(limitBytes) * 0.75)
         for item in sorted where totalSize > targetBytes {
             try? fileManager.removeItem(at: item.url)
             totalSize -= item.size

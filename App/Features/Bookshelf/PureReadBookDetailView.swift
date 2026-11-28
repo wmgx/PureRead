@@ -185,7 +185,7 @@ struct PureReadBookDetailView: View {
             )
             .environmentObject(container)
         }
-        .sheet(isPresented: $showFootprintSheet) {
+        .sheet(isPresented: $showFootprintSheet, onDismiss: flushPendingModalNavigation) {
             footprintListSheet
         }
         .fullScreenCover(isPresented: $showAudioSheet, onDismiss: flushPendingModalNavigation) {
@@ -547,20 +547,23 @@ struct PureReadBookDetailView: View {
                             PureReadLabeledRow("失败章节", value: "\(snap.failedCount) 章")
                         }
                         ProgressView(value: snap.progress)
-                        HStack {
+                        HStack(spacing: 12) {
                             if snap.state == .running {
                                 Button("暂停") {
                                     Task { await container.downloadManager.pause(bookUrl: displayBook.bookUrl) }
                                 }
+                                .buttonStyle(.bordered)
                             } else if snap.state == .paused {
                                 Button("继续") {
                                     Task { await container.downloadManager.resume(bookUrl: displayBook.bookUrl) }
                                 }
+                                .buttonStyle(.bordered)
                             }
                             if snap.failedCount > 0 {
                                 Button("重试失败") {
                                     Task { await container.downloadManager.retryFailed(bookUrl: displayBook.bookUrl) }
                                 }
+                                .buttonStyle(.bordered)
                             }
                         }
                     }
@@ -614,8 +617,8 @@ struct PureReadBookDetailView: View {
                     } else {
                         ForEach(bookmarks) { bm in
                             Button {
+                                pendingReaderChapterIndex = bm.chapterIndex
                                 showFootprintSheet = false
-                                openAtChapter(bm.chapterIndex)
                             } label: {
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text(bm.chapterTitle).font(.caption.weight(.semibold))
@@ -633,8 +636,8 @@ struct PureReadBookDetailView: View {
                     } else {
                         ForEach(highlights) { hl in
                             Button {
+                                pendingReaderChapterIndex = hl.chapterIndex
                                 showFootprintSheet = false
-                                openAtChapter(hl.chapterIndex)
                             } label: {
                                 VStack(alignment: .leading, spacing: 4) {
                                     Text(hl.chapterTitle).font(.caption2).foregroundStyle(ReadingTheme.secondaryInk)
@@ -774,8 +777,9 @@ struct PureReadBookDetailView: View {
     }
 
     private func refreshRemoteTOC() async {
-        guard !displayBook.isLocal,
-              let source = container.sources.first(where: { $0.bookSourceUrl == displayBook.origin }) else {
+        guard !displayBook.isLocal else { return }
+        guard let source = container.sources.first(where: { $0.bookSourceUrl == displayBook.origin }) else {
+            tocError = "未找到对应书源，无法刷新在线目录，可在阅读器中换源。"
             return
         }
         isLoadingTOC = true

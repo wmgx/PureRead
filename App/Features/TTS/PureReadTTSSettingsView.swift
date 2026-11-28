@@ -42,17 +42,11 @@ struct PureReadTTSSettingsView: View {
 
     @AppStorage("pureread.systemTtsVoice") private var systemVoiceID: String = ""
     @AppStorage("pureread.speechUseDefaultRate") private var useDefaultRate: Bool = true
-    @AppStorage("pureread.speechDialogueVoices") private var dialogueVoicesEnabled: Bool = false
-    @AppStorage("pureread.speechDialogueMaleVoice") private var maleVoiceID: String = ""
-    @AppStorage("pureread.speechDialogueFemaleVoice") private var femaleVoiceID: String = ""
-    @AppStorage("pureread.speechDialogueUnknownVoice") private var unknownVoiceID: String = ""
-    @AppStorage("pureread.speechDialogueAI") private var dialogueAIEnabled: Bool = false
 
     @State private var auditionText: String = "微风拂过青石巷口，远山暮色正缓缓降临。"
     @State private var isAuditioning = false
     @State private var auditionError: String? = nil
     @State private var showAmbientSheet = false
-    @State private var aiConfigured = false
     @State private var pronunciationRules: [PureReadPronunciationRule] = []
     @StateObject private var systemAuditionSpeaker = PureReadSystemAuditionSpeaker()
 
@@ -89,8 +83,6 @@ struct PureReadTTSSettingsView: View {
         .navigationBarTitleDisplayMode(.inline)
         .task {
             pronunciationRules = PureReadPronunciationStore.load()
-            let key = await container.aiService.loadAPIKey()
-            aiConfigured = !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
         .onAppear {
             pronunciationRules = PureReadPronunciationStore.load()
@@ -139,45 +131,12 @@ struct PureReadTTSSettingsView: View {
 
     private var dialogueSection: some View {
         Section {
-            Toggle("对话使用不同声音", isOn: $dialogueVoicesEnabled)
+            Toggle("对话自动音高微调", isOn: $container.audioController.enableDialoguePitch)
                 .tint(ReadingTheme.toggleTint)
-
-            if dialogueVoicesEnabled {
-                TextField("男声对话音色（留空自动变调）", text: $maleVoiceID)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                TextField("女声对话音色（留空自动变调）", text: $femaleVoiceID)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                TextField("未知对话音色（留空同旁白）", text: $unknownVoiceID)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                Toggle("同音色音高微调扩声", isOn: $container.audioController.enableDialoguePitch)
-                    .tint(ReadingTheme.toggleTint)
-            }
-
-            if aiConfigured {
-                Toggle("AI 角色分析", isOn: $dialogueAIEnabled)
-                    .tint(ReadingTheme.toggleTint)
-            } else {
-                NavigationLink {
-                    PureReadAISettingsAndUsageView()
-                        .environmentObject(container)
-                } label: {
-                    HStack {
-                        Text("AI 角色分析")
-                            .foregroundStyle(ReadingTheme.ink)
-                        Spacer()
-                        Text("未设置")
-                            .font(.subheadline)
-                            .foregroundStyle(ReadingTheme.secondaryInk)
-                    }
-                }
-            }
         } header: {
-            Text("对话配音").textCase(nil)
+            Text("对话表现").textCase(nil)
         } footer: {
-            Text("优先使用已有的人物信息区分角色；开启音高微调可区分旁白与对话。")
+            Text("使用系统离线声音时，自动以细微音高区分旁白与引号内人物对话。")
         }
     }
 
@@ -210,7 +169,7 @@ struct PureReadTTSSettingsView: View {
                             container.audioController.speechRate = (val * 10).rounded() / 10
                         }
                     ),
-                    in: 0.5...5.0,
+                    in: 0.5...2.5,
                     step: 0.1
                 )
                 .tint(ReadingTheme.accent)
@@ -224,10 +183,10 @@ struct PureReadTTSSettingsView: View {
                         } label: {
                             Text(String(format: "%.1f×", preset))
                                 .font(.caption.weight(active ? .semibold : .regular).monospacedDigit())
-                                .foregroundStyle(active ? ReadingTheme.onAccent : ReadingTheme.ink)
+                                .foregroundStyle(active ? ReadingTheme.canvas : ReadingTheme.ink)
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 6)
-                                .background(active ? ReadingTheme.accentFill : Color(uiColor: .tertiarySystemFill), in: Capsule())
+                                .background(active ? ReadingTheme.accent : Color(uiColor: .tertiarySystemFill), in: Capsule())
                         }
                         .buttonStyle(.plain)
                     }
@@ -250,7 +209,7 @@ struct PureReadTTSSettingsView: View {
             Button {
                 if isAuditioning || systemAuditionSpeaker.isSpeaking {
                     systemAuditionSpeaker.stop()
-                    container.audioController.stop()
+                    container.audioController.stopAudition()
                     isAuditioning = false
                 } else {
                     Task { await runAudition() }
@@ -510,38 +469,22 @@ struct PureReadVoiceSelectionView: View {
 // MARK: - 3. 更多播放设置（人声 EQ + 段间停顿 + 后台/缓存/亮屏/混音开关）
 
 struct PureReadPlaybackSettingsView: View {
-    @AppStorage("pureread.speechByPage") private var readByPage = false
-    @AppStorage("pureread.speechStreaming") private var streamWhileLoading = true
-    @AppStorage("pureread.speechOfflineCache") private var cacheOnlineAudio = true
     @AppStorage("pureread.speechKeepScreenOn") private var keepScreenOn = false
     @AppStorage("pureread.speechHeadphoneParagraph") private var headphoneSwitchParagraph = false
     @AppStorage("pureread.speechSkipClutter") private var skipClutter = true
-    @AppStorage("pureread.speechMixWithOthers") private var mixWithOthers = false
-    @AppStorage("pureread.speechPauseOnCall") private var pauseOnCall = true
 
-    @State private var eqPreset: SpeechVocalEQPreset = .flat
     @State private var paragraphPause: Double = SpeechPacingSettings.defaultParagraphPause
 
     var body: some View {
         Form {
             Section {
-                Toggle("按页朗读", isOn: $readByPage).tint(ReadingTheme.toggleTint)
-                Toggle("边加载边朗读", isOn: $streamWhileLoading).tint(ReadingTheme.toggleTint)
-                Toggle("离线缓存朗读音频", isOn: $cacheOnlineAudio).tint(ReadingTheme.toggleTint)
                 Toggle("朗读时保持亮屏", isOn: $keepScreenOn).tint(ReadingTheme.toggleTint)
                 Toggle("耳机切歌键改为切换段落", isOn: $headphoneSwitchParagraph).tint(ReadingTheme.toggleTint)
+            } footer: {
+                Text("关闭「切换段落」时，耳机/锁屏上一首与下一首将直接切换章节。")
             }
 
             Section {
-                Picker("人声均衡器 (EQ)", selection: $eqPreset) {
-                    ForEach(SpeechVocalEQPreset.allCases) { preset in
-                        Text(preset.title).tag(preset)
-                    }
-                }
-                .onChange(of: eqPreset) { newPreset in
-                    UserDefaults.standard.set(newPreset.rawValue, forKey: SpeechVocalEQPreset.defaultsKey)
-                }
-
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         Text("段间停顿")
@@ -557,29 +500,18 @@ struct PureReadPlaybackSettingsView: View {
                         }
                 }
             } header: {
-                Text("音质与节奏").textCase(nil)
-            } footer: {
-                Text(eqPreset.subtitle)
+                Text("节奏").textCase(nil)
             }
 
             Section {
                 Toggle("朗读时跳过杂项", isOn: $skipClutter).tint(ReadingTheme.toggleTint)
             } footer: {
-                Text("自动跳过纯分割线、网址与作者求票感言。")
-            }
-
-            Section {
-                Toggle("与其他音频同时播放", isOn: $mixWithOthers).tint(ReadingTheme.toggleTint)
-                if mixWithOthers {
-                    Toggle("来电时暂停", isOn: $pauseOnCall).tint(ReadingTheme.toggleTint)
-                }
+                Text("自动跳过求月票、求订阅、本章完等作者感言与杂项。")
             }
         }
         .navigationTitle("播放设置")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
-            let rawEQ = UserDefaults.standard.integer(forKey: SpeechVocalEQPreset.defaultsKey)
-            eqPreset = SpeechVocalEQPreset(rawValue: rawEQ) ?? .flat
             paragraphPause = SpeechPacingSettings.paragraphPauseSeconds()
         }
     }

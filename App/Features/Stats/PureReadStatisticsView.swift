@@ -257,9 +257,10 @@ struct PureReadStatisticsView: View {
     }
 
     private func dailyGoalCard(_ snap: PureReadReadingStatsSnapshot) -> some View {
-        let goalSec = max(60, dailyGoalMinutes * 60)
+        let goalMins = max(1, dailyGoalMinutes)
         let todayMins = snap.todaySeconds / 60
-        let ratio = min(1.0, Double(snap.todaySeconds) / Double(goalSec))
+        let remainingMins = max(0, goalMins - todayMins)
+        let ratio = min(1.0, Double(todayMins) / Double(goalMins))
         let pct = Int((ratio * 100).rounded())
 
         return HStack(spacing: 18) {
@@ -303,11 +304,11 @@ struct PureReadStatisticsView: View {
                     }
                 }
 
-                Text("\(todayMins) / \(dailyGoalMinutes) 分钟 · \(pct)%")
+                Text("\(todayMins) / \(goalMins) 分钟 · \(pct)%")
                     .font(.headline.monospacedDigit())
                     .foregroundStyle(ReadingTheme.ink)
 
-                Text(ratio >= 1 ? "今日阅读目标已达成" : "距离今日目标还差 \(formatDuration(max(0, goalSec - snap.todaySeconds)))")
+                Text(remainingMins == 0 ? "今日阅读目标已达成" : "距离今日目标还差 \(remainingMins) 分钟")
                     .font(.caption)
                     .foregroundStyle(ReadingTheme.secondaryInk)
                     .lineLimit(1)
@@ -582,7 +583,7 @@ struct PureReadStatisticsView: View {
                     }
                 }
 
-                HStack(spacing: 4) {
+                HStack(alignment: .top, spacing: 4) {
                     ForEach(Array(weeks.enumerated()), id: \.offset) { _, week in
                         VStack(spacing: 4) {
                             ForEach(week) { day in
@@ -602,6 +603,11 @@ struct PureReadStatisticsView: View {
                                             selectedHeatmapDay = picked ? nil : day
                                         }
                                     }
+                            }
+                            if week.count < 7 {
+                                ForEach(0..<(7 - week.count), id: \.self) { _ in
+                                    Color.clear.frame(maxWidth: .infinity).frame(height: 15)
+                                }
                             }
                         }
                     }
@@ -750,10 +756,15 @@ struct PureReadStatsShareCardSheet: View {
     @State private var shareImage: UIImage? = nil
     @State private var showActivitySheet = false
 
-    private func formatHours(_ sec: Int) -> String {
+    static func formatShareDuration(_ sec: Int) -> String {
+        if sec < 60 { return "0 分钟" }
         let h = Double(sec) / 3600.0
         if h >= 1.0 { return String(format: "%.1f 小时", h) }
-        return "\(max(1, sec / 60)) 分钟"
+        return "\(sec / 60) 分钟"
+    }
+
+    private func formatHours(_ sec: Int) -> String {
+        Self.formatShareDuration(sec)
     }
 
     var body: some View {
@@ -875,11 +886,18 @@ struct PureReadStatsShareCardSheet: View {
             ]
             ("连续阅读 \(snapshot.currentStreakDays) 天 · 今日 \(formatHours(snapshot.todaySeconds))" as NSString).draw(at: CGPoint(x: 64, y: 316), withAttributes: metaAttr)
 
+            let rowStyle = NSMutableParagraphStyle()
+            rowStyle.lineBreakMode = .byTruncatingTail
+            let rowAttr: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 32, weight: .medium),
+                .foregroundColor: UIColor.white.withAlphaComponent(0.9),
+                .paragraphStyle: rowStyle
+            ]
             var y: CGFloat = 440
-            for (idx, b) in topBooks.enumerated() {
+            for (idx, b) in topBooks.prefix(8).enumerated() {
                 ("\(idx + 1). 《\(b.bookTitle)》  \(formatHours(b.totalSeconds))" as NSString).draw(
-                    at: CGPoint(x: 64, y: y),
-                    withAttributes: metaAttr
+                    in: CGRect(x: 64, y: y, width: size.width - 128, height: 48),
+                    withAttributes: rowAttr
                 )
                 y += 66
             }

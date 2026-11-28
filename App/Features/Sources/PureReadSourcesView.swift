@@ -35,8 +35,11 @@ struct PureReadSourcesView: View {
     @State private var isSelecting = false
     @State private var selectedURLs: Set<String> = []
     @State private var isBatchChecking = false
+    @State private var batchCheckProgress: (done: Int, total: Int) = (0, 0)
+    @State private var batchCheckTask: Task<Void, Never>? = nil
     @State private var checkResults: [String: String] = [:]
     @State private var showBatchGroupSheet = false
+    @State private var showBatchDeleteConfirm = false
     @State private var batchGroupName = ""
 
     @State private var showURLImportSheet = false
@@ -59,15 +62,29 @@ struct PureReadSourcesView: View {
     @State private var reviewCandidates: [PureReadBookSource] = []
     @State private var selectedCandidateURLs: Set<String> = []
     @State private var showImportReview = false
+    @State private var pendingShowReviewAfterDismiss = false
     @State private var pendingDeleteSource: PureReadBookSource? = nil
 
     @State private var debugSampleInput = "<div class=\"book\"><a>纯阅示例</a></div>"
     @State private var debugRuleExpr = "class.book@tag.a@text"
     @State private var debugOutput = ""
 
+    static func parseGroupTokens(from raw: String?) -> [String] {
+        guard let raw else { return [] }
+        return raw
+            .components(separatedBy: CharacterSet(charactersIn: ",，;；/、"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
     private var availableGroups: [String] {
-        let raw = container.sources.compactMap { $0.bookSourceGroup?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-        return ["全部"] + Array(Set(raw)).sorted()
+        var set = Set<String>()
+        for src in container.sources {
+            for token in Self.parseGroupTokens(from: src.bookSourceGroup) {
+                set.insert(token)
+            }
+        }
+        return ["全部"] + set.sorted()
     }
 
     private var filteredSources: [PureReadBookSource] {
@@ -78,7 +95,7 @@ struct PureReadSourcesView: View {
             case .disabled: guard !src.enabled else { return false }
             }
             if selectedGroup != "全部" {
-                guard (src.bookSourceGroup ?? "").contains(selectedGroup) else { return false }
+                guard Self.parseGroupTokens(from: src.bookSourceGroup).contains(selectedGroup) else { return false }
             }
             let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !q.isEmpty else { return true }
@@ -107,7 +124,9 @@ struct PureReadSourcesView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            searchAndFilterHeader
+            if !container.sources.isEmpty {
+                searchAndFilterHeader
+            }
 
             if container.sources.isEmpty {
                 VStack(spacing: 14) {
@@ -144,12 +163,20 @@ struct PureReadSourcesView: View {
                             sourceRow(source)
                         }
                     } header: {
-                        HStack {
+                        HStack(spacing: 8) {
                             Text("共 \(filteredSources.count) 条书源（已启用 \(container.sources.filter(\.enabled).count)）")
                                 .textCase(nil)
                             if isBatchChecking {
                                 Spacer()
                                 ProgressView().controlSize(.mini)
+                                Text("\(batchCheckProgress.done)/\(batchCheckProgress.total)")
+                                    .font(.caption2.monospacedDigit())
+                                Button("取消") {
+                                    batchCheckTask?.cancel()
+                                    isBatchChecking = false
+                                }
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.red)
                             }
                         }
                     }
@@ -274,8 +301,32 @@ struct PureReadSourcesView: View {
                 Task { await decodeQRImageAndImport(url: url) }
             }
         }
-        .sheet(isPresented: $showURLImportSheet) { urlImportSheet }
-        .sheet(isPresented: $showJSONImportSheet) { jsonImportSheet }
+        .confirmationDialog("批量删除书源", isPresented: $showBatchDeleteConfirm, titleVisibility: .visible) {
+            Button("删除所选 \(selectedURLs.count) 条书源", role: .destructive) {
+                let targets = container.sources.filter { selectedURLs.contains($0.bookSourceUrl) }
+                Task {
+                    for s in targets { await container.deleteSource(s) }
+                    isSelecting = false
+                    selectedURLs.removeAll()
+                    Toast.show("已删除 \(targets.count) 条书源")
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("删除后不可恢复，已加入书架的书籍不会丢失但将无法通过被删书源更新。")
+        }
+        .sheet(isPresented: $showURLImportSheet, onDismiss: {
+            if pendingShowReviewAfterDismiss {
+                pendingShowReviewAfterDismiss = false
+                showImportReview = true
+            }
+        }) { urlImportSheet }
+        .sheet(isPresented: $showJSONImportSheet, onDismiss: {
+            if pendingShowReviewAfterDismiss {
+                pendingShowReviewAfterDismiss = false
+                showImportReview = true
+            }
+        }) { jsonImportSheet }
         .sheet(isPresented: $showImportReview) { importReviewSheet }
         .sheet(isPresented: $showExpressionDebuggerSheet) { debuggerSheet }
         .sheet(isPresented: $showBatchGroupSheet) { batchGroupSheet }
@@ -562,13 +613,7 @@ struct PureReadSourcesView: View {
                 .disabled(selectedURLs.isEmpty)
 
                 Button("删除", role: .destructive) {
-                    let targets = container.sources.filter { selectedURLs.contains($0.bookSourceUrl) }
-                    Task {
-                        for s in targets { await container.deleteSource(s) }
-                        isSelecting = false
-                        selectedURLs.removeAll()
-                        Toast.show("已删除 \(targets.count) 条书源")
-                    }
+                    showBatchDeleteConfirm = true
                 }
                 .font(.subheadline)
                 .disabled(selectedURLs.isEmpty)
@@ -632,20 +677,53 @@ struct PureReadSourcesView: View {
     private func batchCheckSelected() async {
         let targets = container.sources.filter { selectedURLs.contains($0.bookSourceUrl) }
         guard !targets.isEmpty else { return }
+        batchCheckTask?.cancel()
         isBatchChecking = true
-        defer { isBatchChecking = false }
-        var okCount = 0
-        for src in targets.prefix(20) {
-            let start = Date()
-            if let hits = try? await container.sourceService.search(keyword: "汉", source: src), !hits.isEmpty {
-                let ms = Int(Date().timeIntervalSince(start) * 1000)
-                checkResults[src.bookSourceUrl] = "✓ \(ms)ms"
-                okCount += 1
-            } else {
-                checkResults[src.bookSourceUrl] = "× 无命中"
+        batchCheckProgress = (0, targets.count)
+        let service = container.sourceService
+        let task = Task { @MainActor in
+            defer { isBatchChecking = false }
+            var okCount = 0
+            var doneCount = 0
+            let maxConcurrent = 6
+            await withTaskGroup(of: (String, String, Bool).self) { group in
+                var iterator = targets.makeIterator()
+                for _ in 0..<min(maxConcurrent, targets.count) {
+                    if let src = iterator.next() {
+                        group.addTask {
+                            let start = Date()
+                            if let hits = try? await service.search(keyword: "汉", source: src), !hits.isEmpty {
+                                let ms = Int(Date().timeIntervalSince(start) * 1000)
+                                return (src.bookSourceUrl, "✓ \(ms)ms", true)
+                            }
+                            return (src.bookSourceUrl, "× 无命中", false)
+                        }
+                    }
+                }
+                for await (url, status, ok) in group {
+                    if Task.isCancelled { break }
+                    checkResults[url] = status
+                    if ok { okCount += 1 }
+                    doneCount += 1
+                    batchCheckProgress = (doneCount, targets.count)
+                    if let nextSrc = iterator.next(), !Task.isCancelled {
+                        group.addTask {
+                            let start = Date()
+                            if let hits = try? await service.search(keyword: "汉", source: nextSrc), !hits.isEmpty {
+                                let ms = Int(Date().timeIntervalSince(start) * 1000)
+                                return (nextSrc.bookSourceUrl, "✓ \(ms)ms", true)
+                            }
+                            return (nextSrc.bookSourceUrl, "× 无命中", false)
+                        }
+                    }
+                }
+            }
+            if !Task.isCancelled {
+                Toast.show("校验完成：\(okCount) / \(targets.count) 条书源搜索可用")
             }
         }
-        Toast.show("校验完成：\(okCount) / \(min(targets.count, 20)) 条书源搜索可用")
+        batchCheckTask = task
+        await task.value
     }
 
     private func exportSourcesToClipboard(_ list: [PureReadBookSource]) {
@@ -760,6 +838,27 @@ struct PureReadSourcesView: View {
                         Label("已有 \(sameCount)", systemImage: "checkmark.circle").foregroundStyle(.secondary)
                     }
                     .font(.caption.weight(.medium))
+
+                    HStack(spacing: 8) {
+                        Button("全选") {
+                            selectedCandidateURLs = Set(reviewCandidates.map(\.bookSourceUrl))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        Button("仅新增与更新") {
+                            selectedCandidateURLs = Set(reviewCandidates.compactMap { cand in
+                                guard let old = existingMap[cand.bookSourceUrl] else { return cand.bookSourceUrl }
+                                return old == cand ? nil : cand.bookSourceUrl
+                            })
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        Button("全不选") {
+                            selectedCandidateURLs.removeAll()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
                 } header: {
                     Text("导入预览（已选 \(selectedCandidateURLs.count) / \(reviewCandidates.count)）").textCase(nil)
                 }
@@ -952,20 +1051,36 @@ struct PureReadSourcesView: View {
     }
 
     private func presentReview(candidates: [PureReadBookSource]) {
-        guard !candidates.isEmpty else {
+        // 按 bookSourceUrl 去重（保留后者），避免 ForEach 重复 ID
+        var seenOrder: [String] = []
+        var dedupMap: [String: PureReadBookSource] = [:]
+        for item in candidates {
+            if dedupMap[item.bookSourceUrl] == nil {
+                seenOrder.append(item.bookSourceUrl)
+            }
+            dedupMap[item.bookSourceUrl] = item
+        }
+        let deduped = seenOrder.compactMap { dedupMap[$0] }
+        guard !deduped.isEmpty else {
             importError = "未发现有效书源条目"
             return
         }
         let existingMap = Dictionary(uniqueKeysWithValues: container.sources.map { ($0.bookSourceUrl, $0) })
-        reviewCandidates = candidates
-        selectedCandidateURLs = Set(candidates.compactMap { cand in
+        reviewCandidates = deduped
+        selectedCandidateURLs = Set(deduped.compactMap { cand in
             guard let old = existingMap[cand.bookSourceUrl] else { return cand.bookSourceUrl }
             return old == cand ? nil : cand.bookSourceUrl
         })
         if selectedCandidateURLs.isEmpty {
-            selectedCandidateURLs = Set(candidates.map(\.bookSourceUrl))
+            selectedCandidateURLs = Set(deduped.map(\.bookSourceUrl))
         }
-        showImportReview = true
+        if showURLImportSheet || showJSONImportSheet {
+            pendingShowReviewAfterDismiss = true
+            showURLImportSheet = false
+            showJSONImportSheet = false
+        } else {
+            showImportReview = true
+        }
     }
 }
 
@@ -1178,22 +1293,26 @@ struct PureReadSourceEditorSheet: View {
             }
             .sheet(isPresented: $showRawJSON) {
                 ReadingNavigationStack {
-                    TextEditor(text: $rawJSONText)
-                        .font(.system(.caption, design: .monospaced))
-                        .padding(12)
-                        .navigationTitle("原始书源 JSON")
-                        .navigationBarTitleDisplayMode(.inline)
-                        .toolbar {
-                            ToolbarItem(placement: .topBarLeading) {
-                                Button("复制") {
-                                    UIPasteboard.general.string = rawJSONText
-                                    Toast.show("已复制 JSON")
-                                }
-                            }
-                            ToolbarItem(placement: .confirmationAction) {
-                                Button("关闭") { showRawJSON = false }
+                    ScrollView {
+                        Text(rawJSONText)
+                            .font(.system(.caption, design: .monospaced))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .textSelection(.enabled)
+                            .padding(14)
+                    }
+                    .navigationTitle("原始书源 JSON（只读）")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Button("复制") {
+                                UIPasteboard.general.string = rawJSONText
+                                Toast.show("已复制 JSON")
                             }
                         }
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("关闭") { showRawJSON = false }
+                        }
+                    }
                 }
             }
         }

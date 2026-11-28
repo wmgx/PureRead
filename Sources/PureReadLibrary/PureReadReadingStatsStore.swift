@@ -208,10 +208,13 @@ public actor PureReadReadingStatsStore {
         let todaySec = dailySeconds[todayKey, default: 0]
         let todayListenSec = dailyListeningSeconds[todayKey, default: 0]
 
-        // 12 周（84 天）热力图
+        // 12 周热力图（严格从周一对齐至今日，确保每一行对应周一至周日）
+        let todayWeekday = calendar.component(.weekday, from: todayStart)
+        let daysSinceMonday = (todayWeekday + 5) % 7
+        let startOffset = -(11 * 7 + daysSinceMonday)
         var heatmap: [PureReadHeatmapDay] = []
         heatmap.reserveCapacity(84)
-        for offset in stride(from: -83, through: 0, by: 1) {
+        for offset in stride(from: startOffset, through: 0, by: 1) {
             let dayDate = calendar.date(byAdding: .day, value: offset, to: todayStart) ?? todayStart
             let key = formatter.string(from: dayDate)
             let secs = dailySeconds[key, default: 0]

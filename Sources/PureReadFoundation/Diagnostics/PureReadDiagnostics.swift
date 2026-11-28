@@ -117,6 +117,8 @@ public final class PureReadDiagnostics: @unchecked Sendable {
         preserveFullMessage: Bool = false,
         alwaysRecord: Bool = false
     ) {
+        let enabled = UserDefaults.standard.object(forKey: "pureread.diagnosticsEnabled") as? Bool ?? true
+        guard alwaysRecord || enabled else { return }
         let sanitized = Self.redactSensitive(message)
         sinkBox.value.record(
             level,

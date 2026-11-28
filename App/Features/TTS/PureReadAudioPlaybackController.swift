@@ -24,8 +24,33 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
     @Published var segments: [PureReadDialogueSegment] = []
     @Published var currentSegmentIndex: Int = 0
     @Published var prefetchedCount: Int = 0
-    @Published var speechRate: Double = 1.0
-    @Published var enableDialoguePitch: Bool = true
+    @Published var speechRate: Double = {
+        let saved = UserDefaults.standard.double(forKey: "pureread.speechRate")
+        return saved >= 0.5 && saved <= 2.5 ? saved : 1.0
+    }() {
+        didSet {
+            let clamped = min(2.5, max(0.5, speechRate))
+            if abs(clamped - speechRate) > 0.0001 {
+                speechRate = clamped
+                return
+            }
+            UserDefaults.standard.set(clamped, forKey: "pureread.speechRate")
+            if abs(clamped - oldValue) > 0.001 {
+                cancelAllPrefetches()
+                if isPlaying {
+                    schedulePrefetchWindow(around: currentSegmentIndex + 1)
+                }
+                updateNowPlaying()
+            }
+        }
+    }
+    @Published var enableDialoguePitch: Bool = {
+        UserDefaults.standard.object(forKey: "pureread.enableDialoguePitch") as? Bool ?? true
+    }() {
+        didSet {
+            UserDefaults.standard.set(enableDialoguePitch, forKey: "pureread.enableDialoguePitch")
+        }
+    }
     @Published var sleepMinutesRemaining: Int? = nil
     @Published var lastError: String? = nil
 
@@ -45,6 +70,7 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
 
     /// 章末自动连播下一章回调：返回 `(nextChapterTitle, nextChapterBody)` 则无缝续播，返回 `nil` 停止。
     var onRequestNextChapter: (() async -> (title: String, body: String)?)?
+    var onRequestPreviousChapter: (() async -> (title: String, body: String)?)?
     var onRecordListeningSession: ((String, String, Date, Int) -> Void)?
     @Published var stopAfterCurrentChapter: Bool = false
     private var listenStartedAt: Date? = nil
@@ -52,6 +78,7 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
     private let httpTTS = PureReadHttpTTSService()
     private let synthesizer = AVSpeechSynthesizer()
     private var audioPlayer: AVAudioPlayer?
+    private var auditionPlayer: AVAudioPlayer?
     private var keepAliveEngine: AVAudioEngine?
     private var keepAliveNode: AVAudioPlayerNode?
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
@@ -87,22 +114,17 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
         startingAtText: String? = nil
     ) {
         stop(clearCallbacks: false)
-        let split = Self.buildSpeakableSegments(from: text, maxChars: maxSegmentChars)
+        let split = Self.buildSpeakableSegments(
+            from: text,
+            maxChars: maxSegmentChars,
+            bookName: book?.name ?? bookTitle,
+            sourceUrl: book?.origin
+        )
         guard !split.isEmpty else {
             lastError = "当前章节无可朗读正文"
             return
         }
-        let startIndex: Int
-        if let needleRaw = startingAtText?.trimmingCharacters(in: .whitespacesAndNewlines), !needleRaw.isEmpty {
-            let prefix = String(needleRaw.prefix(24))
-            if let matched = split.firstIndex(where: { $0.text.contains(prefix) || prefix.contains(String($0.text.prefix(min(18, $0.text.count)))) }) {
-                startIndex = matched
-            } else {
-                startIndex = 0
-            }
-        } else {
-            startIndex = 0
-        }
+        let startIndex = Self.findStartingSegmentIndex(in: split, matching: startingAtText)
         generation &+= 1
         if let book { self.activeBook = book }
         self.activeChapterBody = text
@@ -116,6 +138,7 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
         self.lastError = nil
         self.isPlaying = true
         self.listenStartedAt = Date()
+        syncIdleTimer()
 
         configureAudioSession()
         startSilentKeepAliveIfNeeded()
@@ -123,6 +146,25 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
         updateNowPlaying()
         schedulePrefetchWindow(around: startIndex)
         speakCurrentSegment()
+    }
+
+    static func findStartingSegmentIndex(in segments: [PureReadDialogueSegment], matching startingAtText: String?) -> Int {
+        guard let needleRaw = startingAtText?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !needleRaw.isEmpty else { return 0 }
+        let prefix = String(needleRaw.prefix(24))
+        if let exact = segments.firstIndex(where: { $0.text == needleRaw }) {
+            return exact
+        }
+        if let forward = segments.firstIndex(where: { $0.text.contains(prefix) }) {
+            return forward
+        }
+        if prefix.count >= 6,
+           let reverse = segments.firstIndex(where: {
+               $0.text.count >= 6 && prefix.contains(String($0.text.prefix(min(18, $0.text.count))))
+           }) {
+            return reverse
+        }
+        return 0
     }
 
     func seekToSegment(_ index: Int) {
@@ -141,18 +183,24 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
         updateNowPlaying()
     }
 
+    func resume() {
+        guard !isPlaying, !segments.isEmpty else { return }
+        isPlaying = true
+        listenStartedAt = Date()
+        syncIdleTimer()
+        configureAudioSession()
+        startSilentKeepAliveIfNeeded()
+        AmbientNoisePlayer.shared.startIfEnabled()
+        schedulePrefetchWindow(around: currentSegmentIndex)
+        speakCurrentSegment()
+        updateNowPlaying()
+    }
+
     func togglePlayPause() {
         if isPlaying {
             pause()
-        } else if !segments.isEmpty {
-            isPlaying = true
-            listenStartedAt = Date()
-            configureAudioSession()
-            startSilentKeepAliveIfNeeded()
-            AmbientNoisePlayer.shared.startIfEnabled()
-            schedulePrefetchWindow(around: currentSegmentIndex)
-            speakCurrentSegment()
-            updateNowPlaying()
+        } else {
+            resume()
         }
     }
 
@@ -179,6 +227,7 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
         flushListeningSessionIfNeeded()
         isPlaying = false
         isSynthesizing = false
+        syncIdleTimer()
         playTask?.cancel()
         playTask = nil
         audioPlayer?.stop()
@@ -189,6 +238,11 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
         UnifiedSpeechAudioEngine.shared.isCoordinatedExternally = false
         AmbientNoisePlayer.shared.stop()
         updateNowPlaying()
+    }
+
+    private func syncIdleTimer() {
+        let keepAwake = UserDefaults.standard.bool(forKey: "pureread.speechKeepScreenOn")
+        UIApplication.shared.isIdleTimerDisabled = isPlaying && keepAwake
     }
 
     private func flushListeningSessionIfNeeded() {
@@ -212,8 +266,10 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
         stopAfterCurrentChapter = false
         segments = []
         currentSegmentIndex = 0
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         if clearCallbacks {
             onRequestNextChapter = nil
+            onRequestPreviousChapter = nil
         }
     }
 
@@ -248,7 +304,12 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
                !Task.isCancelled,
                self.generation == gen,
                self.isPlaying {
-                let nextSegments = Self.buildSpeakableSegments(from: next.body, maxChars: self.maxSegmentChars)
+                let nextSegments = Self.buildSpeakableSegments(
+                    from: next.body,
+                    maxChars: self.maxSegmentChars,
+                    bookName: self.activeBook?.name ?? self.currentBookTitle,
+                    sourceUrl: self.activeBook?.origin
+                )
                 if !nextSegments.isEmpty {
                     self.cancelAllPrefetches()
                     self.activeChapterBody = next.body
@@ -266,6 +327,68 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
             }
             if self.generation == gen {
                 self.stop()
+            }
+        }
+    }
+
+    private func handleRemoteNextTrack() {
+        let switchParagraph = UserDefaults.standard.bool(forKey: "pureread.speechHeadphoneParagraph")
+        if switchParagraph || onRequestNextChapter == nil {
+            nextSegment()
+            return
+        }
+        guard let loader = onRequestNextChapter else { return }
+        let gen = generation
+        Task { [weak self] in
+            guard let self, let next = await loader(), self.generation == gen else { return }
+            let nextSegments = Self.buildSpeakableSegments(
+                from: next.body,
+                maxChars: self.maxSegmentChars,
+                bookName: self.activeBook?.name ?? self.currentBookTitle,
+                sourceUrl: self.activeBook?.origin
+            )
+            guard !nextSegments.isEmpty else { return }
+            self.cancelAllPrefetches()
+            self.activeChapterBody = next.body
+            self.currentChapterTitle = next.title
+            if let idx = self.currentChapterIndex { self.currentChapterIndex = idx + 1 }
+            self.segments = nextSegments
+            self.currentSegmentIndex = 0
+            self.updateNowPlaying()
+            if self.isPlaying {
+                self.schedulePrefetchWindow(around: 0)
+                self.speakCurrentSegment()
+            }
+        }
+    }
+
+    private func handleRemotePreviousTrack() {
+        let switchParagraph = UserDefaults.standard.bool(forKey: "pureread.speechHeadphoneParagraph")
+        if switchParagraph || onRequestPreviousChapter == nil {
+            previousSegment()
+            return
+        }
+        guard let loader = onRequestPreviousChapter else { return }
+        let gen = generation
+        Task { [weak self] in
+            guard let self, let prev = await loader(), self.generation == gen else { return }
+            let prevSegments = Self.buildSpeakableSegments(
+                from: prev.body,
+                maxChars: self.maxSegmentChars,
+                bookName: self.activeBook?.name ?? self.currentBookTitle,
+                sourceUrl: self.activeBook?.origin
+            )
+            guard !prevSegments.isEmpty else { return }
+            self.cancelAllPrefetches()
+            self.activeChapterBody = prev.body
+            self.currentChapterTitle = prev.title
+            if let idx = self.currentChapterIndex { self.currentChapterIndex = max(0, idx - 1) }
+            self.segments = prevSegments
+            self.currentSegmentIndex = 0
+            self.updateNowPlaying()
+            if self.isPlaying {
+                self.schedulePrefetchWindow(around: 0)
+                self.speakCurrentSegment()
             }
         }
     }
@@ -298,7 +421,7 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
         }
     }
 
-    /// 试听校验（必须实际获取并解码播放音频，HTTP 200 错误 JSON/HTML 直接抛出简短原因）。
+    /// 试听校验（必须实际获取并解码播放音频，独立试听通道，不中断后台书籍朗读）。
     func audition(
         engine: PureReadTTSEngineConfig,
         apiKey: String?,
@@ -317,16 +440,35 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
         guard player.duration > 0.05 else {
             throw PureReadTTSError.nonAudioResponse("音频解码后时长异常")
         }
-        audioPlayer?.stop()
-        audioPlayer = player
+        auditionPlayer?.stop()
+        auditionPlayer = player
         player.play()
+    }
+
+    func stopAudition() {
+        auditionPlayer?.stop()
+        auditionPlayer = nil
     }
 
     // MARK: - 智能短句切分（防止超长段导致远端 TTS 超时）
 
-    static func buildSpeakableSegments(from text: String, maxChars: Int = 160) -> [PureReadDialogueSegment] {
+    static func buildSpeakableSegments(
+        from text: String,
+        maxChars: Int = 160,
+        bookName: String? = nil,
+        sourceUrl: String? = nil
+    ) -> [PureReadDialogueSegment] {
         let skipClutter = UserDefaults.standard.object(forKey: "pureread.speechSkipClutter") as? Bool ?? true
-        let pronunciationRules = PureReadPronunciationStore.load().filter(\.isEnabled)
+        let pronunciationRules = PureReadPronunciationStore.load().filter { rule in
+            guard rule.isEnabled else { return false }
+            let scope = rule.bookScope.trimmingCharacters(in: .whitespacesAndNewlines)
+            if scope.isEmpty { return true }
+            let tokens = scope.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            return tokens.contains { token in
+                (bookName?.localizedCaseInsensitiveContains(token) ?? false) ||
+                (sourceUrl?.localizedCaseInsensitiveContains(token) ?? false)
+            }
+        }
         let clutterMarkers = ["求月票", "求推荐票", "求订阅", "求打赏", "求收藏", "投月票", "投推荐票", "本章完", "未完待续"]
         let rawSegments = PureReadDialogueSplitter.split(text: text)
         var result: [PureReadDialogueSegment] = []
@@ -454,7 +596,7 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
         rate: Double,
         apiKey: String?
     ) async -> Data? {
-        for attempt in 0..<3 {
+        for attempt in 0..<2 {
             if Task.isCancelled { return nil }
             do {
                 return try await service.synthesize(
@@ -465,11 +607,10 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
                     apiKey: apiKey
                 )
             } catch {
-                if attempt < 2 {
-                    let delayNs = UInt64((attempt == 0 ? 0.35 : 0.9) * 1_000_000_000)
-                    try? await Task.sleep(nanoseconds: delayNs)
+                if attempt == 0 {
+                    try? await Task.sleep(nanoseconds: 450_000_000)
                 } else {
-                    PureReadDiagnostics.shared.record(.warning, category: "TTS", message: "单段在线合成重试 3 次失败，已自动降级：\(error.localizedDescription)")
+                    PureReadDiagnostics.shared.record(.warning, category: "TTS", message: "单段在线合成重试失败，已自动降级系统语音：\(error.localizedDescription)")
                 }
             }
         }
@@ -666,9 +807,10 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
                     self.wasPlayingBeforeInterruption = self.isPlaying
                     if self.isPlaying { self.pause() }
                 case .ended:
-                    if self.wasPlayingBeforeInterruption && options.contains(.shouldResume) {
-                        self.wasPlayingBeforeInterruption = false
-                        self.togglePlayPause()
+                    let shouldResume = self.wasPlayingBeforeInterruption && options.contains(.shouldResume)
+                    self.wasPlayingBeforeInterruption = false
+                    if shouldResume {
+                        self.resume()
                     }
                 @unknown default:
                     break
@@ -721,14 +863,18 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
     }
 
     private func updateNowPlaying() {
+        guard !segments.isEmpty else {
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            return
+        }
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: currentChapterTitle.isEmpty ? "纯阅听书" : currentChapterTitle,
             MPMediaItemPropertyArtist: currentBookTitle.isEmpty ? "PureRead" : currentBookTitle,
-            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? speechRate : 0.0
+            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0
         ]
-        if !segments.isEmpty {
-            info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = Double(currentSegmentIndex)
-            info[MPMediaItemPropertyPlaybackDuration] = Double(segments.count)
+        if let player = audioPlayer, player.duration > 0 {
+            info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = player.currentTime
+            info[MPMediaItemPropertyPlaybackDuration] = player.duration
         }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }
@@ -736,7 +882,7 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
     private func configureRemoteCommands() {
         let center = MPRemoteCommandCenter.shared()
         center.playCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.togglePlayPause() }
+            Task { @MainActor in self?.resume() }
             return .success
         }
         center.pauseCommand.addTarget { [weak self] _ in
@@ -748,11 +894,11 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
             return .success
         }
         center.nextTrackCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.nextSegment() }
+            Task { @MainActor in self?.handleRemoteNextTrack() }
             return .success
         }
         center.previousTrackCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.previousSegment() }
+            Task { @MainActor in self?.handleRemotePreviousTrack() }
             return .success
         }
     }

@@ -44,11 +44,14 @@ struct PureReadRootView: View {
     @EnvironmentObject private var container: PureReadAppContainer
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @AppStorage("pureread.defaultLaunchTab") private var defaultLaunchTab: Int = 0
+    @AppStorage("pureread.restoreLastReadingOnLaunch") private var restoreLastReadingOnLaunch: Bool = false
 
     @State private var selectedTab: PureReadTab = .bookshelf
     @State private var sidebarSelection: PureReadSidebarDestination? = .bookshelf
     @State private var showMiniPlayerSheet = false
     @State private var didApplyLaunchTab = false
+    @State private var didCheckRestoreLastReading = false
+    @State private var restoredReadingBook: PureReadBook? = nil
 
     var body: some View {
         ZStack(alignment: .bottom) {
@@ -84,6 +87,20 @@ struct PureReadRootView: View {
                 selectedTab = .bookshelf
                 sidebarSelection = .bookshelf
             }
+            attemptRestoreLastReadingIfNeeded()
+        }
+        .onChange(of: container.books.count) { _ in
+            attemptRestoreLastReadingIfNeeded()
+        }
+        .fullScreenCover(item: $restoredReadingBook) { book in
+            switch book.kind {
+            case .localPDF:
+                PureReadPDFReaderView(book: book).environmentObject(container)
+            case .localComic:
+                PureReadComicReaderView(book: book).environmentObject(container)
+            default:
+                PureReadReaderView(book: book, usesNavigationPush: false).environmentObject(container)
+            }
         }
         .fullScreenCover(isPresented: $showMiniPlayerSheet) {
             let book = container.audioController.activeBook ?? PureReadBook(
@@ -97,6 +114,17 @@ struct PureReadRootView: View {
                 chapterBody: container.audioController.activeChapterBody
             )
             .environmentObject(container)
+        }
+    }
+
+    private func attemptRestoreLastReadingIfNeeded() {
+        guard restoreLastReadingOnLaunch, !didCheckRestoreLastReading, !container.books.isEmpty else { return }
+        didCheckRestoreLastReading = true
+        if let recent = container.books
+            .filter({ $0.lastReadAt != nil })
+            .sorted(by: { ($0.lastReadAt ?? .distantPast) > ($1.lastReadAt ?? .distantPast) })
+            .first {
+            restoredReadingBook = recent
         }
     }
 

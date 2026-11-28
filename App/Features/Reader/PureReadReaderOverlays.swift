@@ -469,6 +469,9 @@ struct PureReadReaderFloatingAudioCapsule: View {
                 .offset(x: horizontalFollow, y: clampedVertical)
                 .animation(.spring(response: 0.30, dampingFraction: 0.85), value: liftForBottomChrome)
                 .animation(.spring(response: 0.30, dampingFraction: 0.85), value: isViewingDifferentPosition)
+                .onChange(of: geo.size.height) { _ in
+                    verticalOffset = min(0, max(maxUp, verticalOffset))
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
             .coordinateSpace(name: "readerAudioCapsuleSpace")
@@ -539,7 +542,13 @@ struct PureReadReaderFloatingAudioCapsule: View {
 
             // 定时关闭倒计时区（无定时则保留 6pt 紧凑呼吸占位，均可点进沉浸听书）
             Button(action: onExpandFullScreen) {
-                if let mins = audio.sleepMinutesRemaining {
+                if audio.stopAfterCurrentChapter {
+                    Text("本章末")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(inkColor.opacity(0.68))
+                        .padding(.horizontal, 8)
+                        .frame(height: 44)
+                } else if let mins = audio.sleepMinutesRemaining {
                     Text("\(mins)分")
                         .font(.system(size: 13, weight: .medium).monospacedDigit())
                         .foregroundStyle(inkColor.opacity(0.68))

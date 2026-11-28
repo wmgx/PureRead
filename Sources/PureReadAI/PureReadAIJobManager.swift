@@ -161,8 +161,13 @@ public actor PureReadAIJobManager {
             }
 
             if batchChapters.isEmpty {
-                await markBatchDone(bookUrl: bookUrl, indices: batch, parsed: nil)
-                continue
+                guard var failedEntry = jobs[bookUrl] else { return }
+                failedEntry.task = nil
+                failedEntry.snapshot.state = .failed
+                failedEntry.snapshot.lastError = "未能读取第 \(batch.first! + 1)~\(batch.last! + 1) 章正文，请检查缓存或网络后重试"
+                jobs[bookUrl] = failedEntry
+                emitSnapshot(failedEntry.snapshot)
+                return
             }
 
             #if canImport(UIKit)
@@ -182,9 +187,11 @@ public actor PureReadAIJobManager {
                     system: Self.extractionSystemPrompt,
                     user: promptUser,
                     taskKind: "后台全书增量分析",
-                    useFastModel: true
+                    useFastModel: true,
+                    feature: .characterCard,
+                    isBackground: true
                 )
-                let parsed = Self.parseExtractionJSON(rawJSON, chapterIndices: batch)
+                let parsed = try Self.parseExtractionJSONStrict(rawJSON, chapterIndices: batch)
                 await markBatchDone(bookUrl: bookUrl, indices: batch, parsed: parsed)
             } catch is CancellationError {
                 return
@@ -272,7 +279,9 @@ public actor PureReadAIJobManager {
                 system: "你是严谨的中文阅读伴读助手，擅长基于已读章节摘要汇总条理清晰、无剧透的全程前情回顾。直接输出正文，不要寒暄。",
                 user: userPrompt,
                 taskKind: "全书已读回顾汇总",
-                useFastModel: false
+                useFastModel: false,
+                feature: .recap,
+                isBackground: true
             ).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !recap.isEmpty else { return }
             wiki = await aiService.loadWiki(bookUrl: bookUrl)
@@ -283,7 +292,11 @@ public actor PureReadAIJobManager {
             await aiService.saveWiki(wiki)
             emitWiki(wiki)
         } catch {
-            // 总览汇总失败不影响已保存的人物图鉴与分章摘要，用户可在回顾页重试
+            if var entry = jobs[bookUrl] {
+                entry.snapshot.lastError = "总览回顾汇总失败（章节与图鉴已保存）：\(error.localizedDescription)"
+                jobs[bookUrl] = entry
+                emitSnapshot(entry.snapshot)
+            }
         }
     }
 
@@ -325,6 +338,23 @@ public actor PureReadAIJobManager {
             "### [chapterIndex=\(ch.index)] \(ch.title)\n\(ch.excerpt)"
         }.joined(separator: "\n\n")
         return "书籍：《\(bookTitle)》\n请提取以下章节的核心摘要与出场主要人物（最多 8 位重要人物）：\n\n\(body)"
+    }
+
+    public nonisolated static func parseExtractionJSONStrict(_ raw: String, chapterIndices: [Int]) throws -> BatchExtractionPayload {
+        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let start = cleaned.firstIndex(of: "{"), let end = cleaned.lastIndex(of: "}") {
+            cleaned = String(cleaned[start...end])
+        }
+        guard let data = cleaned.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw PureReadAIError.invalidResponse
+        }
+        let hasDigestsKey = obj["digests"] is [[String: Any]]
+        let hasCharsKey = obj["characters"] is [[String: Any]]
+        guard hasDigestsKey || hasCharsKey else {
+            throw PureReadAIError.invalidResponse
+        }
+        return parseExtractionJSON(raw, chapterIndices: chapterIndices)
     }
 
     public nonisolated static func parseExtractionJSON(_ raw: String, chapterIndices: [Int]) -> BatchExtractionPayload {

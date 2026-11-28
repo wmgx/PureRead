@@ -240,8 +240,8 @@ struct ReadingNavigationStack<Content: View>: View {
 enum PureReadEdgeBackSettings {
     static let enabledKey = "pureread.edgeBackEnabled"
     static let bothSidesKey = "pureread.edgeBackBothSides"
-    /// 保留兼容字段（左右双侧阻尼返回现全应用统一可用）。
-    @MainActor static var suppressRightEdgeBack: Bool = false
+    /// 当阅读器内有菜单/抽屉/设置/选区浮层展开时临时抑制导航栈全局边缘返回，避免拖动滑块误退回书架。
+    @MainActor static var suppressGlobalEdgeBack: Bool = false
 
     static var isEnabled: Bool {
         UserDefaults.standard.object(forKey: enabledKey) as? Bool ?? true
@@ -437,10 +437,10 @@ private struct PureReadInteractivePopEnabler: UIViewControllerRepresentable {
             guard let nav = navController, let hostView = nav.view, nav.viewControllers.count > 1 else { return false }
             let dampedEnabled = PureReadEdgeBackSettings.isEnabled
             if gestureRecognizer === nav.interactivePopGestureRecognizer {
-                return !dampedEnabled
+                return !dampedEnabled && !PureReadEdgeBackSettings.suppressGlobalEdgeBack
             }
             if let pan = gestureRecognizer as? UIPanGestureRecognizer, pan === edgePanGesture {
-                guard dampedEnabled else { return false }
+                guard dampedEnabled && !PureReadEdgeBackSettings.suppressGlobalEdgeBack else { return false }
                 let loc = pan.location(in: hostView)
                 let vel = pan.velocity(in: hostView)
                 guard abs(vel.x) > abs(vel.y) * 1.15 else { return false }
@@ -463,8 +463,8 @@ private struct PureReadInteractivePopEnabler: UIViewControllerRepresentable {
             _ gestureRecognizer: UIGestureRecognizer,
             shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
         ) -> Bool {
-            // 仅当起手位于左右 28pt 边缘热区时，阻尼返回优先于页面内滚动与翻页拖动
-            guard let pan = gestureRecognizer as? UIPanGestureRecognizer,
+            guard !PureReadEdgeBackSettings.suppressGlobalEdgeBack,
+                  let pan = gestureRecognizer as? UIPanGestureRecognizer,
                   pan === edgePanGesture,
                   let hostView = navController?.view,
                   otherGestureRecognizer is UIPanGestureRecognizer,
@@ -628,9 +628,10 @@ struct PureReadDampedEdgeBackOverlay: UIViewRepresentable {
     }
 
     final class PassThroughEdgeView: UIView {
+        var isOverlayEnabled: Bool = true
         var allowRightEdge: Bool = true
         override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
-            guard PureReadEdgeBackSettings.isEnabled else { return nil }
+            guard isOverlayEnabled && PureReadEdgeBackSettings.isEnabled else { return nil }
             let edgeWidth: CGFloat = 28
             if point.x <= edgeWidth { return self }
             if allowRightEdge && PureReadEdgeBackSettings.allowBothSides && point.x >= bounds.width - edgeWidth {
@@ -645,6 +646,7 @@ struct PureReadDampedEdgeBackOverlay: UIViewRepresentable {
     func makeUIView(context: Context) -> PassThroughEdgeView {
         let view = PassThroughEdgeView()
         view.backgroundColor = .clear
+        view.isOverlayEnabled = enabled
         view.allowRightEdge = allowRightEdge
         let bubble = PureReadEdgeBackBubbleView()
         view.addSubview(bubble)
@@ -659,6 +661,7 @@ struct PureReadDampedEdgeBackOverlay: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: PassThroughEdgeView, context: Context) {
+        uiView.isOverlayEnabled = enabled
         uiView.allowRightEdge = allowRightEdge
         context.coordinator.enabled = enabled
         context.coordinator.allowRightEdge = allowRightEdge

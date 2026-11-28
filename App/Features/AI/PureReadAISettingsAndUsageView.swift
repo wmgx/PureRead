@@ -17,9 +17,6 @@ struct PureReadAISettingsAndUsageView: View {
 
     // 阅读联动偏好
     @AppStorage("pureread.aiShowFloatingOrb") private var showFloatingOrb = true
-    @AppStorage("pureread.aiInlineEntityTap") private var inlineEntityTap = true
-    @AppStorage("pureread.aiSilentAutoUpdate") private var silentAutoUpdate = false
-    @AppStorage("pureread.aiSilentUpdateInterval") private var silentUpdateInterval = 5
 
     private var totalTokens: Int {
         PureReadAIService.summarize(records: records).totalTokens
@@ -167,7 +164,7 @@ struct PureReadAISettingsAndUsageView: View {
             if let testStatus {
                 Text(testStatus)
                     .font(.caption)
-                    .foregroundStyle(ReadingTheme.secondaryInk)
+                    .foregroundStyle(testStatus.hasPrefix("连接正常") ? Color.green : Color.red)
             }
         } header: {
             Text("接口").textCase(nil)
@@ -179,8 +176,9 @@ struct PureReadAISettingsAndUsageView: View {
     // MARK: - 2. 按功能（5 项独立模型与思考深度覆盖）
 
     private var perFeatureSection: some View {
-        Section {
-            ForEach(PureReadAIFeatureKind.allCases) { feature in
+        let activeFeatures = PureReadAIFeatureKind.allCases.filter { $0 != .dialogue }
+        return Section {
+            ForEach(activeFeatures) { feature in
                 NavigationLink {
                     PureReadAIFeatureOverrideView(
                         feature: feature,
@@ -222,21 +220,10 @@ struct PureReadAISettingsAndUsageView: View {
         Section {
             Toggle("呼出菜单时显示 AI 悬浮球", isOn: $showFloatingOrb)
                 .tint(ReadingTheme.toggleTint)
-            Toggle("正文中点击人名与设定词查看卡片", isOn: $inlineEntityTap)
-                .tint(ReadingTheme.toggleTint)
-            Toggle("阅读时自动更新人物与设定", isOn: $silentAutoUpdate)
-                .tint(ReadingTheme.toggleTint)
-            if silentAutoUpdate {
-                Picker("更新频率", selection: $silentUpdateInterval) {
-                    Text("每 3 章").tag(3)
-                    Text("每 5 章").tag(5)
-                    Text("每 10 章").tag(10)
-                }
-            }
         } header: {
             Text("阅读联动").textCase(nil)
         } footer: {
-            Text("阅读时按章节间隔自动更新人物档案，不涉及私密书架。")
+            Text("阅读界面呼出菜单时显示快捷 AI 入口，正常阅读时自动隐退。")
         }
     }
 
@@ -416,7 +403,7 @@ struct PureReadAIFeatureOverrideView: View {
                     if let testMessage {
                         Text(testMessage)
                             .font(.caption)
-                            .foregroundStyle(ReadingTheme.secondaryInk)
+                            .foregroundStyle(testMessage.hasPrefix("连接正常") ? Color.green : Color.red)
                     }
                 }
             }
@@ -492,8 +479,12 @@ struct PureReadAIUsageAndBudgetView: View {
         }
     }
 
+    private var monthSummary: PureReadAIUsageSummary {
+        PureReadAIService.summarize(records: monthRecords)
+    }
+
     private var monthTokens: Int {
-        monthRecords.reduce(0) { $0 + $1.totalTokens }
+        monthSummary.totalTokens
     }
 
     private var estimatedCostYuan: Double? {
@@ -555,11 +546,11 @@ struct PureReadAIUsageAndBudgetView: View {
                     }
 
                     HStack(spacing: 12) {
-                        Text("请求 \(summary.totalRequests) 次")
+                        Text("本月请求 \(monthSummary.totalRequests) 次")
                         Text("·")
-                        Text("输入 \(formatTokens(summary.totalPromptTokens))")
+                        Text("输入 \(formatTokens(monthSummary.totalPromptTokens))")
                         Text("·")
-                        Text("输出 \(formatTokens(summary.totalCompletionTokens))")
+                        Text("输出 \(formatTokens(monthSummary.totalCompletionTokens))")
                     }
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.white.opacity(0.72))
@@ -604,7 +595,7 @@ struct PureReadAIUsageAndBudgetView: View {
                     Text("500k").tag(500_000)
                 }
                 if dailyLimit > 0 || monthlyLimit > 0 {
-                    Picker("后台任务停跑阈值", selection: $bgStopPercent) {
+                    Picker("后台分析限额比例", selection: $bgStopPercent) {
                         Text("70%").tag(70)
                         Text("80%").tag(80)
                         Text("90%").tag(90)
@@ -626,9 +617,9 @@ struct PureReadAIUsageAndBudgetView: View {
                         .frame(width: 60)
                 }
             } header: {
-                Text("Token 预算与熔断").textCase(nil)
+                Text("用量限额").textCase(nil)
             } footer: {
-                Text("达到后台停跑阈值时自动暂停静默与批量全书扫描，保留额度给手动提问。")
+                Text("达到后台限额比例时自动暂停批量章节分析，保留剩余额度给手动提问。")
             }
 
             if !byModelStats.isEmpty {

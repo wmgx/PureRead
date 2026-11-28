@@ -1,3 +1,4 @@
+import LocalAuthentication
 import SwiftUI
 import UniformTypeIdentifiers
 import PureReadModels
@@ -37,6 +38,7 @@ struct PureReadBookshelfView: View {
     @AppStorage("pureread.bookshelfGrid") private var isGrid = true
     @AppStorage("pureread.bookshelfLayout") private var layoutRaw = LayoutStyle.grid3.rawValue
     @AppStorage("pureread.bookshelfSort") private var sortModeRaw = SortMode.recentRead.rawValue
+    @AppStorage("pureread.autoRefreshShelfOnLaunch") private var autoRefreshShelfOnLaunch = false
 
     @State private var filter: Filter = .all
     @State private var activeGroupID: Int64? = nil
@@ -51,6 +53,9 @@ struct PureReadBookshelfView: View {
     @State private var showGroupManager = false
     @State private var showPrivateShelf = false
     @State private var showBatchGroupSheet = false
+    @State private var showBatchDeleteConfirm = false
+    @State private var pendingDeleteBook: PureReadBook? = nil
+    @State private var didAutoRefreshOnLaunch = false
     @State private var activeBook: PureReadBook?
     @State private var detailBook: PureReadBook?
     @State private var pendingReaderBook: PureReadBook?
@@ -209,7 +214,7 @@ struct PureReadBookshelfView: View {
                                         }
 
                                         Button {
-                                            showPrivateShelf = true
+                                            Task { await authenticateAndOpenPrivateShelf() }
                                         } label: {
                                             Label(
                                                 container.privateBooks.isEmpty ? "私密书架" : "私密书架（\(container.privateBooks.count)）",
@@ -286,6 +291,40 @@ struct PureReadBookshelfView: View {
             }
             .background(ReadingTheme.canvas.ignoresSafeArea())
             .readingHideNavBar(when: horizontalSizeClass != .regular)
+            .task {
+                guard autoRefreshShelfOnLaunch, !didAutoRefreshOnLaunch, !container.books.isEmpty else { return }
+                didAutoRefreshOnLaunch = true
+                _ = await container.checkBookUpdates()
+            }
+            .confirmationDialog("移出书架", isPresented: Binding(
+                get: { pendingDeleteBook != nil },
+                set: { if !$0 { pendingDeleteBook = nil } }
+            ), titleVisibility: .visible) {
+                if let target = pendingDeleteBook {
+                    Button("删除《\(target.name)》", role: .destructive) {
+                        pendingDeleteBook = nil
+                        Task { await container.deleteBook(target) }
+                    }
+                }
+                Button("取消", role: .cancel) { pendingDeleteBook = nil }
+            } message: {
+                if let target = pendingDeleteBook {
+                    Text("将从书架移除《\(target.name)》及其本地缓存记录。")
+                }
+            }
+            .confirmationDialog("批量删除书籍", isPresented: $showBatchDeleteConfirm, titleVisibility: .visible) {
+                Button("删除所选 \(selectedURLs.count) 本书籍", role: .destructive) {
+                    let targets = container.books.filter { selectedURLs.contains($0.bookUrl) }
+                    Task {
+                        for b in targets { await container.deleteBook(b) }
+                        isSelecting = false
+                        selectedURLs.removeAll()
+                    }
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("将从书架移除所选书籍及其本地缓存记录，删除后不可恢复。")
+            }
             .onChange(of: layoutRaw) { newVal in
                 if let style = LayoutStyle(rawValue: newVal) {
                     isGrid = style.isGrid
@@ -505,7 +544,8 @@ struct PureReadBookshelfView: View {
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(ReadingTheme.secondaryInk)
                         Spacer()
-                        Text("继续阅读")
+                        let isFreshUnread = book.lastReadAt == nil && book.currentChapterIndex == 0 && book.status != .finished
+                        Text(isFreshUnread ? "开始阅读" : "继续阅读")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(ReadingTheme.canvas)
                             .padding(.horizontal, 12)
@@ -843,12 +883,7 @@ struct PureReadBookshelfView: View {
                 .disabled(selectedURLs.isEmpty)
 
                 Button(role: .destructive) {
-                    let targets = container.books.filter { selectedURLs.contains($0.bookUrl) }
-                    Task {
-                        for b in targets { await container.deleteBook(b) }
-                        isSelecting = false
-                        selectedURLs.removeAll()
-                    }
+                    showBatchDeleteConfirm = true
                 } label: {
                     Label("删除", systemImage: "trash").font(.subheadline)
                 }
@@ -977,16 +1012,30 @@ struct PureReadBookshelfView: View {
         }
         Divider()
         Button(role: .destructive) {
-            Task { await container.deleteBook(book) }
+            pendingDeleteBook = book
         } label: {
             Label("删除", systemImage: "trash")
         }
     }
 
+    private func authenticateAndOpenPrivateShelf() async {
+        let context = LAContext()
+        var error: NSError?
+        if context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error) {
+            let passed = (try? await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "验证身份以访问私密书架")) ?? false
+            if passed {
+                showPrivateShelf = true
+            }
+        } else {
+            showPrivateShelf = true
+        }
+    }
+
     private func progressBar(for book: PureReadBook) -> some View {
-        let ratio: Double = book.totalChapters > 0
-            ? min(1, max(0, Double(book.currentChapterIndex + 1) / Double(book.totalChapters)))
-            : 0
+        let isUnreadFresh = book.lastReadAt == nil && book.currentChapterIndex == 0 && book.status != .finished
+        let ratio: Double = (isUnreadFresh || book.totalChapters <= 0)
+            ? 0
+            : min(1, max(0, Double(book.currentChapterIndex + 1) / Double(book.totalChapters)))
         return GeometryReader { geo in
             ZStack(alignment: .leading) {
                 Capsule().fill(ReadingTheme.separator.opacity(0.65))
@@ -999,6 +1048,9 @@ struct PureReadBookshelfView: View {
 
     private func percentageProgressLabel(for book: PureReadBook) -> String {
         if book.status == .finished { return "已读完" }
+        if book.lastReadAt == nil && book.currentChapterIndex == 0 {
+            return "尚未阅读"
+        }
         if book.totalChapters > 0 {
             let pct = Int((Double(book.currentChapterIndex + 1) / Double(book.totalChapters) * 100).rounded())
             return "已读 \(min(100, max(1, pct)))%"
@@ -1008,6 +1060,9 @@ struct PureReadBookshelfView: View {
     }
 
     private func chapterProgressLabel(for book: PureReadBook) -> String {
+        if book.lastReadAt == nil && book.currentChapterIndex == 0 && book.status != .finished {
+            return "尚未阅读"
+        }
         if let title = book.currentChapterTitle, !title.isEmpty {
             return title
         }
@@ -1094,6 +1149,7 @@ struct PureReadPrivateBookshelfSheet: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var container: PureReadAppContainer
     let onOpenBook: (PureReadBook) -> Void
+    @State private var pendingDeleteBook: PureReadBook? = nil
 
     var body: some View {
         ReadingNavigationStack {
@@ -1149,7 +1205,7 @@ struct PureReadPrivateBookshelfSheet: View {
                             }
                             .swipeActions(edge: .trailing) {
                                 Button(role: .destructive) {
-                                    Task { await container.deleteBook(book) }
+                                    pendingDeleteBook = book
                                 } label: {
                                     Label("删除", systemImage: "trash")
                                 }
@@ -1165,6 +1221,18 @@ struct PureReadPrivateBookshelfSheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") { dismiss() }
                 }
+            }
+            .confirmationDialog("移出私密书架", isPresented: Binding(
+                get: { pendingDeleteBook != nil },
+                set: { if !$0 { pendingDeleteBook = nil } }
+            ), titleVisibility: .visible) {
+                if let target = pendingDeleteBook {
+                    Button("删除《\(target.name)》", role: .destructive) {
+                        pendingDeleteBook = nil
+                        Task { await container.deleteBook(target) }
+                    }
+                }
+                Button("取消", role: .cancel) { pendingDeleteBook = nil }
             }
         }
     }

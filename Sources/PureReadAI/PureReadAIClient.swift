@@ -234,10 +234,17 @@ public enum PureReadAIError: Error, LocalizedError, Sendable {
 
     public var errorDescription: String? {
         switch self {
-        case .missingAPIKey: return "请先在「我的 → AI 伴读设置」填写 API Key"
-        case .invalidEndpoint: return "AI 接口地址无效"
-        case .httpError(let code, let msg): return "AI 接口返回 HTTP \(code)：\(msg)"
-        case .invalidResponse: return "AI 返回内容解析失败"
+        case .missingAPIKey: return "请先在「我的 → AI」填写 API Key"
+        case .invalidEndpoint: return "AI 接口地址无效，请检查是否填写完整"
+        case .httpError(let code, let msg):
+            switch code {
+            case 401: return "API Key 无效或已过期（HTTP 401），请检查密钥配置"
+            case 402: return "账户余额不足（HTTP 402），请检查服务商额度"
+            case 404: return "接口路径或模型名称不存在（HTTP 404）：\(msg)"
+            case 429: return "请求过于频繁或额度已满（HTTP 429），请稍后再试"
+            default: return "AI 服务响应异常（HTTP \(code)）：\(msg)"
+            }
+        case .invalidResponse: return "AI 返回内容格式异常，请稍后重试"
         case .budgetExceeded(let reason): return reason
         }
     }
@@ -401,18 +408,27 @@ public actor PureReadAIService {
         return (system, parts.joined(separator: "\n\n"))
     }
 
-    /// 检查本地设置的每日/每月 Token 预算熔断上限。
-    private func enforceTokenBudgetIfNeeded() async throws {
+    /// 检查本地设置的每日/每月/单批 Token 预算上限（后台任务额外受停跑阈值约束）。
+    private func enforceTokenBudgetIfNeeded(isBackground: Bool = false, estimatedBatchTokens: Int = 0) async throws {
         let dailyLimit = UserDefaults.standard.integer(forKey: "pureread.aiDailyTokenLimit")
         let monthlyLimit = UserDefaults.standard.integer(forKey: "pureread.aiMonthlyTokenLimit")
+        let batchLimit = UserDefaults.standard.integer(forKey: "pureread.aiBatchTokenLimit")
+        let bgPercentRaw = UserDefaults.standard.integer(forKey: "pureread.aiBgStopPercent")
+        let bgStopRatio = Double(bgPercentRaw > 0 ? min(100, bgPercentRaw) : 80) / 100.0
+
+        if isBackground && batchLimit > 0 && estimatedBatchTokens > batchLimit {
+            throw PureReadAIError.budgetExceeded("单次批量请求估算用量（\(estimatedBatchTokens)）超出单批限额（\(batchLimit)），可在「AI → 用量统计」中调整。")
+        }
         guard dailyLimit > 0 || monthlyLimit > 0 else { return }
         let records = await loadUsageRecords()
         let cal = Calendar.current
         let now = Date()
         if dailyLimit > 0 {
             let todayTotal = records.filter { cal.isDateInToday($0.timestamp) }.reduce(0) { $0 + $1.totalTokens }
-            if todayTotal >= dailyLimit {
-                throw PureReadAIError.budgetExceeded("已达到今日 AI Token 预算上限（\(todayTotal)/\(dailyLimit)），可在「AI → 用量统计」中调整。")
+            let effectiveDaily = isBackground ? Int(Double(dailyLimit) * bgStopRatio) : dailyLimit
+            if todayTotal >= effectiveDaily {
+                let label = isBackground ? "今日后台分析限额" : "今日 AI 用量上限"
+                throw PureReadAIError.budgetExceeded("已达到\(label)（\(todayTotal)/\(effectiveDaily)），可在「AI → 用量统计」中调整。")
             }
         }
         if monthlyLimit > 0 {
@@ -420,13 +436,15 @@ public actor PureReadAIService {
                 cal.component(.year, from: $0.timestamp) == cal.component(.year, from: now)
                     && cal.component(.month, from: $0.timestamp) == cal.component(.month, from: now)
             }.reduce(0) { $0 + $1.totalTokens }
-            if monthTotal >= monthlyLimit {
-                throw PureReadAIError.budgetExceeded("已达到本月 AI Token 预算上限（\(monthTotal)/\(monthlyLimit)），可在「AI → 用量统计」中调整。")
+            let effectiveMonthly = isBackground ? Int(Double(monthlyLimit) * bgStopRatio) : monthlyLimit
+            if monthTotal >= effectiveMonthly {
+                let label = isBackground ? "本月后台分析限额" : "本月 AI 用量上限"
+                throw PureReadAIError.budgetExceeded("已达到\(label)（\(monthTotal)/\(effectiveMonthly)），可在「AI → 用量统计」中调整。")
             }
         }
     }
 
-    // MARK: - 真 SSE 流式输出（首字秒现 + 随时取消）
+    // MARK: - 真 SSE 流式输出（首字秒现 + 随时取消 + 多轮上下文 + reasoning_content 兼容）
 
     public func streamRequest(
         bookTitle: String,
@@ -437,13 +455,14 @@ public actor PureReadAIService {
         userQuestion: String? = nil,
         ragSnippets: [String] = [],
         webCitations: [PureReadWebCitation] = [],
+        history: [PureReadAIMessage] = [],
         useFastModel: Bool = false,
         feature: PureReadAIFeatureKind? = nil
     ) async throws -> AsyncThrowingStream<String, Error> {
         let cfg = await loadConfig()
         let key = await loadAPIKey()
         guard !key.isEmpty else { throw PureReadAIError.missingAPIKey }
-        try await enforceTokenBudgetIfNeeded()
+        try await enforceTokenBudgetIfNeeded(isBackground: false)
 
         let url = try resolveCompletionsURL(baseURL: cfg.baseURL)
         let resolvedFeature: PureReadAIFeatureKind = feature ?? {
@@ -481,14 +500,21 @@ public actor PureReadAIService {
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
 
+        var apiMessages: [[String: String]] = [
+            ["role": "system", "content": prompts.system]
+        ]
+        for msg in history.suffix(8) {
+            let clean = msg.content.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty, msg.role == "user" || msg.role == "assistant" else { continue }
+            apiMessages.append(["role": msg.role, "content": String(clean.prefix(1200))])
+        }
+        apiMessages.append(["role": "user", "content": prompts.user])
+
         var payload: [String: Any] = [
             "model": activeModel,
             "temperature": cfg.temperature,
             "stream": true,
-            "messages": [
-                ["role": "system", "content": prompts.system],
-                ["role": "user", "content": prompts.user]
-            ]
+            "messages": apiMessages
         ]
         if !effort.isEmpty {
             payload["reasoning_effort"] = effort
@@ -503,6 +529,7 @@ public actor PureReadAIService {
         return AsyncThrowingStream<String, Error> { continuation in
             let runner = Task {
                 var emittedChars = 0
+                var inReasoningBlock = false
                 do {
                     let (bytes, response) = try await session.bytes(for: req)
                     guard let http = response as? HTTPURLResponse else {
@@ -531,10 +558,26 @@ public actor PureReadAIService {
                         let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !trimmed.isEmpty else { continue }
                         if trimmed == "data: [DONE]" || trimmed == "[DONE]" { break }
-                        if let delta = Self.extractSSEDelta(from: trimmed), !delta.isEmpty {
-                            emittedChars += delta.count
-                            continuation.yield(delta)
+                        let parts = Self.extractSSEDeltaParts(from: trimmed)
+                        if let reasoning = parts.reasoning, !reasoning.isEmpty {
+                            if !inReasoningBlock {
+                                inReasoningBlock = true
+                                continuation.yield("<think>")
+                            }
+                            emittedChars += reasoning.count
+                            continuation.yield(reasoning)
                         }
+                        if let content = parts.content, !content.isEmpty {
+                            if inReasoningBlock {
+                                inReasoningBlock = false
+                                continuation.yield("</think>")
+                            }
+                            emittedChars += content.count
+                            continuation.yield(content)
+                        }
+                    }
+                    if inReasoningBlock {
+                        continuation.yield("</think>")
                     }
 
                     await self.recordUsage(PureReadAIUsageRecord(
@@ -558,18 +601,29 @@ public actor PureReadAIService {
         }
     }
 
-    public nonisolated static func extractSSEDelta(from line: String) -> String? {
+    public nonisolated static func extractSSEDeltaParts(from line: String) -> (reasoning: String?, content: String?) {
         let jsonStr = line.hasPrefix("data:") ? String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces) : line
         guard let data = jsonStr.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let choices = obj["choices"] as? [[String: Any]],
-              let first = choices.first else { return nil }
-        if let delta = first["delta"] as? [String: Any], let content = delta["content"] as? String {
-            return content
+              let first = choices.first else { return (nil, nil) }
+        if let delta = first["delta"] as? [String: Any] {
+            let reasoning = (delta["reasoning_content"] as? String) ?? (delta["reasoning"] as? String)
+            let content = delta["content"] as? String
+            return (reasoning, content)
         }
-        if let message = first["message"] as? [String: Any], let content = message["content"] as? String {
-            return content
+        if let message = first["message"] as? [String: Any] {
+            let reasoning = (message["reasoning_content"] as? String) ?? (message["reasoning"] as? String)
+            let content = message["content"] as? String
+            return (reasoning, content)
         }
+        return (nil, nil)
+    }
+
+    public nonisolated static func extractSSEDelta(from line: String) -> String? {
+        let parts = extractSSEDeltaParts(from: line)
+        if let content = parts.content, !content.isEmpty { return content }
+        if let reasoning = parts.reasoning, !reasoning.isEmpty { return reasoning }
         return nil
     }
 
@@ -604,11 +658,14 @@ public actor PureReadAIService {
         user: String,
         taskKind: String,
         useFastModel: Bool = true,
-        feature: PureReadAIFeatureKind? = nil
+        feature: PureReadAIFeatureKind? = nil,
+        isBackground: Bool = false
     ) async throws -> String {
         let cfg = await loadConfig()
         let key = await loadAPIKey()
         guard !key.isEmpty else { throw PureReadAIError.missingAPIKey }
+        let estTokens = max(1, (system.count + user.count) / 2)
+        try await enforceTokenBudgetIfNeeded(isBackground: isBackground, estimatedBatchTokens: estTokens)
 
         let url = try resolveCompletionsURL(baseURL: cfg.baseURL)
         let activeModel: String

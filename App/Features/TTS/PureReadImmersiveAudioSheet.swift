@@ -19,6 +19,7 @@ struct PureReadImmersiveAudioSheet: View {
 
     @State private var showAmbientSheet = false
     @State private var showTTSSettings = false
+    @State private var showVoicePicker = false
     @State private var showSpeedSheet = false
     @State private var showTimerSheet = false
     @State private var followActiveSentence = true
@@ -70,6 +71,16 @@ struct PureReadImmersiveAudioSheet: View {
                     }
             }
         }
+        .sheet(isPresented: $showVoicePicker) {
+            ReadingNavigationStack {
+                PureReadVoiceSelectionView()
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("完成") { showVoicePicker = false }
+                        }
+                    }
+            }
+        }
         .confirmationDialog("选择朗读倍速", isPresented: $showSpeedSheet, titleVisibility: .visible) {
             ForEach([0.8, 1.0, 1.2, 1.4, 1.6, 1.8, 2.0], id: \.self) { rate in
                 Button(String(format: "%.1f×", rate)) { audio.speechRate = rate }
@@ -97,6 +108,9 @@ struct PureReadImmersiveAudioSheet: View {
         .onAppear {
             if let onRequestNextChapter {
                 audio.onRequestNextChapter = onRequestNextChapter
+            }
+            if let onRequestPreviousChapter {
+                audio.onRequestPreviousChapter = onRequestPreviousChapter
             }
         }
     }
@@ -244,6 +258,14 @@ struct PureReadImmersiveAudioSheet: View {
                         }
                     }
                 }
+                .onAppear {
+                    let target = audio.segments.isEmpty ? 0 : audio.currentSegmentIndex
+                    if target > 0 {
+                        DispatchQueue.main.async {
+                            proxy.scrollTo(target, anchor: .center)
+                        }
+                    }
+                }
                 .onChange(of: recenterToken) { _ in
                     let target = audio.segments.isEmpty ? 0 : audio.currentSegmentIndex
                     withAnimation(.easeInOut(duration: 0.25)) {
@@ -329,7 +351,8 @@ struct PureReadImmersiveAudioSheet: View {
         let totalCount = max(1, audio.segments.count)
         let currentIdx = audio.segments.isEmpty ? 0 : min(totalCount - 1, audio.currentSegmentIndex)
         let pct = audio.segments.isEmpty ? 0 : Int((Double(currentIdx + 1) / Double(totalCount) * 100).rounded())
-        let estTotalSec = max(1, chapterBody.count / 4)
+        let activeBody = audio.activeChapterBody.isEmpty ? chapterBody : audio.activeChapterBody
+        let estTotalSec = max(1, Int(Double(activeBody.count) / max(1.0, 4.0 * audio.speechRate)))
         let estElapsedSec = Int(Double(estTotalSec) * Double(pct) / 100.0)
 
         return VStack(spacing: 4) {
@@ -368,7 +391,7 @@ struct PureReadImmersiveAudioSheet: View {
                 if let prevLoader = onRequestPreviousChapter {
                     Task {
                         if let prev = await prevLoader() {
-                            let engine = container.ttsEngines.first(where: \.isDefault) ?? container.ttsEngines.first
+                            let engine = container.defaultTTSEngine
                             let apiKey: String? = if let id = engine?.id {
                                 await container.ttsConfigStore.loadAPIKey(forEngineId: id)
                             } else {
@@ -437,7 +460,7 @@ struct PureReadImmersiveAudioSheet: View {
                 if let nextLoader = onRequestNextChapter {
                     Task {
                         if let next = await nextLoader() {
-                            let engine = container.ttsEngines.first(where: \.isDefault) ?? container.ttsEngines.first
+                            let engine = container.defaultTTSEngine
                             let apiKey: String? = if let id = engine?.id {
                                 await container.ttsConfigStore.loadAPIKey(forEngineId: id)
                             } else {
@@ -498,7 +521,7 @@ struct PureReadImmersiveAudioSheet: View {
             toolbarItem(label: "声源") {
                 Image(systemName: "waveform.circle")
                     .font(.system(size: 18, weight: .regular))
-            } action: { showTTSSettings = true }
+            } action: { showVoicePicker = true }
 
             toolbarItem(label: "目录") {
                 Image(systemName: "list.bullet")

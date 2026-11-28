@@ -7,7 +7,6 @@ struct PureReadSearchView: View {
     enum ResultSort: String, CaseIterable, Identifiable {
         case relevance = "综合"
         case sourceCount = "源数"
-        case latest = "最新"
         case title = "书名"
         var id: String { rawValue }
     }
@@ -44,6 +43,8 @@ struct PureReadSearchView: View {
     @State private var sortMode: ResultSort = .relevance
     @State private var searchTask: Task<Void, Never>? = nil
     @State private var showScopeSheet = false
+    @State private var scopeSearch = ""
+    @State private var cachedExploreReadyCount = 0
     @State private var sourcePickerTarget: (title: String, author: String, origins: [PureReadSearchResult])? = nil
     @State private var pendingDirectBook: PureReadBook? = nil
     @State private var directSelectedBook: PureReadBook? = nil
@@ -51,10 +52,6 @@ struct PureReadSearchView: View {
 
     private var enabledSources: [PureReadBookSource] {
         container.sources.filter(\.enabled)
-    }
-
-    private var exploreReadySources: [PureReadBookSource] {
-        enabledSources.filter { !PureReadBookSourceService.exploreCategories(for: $0).isEmpty }
     }
 
     private var scopedSources: [PureReadBookSource] {
@@ -97,8 +94,6 @@ struct PureReadSearchView: View {
             return list
         case .sourceCount:
             return list.sorted { $0.originCount > $1.originCount }
-        case .latest:
-            return list.sorted { ($0.latestChapter ?? "").count > ($1.latestChapter ?? "").count }
         case .title:
             return list.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
         }
@@ -144,6 +139,12 @@ struct PureReadSearchView: View {
             }
             .background(ReadingTheme.canvas.ignoresSafeArea())
             .readingHideNavBar(when: horizontalSizeClass != .regular)
+            .task {
+                cachedExploreReadyCount = enabledSources.filter { !PureReadBookSourceService.exploreCategories(for: $0).isEmpty }.count
+            }
+            .onChange(of: container.sources.count) { _ in
+                cachedExploreReadyCount = enabledSources.filter { !PureReadBookSourceService.exploreCategories(for: $0).isEmpty }.count
+            }
             .sheet(isPresented: $showScopeSheet) {
                 scopePickerSheet
             }
@@ -395,18 +396,22 @@ struct PureReadSearchView: View {
                     .padding(.bottom, 2)
                 }
 
-                // 扁平主发现卡 1：按书源浏览（真实分类发现流！）
+                // 扁平主发现卡 1：按书源浏览（空书源时直接导流去导入书源）
                 NavigationLink {
-                    PureReadExploreSourcesView()
+                    if enabledSources.isEmpty {
+                        PureReadSourcesView()
+                    } else {
+                        PureReadExploreSourcesView()
+                    }
                 } label: {
                     HStack(spacing: 14) {
                         VStack(alignment: .leading, spacing: 4) {
                             Text("按书源浏览")
                                 .font(.system(size: 17, weight: .semibold))
                                 .foregroundStyle(ReadingTheme.ink)
-                            Text(exploreReadySources.isEmpty
-                                 ? (enabledSources.isEmpty ? "尚未启用书源 · 点击导入与管理书源" : "\(enabledSources.count) 个启用书源 · 浏览分类榜单")
-                                 : "\(exploreReadySources.count) 个含分类榜单书源 · 排行榜与频道发现")
+                            Text(cachedExploreReadyCount == 0
+                                 ? (enabledSources.isEmpty ? "尚未导入书源 · 点击前往导入" : "\(enabledSources.count) 个启用书源 · 浏览分类榜单")
+                                 : "\(cachedExploreReadyCount) 个含分类榜单书源 · 排行榜与频道发现")
                                 .font(.footnote)
                                 .foregroundStyle(ReadingTheme.secondaryInk)
                                 .lineLimit(1)
@@ -644,18 +649,26 @@ struct PureReadSearchView: View {
     }
 
     private var scopePickerSheet: some View {
-        let groups = Array(Set(enabledSources.compactMap { $0.bookSourceGroup?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })).sorted()
+        let q = scopeSearch.trimmingCharacters(in: .whitespacesAndNewlines)
+        let allGroups = Array(Set(enabledSources.flatMap { PureReadSourcesView.parseGroupTokens(from: $0.bookSourceGroup) })).sorted()
+        let groups = q.isEmpty ? allGroups : allGroups.filter { $0.localizedCaseInsensitiveContains(q) }
+        let matchedSources = q.isEmpty ? enabledSources : enabledSources.filter {
+            $0.bookSourceName.localizedCaseInsensitiveContains(q)
+                || ($0.bookSourceGroup?.localizedCaseInsensitiveContains(q) ?? false)
+        }
         return ReadingNavigationStack {
             List {
-                Section("默认") {
-                    Button {
-                        scope = .allEnabled
-                        showScopeSheet = false
-                    } label: {
-                        HStack {
-                            Text("全部已启用书源（\(enabledSources.count)）")
-                            Spacer()
-                            if scope == .allEnabled { Image(systemName: "checkmark") }
+                if q.isEmpty {
+                    Section("默认") {
+                        Button {
+                            scope = .allEnabled
+                            showScopeSheet = false
+                        } label: {
+                            HStack {
+                                Text("全部已启用书源（\(enabledSources.count)）")
+                                Spacer()
+                                if scope == .allEnabled { Image(systemName: "checkmark") }
+                            }
                         }
                     }
                 }
@@ -675,8 +688,8 @@ struct PureReadSearchView: View {
                         }
                     }
                 }
-                Section("指定单个书源") {
-                    ForEach(enabledSources.prefix(60)) { src in
+                Section("指定单个书源（\(matchedSources.count)）") {
+                    ForEach(matchedSources) { src in
                         Button {
                             scope = .single(src.bookSourceUrl)
                             showScopeSheet = false
@@ -690,6 +703,7 @@ struct PureReadSearchView: View {
                     }
                 }
             }
+            .searchable(text: $scopeSearch, prompt: "筛选书源名或分组")
             .navigationTitle("选择搜索范围")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

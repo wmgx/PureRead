@@ -189,6 +189,12 @@ final class PureReadE2EUITests: XCTestCase {
         }
         saveScreenshot(named: "03-audio-fullscreen")
 
+        // 验证「声源」直达声音选择页（不再与「设置」重复）
+        app.staticTexts["声源"].firstMatch.tap()
+        XCTAssertTrue(app.navigationBars["选择声音"].waitForExistence(timeout: 5), "点击声源未进入独立声音选择器")
+        app.buttons["完成"].firstMatch.tap()
+        sleep(1)
+
         let collapseAudio = app.buttons["收起"].firstMatch
         XCTAssertTrue(collapseAudio.waitForExistence(timeout: 4), "全屏听书缺少顶部收起按钮")
         collapseAudio.tap()
@@ -203,7 +209,7 @@ final class PureReadE2EUITests: XCTestCase {
         sleep(1)
         centerCoord.tap()
 
-        // 7. 验证呼出菜单后的 AI 悬浮球 -> AI 伴读（讨论 / 回顾 / 图鉴）
+        // 7. 验证呼出菜单后的 AI 悬浮球 -> AI 伴读（讨论 / 回顾 / 图鉴 + 未配置密钥内联引导）
         let aiBtn = app.buttons["reader.aiButton"].firstMatch
         XCTAssertTrue(aiBtn.waitForExistence(timeout: 6), "呼出菜单后未展示 AI 悬浮球")
         aiBtn.tap()
@@ -212,7 +218,8 @@ final class PureReadE2EUITests: XCTestCase {
         saveScreenshot(named: "04c-ai-companion-chat")
 
         recapTab.tap()
-        XCTAssertTrue(app.buttons["生成前情提要"].waitForExistence(timeout: 5), "AI 伴读回顾页缺少生成前情提要按钮")
+        XCTAssertTrue(app.buttons["全部已读"].waitForExistence(timeout: 5), "AI 伴读回顾页缺少「全部已读」范围")
+        XCTAssertTrue(app.buttons["近 3 章"].waitForExistence(timeout: 4), "AI 伴读回顾页缺少「近 3 章」范围")
         saveScreenshot(named: "04-ai-companion-recap")
 
         let charTab = app.buttons["图鉴"].firstMatch
@@ -283,12 +290,22 @@ final class PureReadE2EUITests: XCTestCase {
         saveScreenshot(named: "09c-ai-settings")
         app.navigationBars.buttons.element(boundBy: 0).tap()
 
-        // 4c. 朗读设置（校验声音 / 对话配音 / 语速 / 试听 / 播放设置）
+        // 4c. 朗读设置（校验声音 / 对话表现 / 语速 / 试听 / 更多播放设置已清除假开关）
         app.staticTexts["朗读设置"].firstMatch.tap()
         XCTAssertTrue(app.navigationBars["朗读设置"].waitForExistence(timeout: 5), "朗读设置导航标题异常")
         XCTAssertTrue(app.staticTexts["默认声音"].waitForExistence(timeout: 5), "朗读设置缺少「默认声音」")
         XCTAssertTrue(app.staticTexts["管理朗读服务"].waitForExistence(timeout: 4), "朗读设置缺少「管理朗读服务」")
+        XCTAssertFalse(app.staticTexts["对话使用不同声音"].exists, "未接线的对话多音色假开关应已移除")
         saveScreenshot(named: "09d-tts-settings")
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+
+        // 4d. 存储空间（校验永久离线下载与临时阅读缓存真实体积行）
+        if !app.staticTexts["存储空间"].exists { app.swipeUp() }
+        app.staticTexts["存储空间"].firstMatch.tap()
+        XCTAssertTrue(app.navigationBars["存储空间"].waitForExistence(timeout: 5), "存储空间导航标题异常")
+        XCTAssertTrue(app.staticTexts["离线下载（永久保留）"].waitForExistence(timeout: 4), "存储空间缺少永久下载占用展示")
+        XCTAssertTrue(app.staticTexts["临时阅读缓存"].waitForExistence(timeout: 4), "存储空间缺少临时缓存占用展示")
+        saveScreenshot(named: "09e-storage-maintenance")
         app.navigationBars.buttons.element(boundBy: 0).tap()
 
         // 5. 同步与备份（校验常用预设 + ZIP 备份恢复）

@@ -433,11 +433,15 @@ enum PureReadPaginator {
         textColor: UIColor,
         insets: UIEdgeInsets,
         highlights: [PureReadInlineHighlight] = [],
+        activeSpokenText: String? = nil,
         isDark: Bool = false
     ) -> UIImage {
+        let resolvedBg = backgroundColor.resolvedColor(with: UITraitCollection(userInterfaceStyle: isDark ? .dark : .light))
+        let resolvedFg = textColor.resolvedColor(with: UITraitCollection(userInterfaceStyle: isDark ? .dark : .light))
         var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
-        backgroundColor.getRed(&r, green: &g, blue: &b, alpha: &a)
-        let cacheKey = "\(fullText.hashValue)|p\(page.index)|\(Int(page.originY * 10))|\(Int(page.visibleHeight * 10))|\(Int(size.width))x\(Int(size.height))|\(spec.signature)|\(Int(insets.top))-\(Int(insets.left))-\(Int(insets.bottom))-\(Int(insets.right))|\(Int(r*255))-\(Int(g*255))-\(Int(b*255))|\(highlights.count)" as NSString
+        resolvedBg.getRed(&r, green: &g, blue: &b, alpha: &a)
+        let hlSig = highlights.map { "\($0.quote.count):\($0.styleRaw)" }.joined(separator: ",")
+        let cacheKey = "\(fullText.hashValue)|p\(page.index)|\(Int(page.originY * 10))|\(Int(page.visibleHeight * 10))|\(Int(size.width))x\(Int(size.height))|\(spec.signature)|\(Int(insets.top))-\(Int(insets.left))-\(Int(insets.bottom))-\(Int(insets.right))|\(Int(r*255))-\(Int(g*255))-\(Int(b*255))|\(isDark)|\(hlSig)|\(activeSpokenText?.prefix(16) ?? "")" as NSString
         if let cached = snapshotCache.object(forKey: cacheKey) {
             return cached
         }
@@ -448,8 +452,9 @@ enum PureReadPaginator {
             text: fullText,
             chapterTitle: chapterTitle,
             spec: spec,
-            textColor: textColor,
+            textColor: resolvedFg,
             highlights: highlights,
+            activeSpokenText: activeSpokenText,
             isDark: isDark
         )
         let storage = NSTextStorage(attributedString: attributed)
@@ -465,7 +470,7 @@ enum PureReadPaginator {
         let fullGlyphRange = layoutManager.glyphRange(for: container)
         let renderer = UIGraphicsImageRenderer(size: safeSize)
         let img = renderer.image { ctx in
-            backgroundColor.setFill()
+            resolvedBg.setFill()
             ctx.fill(CGRect(origin: .zero, size: safeSize))
             let clipHeight = min(max(1, page.visibleHeight), max(1, safeSize.height - insets.top - insets.bottom))
             ctx.cgContext.saveGState()
@@ -709,13 +714,12 @@ struct PureReadTapZoneOverlayView: View {
                     .position(x: xs[c] + cellW / 2, y: ys[r] + cellH / 2)
                 }
 
-                // 左侧竖向全线可拖动分界线（28pt 隐形拖轨 + minimumDistance: 0 防误触格子）
+                // 左侧竖向全线可拖动分界线（固定外层坐标系采样绝对坐标，杜绝二次累加漂移）
                 dividerRail(vertical: true, span: h)
                     .position(x: x1, y: h / 2)
                     .highPriorityGesture(
-                        DragGesture(minimumDistance: 0, coordinateSpace: .local).onChanged { val in
-                            let newX = x1 + val.translation.width
-                            config.leftSplit = min(max(0.15, Double(newX / w)), config.rightSplit - 0.15)
+                        DragGesture(minimumDistance: 0, coordinateSpace: .named("tapZoneOverlaySpace")).onChanged { val in
+                            config.leftSplit = min(max(0.15, Double(val.location.x / max(1, w))), config.rightSplit - 0.15)
                         }
                     )
 
@@ -723,9 +727,8 @@ struct PureReadTapZoneOverlayView: View {
                 dividerRail(vertical: true, span: h)
                     .position(x: x2, y: h / 2)
                     .highPriorityGesture(
-                        DragGesture(minimumDistance: 0, coordinateSpace: .local).onChanged { val in
-                            let newX = x2 + val.translation.width
-                            config.rightSplit = max(min(0.85, Double(newX / w)), config.leftSplit + 0.15)
+                        DragGesture(minimumDistance: 0, coordinateSpace: .named("tapZoneOverlaySpace")).onChanged { val in
+                            config.rightSplit = max(min(0.85, Double(val.location.x / max(1, w))), config.leftSplit + 0.15)
                         }
                     )
 
@@ -733,9 +736,8 @@ struct PureReadTapZoneOverlayView: View {
                 dividerRail(vertical: false, span: w)
                     .position(x: w / 2, y: y1)
                     .highPriorityGesture(
-                        DragGesture(minimumDistance: 0, coordinateSpace: .local).onChanged { val in
-                            let newY = y1 + val.translation.height
-                            config.topSplit = min(max(0.15, Double(newY / h)), config.bottomSplit - 0.15)
+                        DragGesture(minimumDistance: 0, coordinateSpace: .named("tapZoneOverlaySpace")).onChanged { val in
+                            config.topSplit = min(max(0.15, Double(val.location.y / max(1, h))), config.bottomSplit - 0.15)
                         }
                     )
 
@@ -743,9 +745,8 @@ struct PureReadTapZoneOverlayView: View {
                 dividerRail(vertical: false, span: w)
                     .position(x: w / 2, y: y2)
                     .highPriorityGesture(
-                        DragGesture(minimumDistance: 0, coordinateSpace: .local).onChanged { val in
-                            let newY = y2 + val.translation.height
-                            config.bottomSplit = max(min(0.85, Double(newY / h)), config.topSplit + 0.15)
+                        DragGesture(minimumDistance: 0, coordinateSpace: .named("tapZoneOverlaySpace")).onChanged { val in
+                            config.bottomSplit = max(min(0.85, Double(val.location.y / max(1, h))), config.topSplit + 0.15)
                         }
                     )
 
@@ -774,6 +775,7 @@ struct PureReadTapZoneOverlayView: View {
                     Spacer()
                 }
             }
+            .coordinateSpace(name: "tapZoneOverlaySpace")
         }
     }
 

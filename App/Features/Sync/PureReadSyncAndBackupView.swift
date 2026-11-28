@@ -10,14 +10,9 @@ struct PureReadSyncAndBackupView: View {
     @State private var webdavUser = ""
     @State private var webdavPassword = ""
     @State private var webdavSubDir = "pureread"
-    @AppStorage("pureread.webdavAllowSelfSigned") private var allowSelfSigned = false
     @AppStorage("pureread.backupIncludeLocalBooks") private var includeLocalBooks = true
     @AppStorage("pureread.backupIncludeSecrets") private var includeSecrets = false
-    @AppStorage("pureread.backupKeepRecent10") private var keepRecent10 = true
-    @AppStorage("pureread.backupAutoWebDAV") private var autoBackupWebDAV = false
-    @AppStorage("pureread.restoreOverwriteExisting") private var restoreOverwrite = false
     @AppStorage("pureread.icloudSyncEnabled") private var iCloudSyncEnabled = true
-    @AppStorage("pureread.icloudWifiOnly") private var iCloudWifiOnly = true
     @AppStorage("pureread.icloudLastSyncText") private var lastICloudSyncText = "尚未同步"
 
     @State private var remoteBackups: [WebDAVEntry] = []
@@ -27,6 +22,7 @@ struct PureReadSyncAndBackupView: View {
     @State private var showImportZIP = false
     @State private var exportDocument: PureReadZIPDocument? = nil
     @State private var showExporter = false
+    @State private var pendingRestoreFileName: String? = nil
 
     private var currentAccount: WebDAVAccount {
         WebDAVAccount(url: webdavURL, username: webdavUser, password: webdavPassword, subDirectory: webdavSubDir)
@@ -75,6 +71,20 @@ struct PureReadSyncAndBackupView: View {
             case .failure(let err):
                 Toast.show("导出失败：\(err.localizedDescription)", kind: .warning)
             }
+        }
+        .confirmationDialog("恢复云端备份", isPresented: Binding(
+            get: { pendingRestoreFileName != nil },
+            set: { if !$0 { pendingRestoreFileName = nil } }
+        ), titleVisibility: .visible) {
+            if let fileName = pendingRestoreFileName {
+                Button("确认从「\(fileName)」恢复", role: .destructive) {
+                    pendingRestoreFileName = nil
+                    Task { await restoreFromWebDAV(fileName) }
+                }
+            }
+            Button("取消", role: .cancel) { pendingRestoreFileName = nil }
+        } message: {
+            Text("恢复将合并云端备份中的书架进度、书源、规则与笔记记录。")
         }
     }
 
@@ -129,7 +139,6 @@ struct PureReadSyncAndBackupView: View {
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
             }
-            Toggle("允许自签名 HTTPS 证书（仅限可信内网）", isOn: $allowSelfSigned)
 
             Button {
                 Task { await saveAndTestWebDAV() }
@@ -146,9 +155,10 @@ struct PureReadSyncAndBackupView: View {
             .disabled(isBusy || webdavURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
             if let statusMessage {
+                let isErr = statusMessage.contains("失败")
                 Text(statusMessage)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(isErr ? Color.red : ReadingTheme.secondaryInk)
             }
         } header: {
             Text("WebDAV 服务器配置")
@@ -175,7 +185,7 @@ struct PureReadSyncAndBackupView: View {
                     }
                     Spacer()
                     Button("恢复") {
-                        Task { await restoreFromWebDAV(entry.name) }
+                        pendingRestoreFileName = entry.name
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
@@ -192,7 +202,6 @@ struct PureReadSyncAndBackupView: View {
         Section {
             Toggle("启用 iCloud 阅读进度同步", isOn: $iCloudSyncEnabled).tint(ReadingTheme.toggleTint)
             if iCloudSyncEnabled {
-                Toggle("仅在 Wi-Fi 下同步大文件", isOn: $iCloudWifiOnly).tint(ReadingTheme.toggleTint)
                 PureReadLabeledRow("上次同步", value: lastICloudSyncText)
                 Button("立即同步阅读进度到 iCloud") {
                     Task {
@@ -216,9 +225,6 @@ struct PureReadSyncAndBackupView: View {
         Section {
             Toggle("备份包含本地书籍清单", isOn: $includeLocalBooks).tint(ReadingTheme.toggleTint)
             Toggle("导出包含服务凭据（默认脱敏）", isOn: $includeSecrets).tint(ReadingTheme.toggleTint)
-            Toggle("云端仅保留最近 10 份备份", isOn: $keepRecent10).tint(ReadingTheme.toggleTint)
-            Toggle("开启 WebDAV 自动增量备份", isOn: $autoBackupWebDAV).tint(ReadingTheme.toggleTint)
-            Toggle("恢复时覆盖同名配置", isOn: $restoreOverwrite).tint(ReadingTheme.toggleTint)
 
             Button("导出本地完整备份（.zip）") {
                 Task {

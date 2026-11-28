@@ -36,6 +36,7 @@ struct PureReadKnowledgeHubView: View {
     @State private var selectedForCard: ReadingHighlight? = nil
     @State private var editingHighlight: ReadingHighlight? = nil
     @State private var jumpBook: PureReadBook? = nil
+    @State private var showBatchDeleteConfirm: Bool = false
     @State private var reviewIndex: Int = 0
     @State private var reviewDragOffset: CGFloat = 0
 
@@ -97,16 +98,41 @@ struct PureReadKnowledgeHubView: View {
             if activeTab == .review {
                 dailyReviewDeck
             } else if activeTab == .bookmarks {
-                bookFilterOnlyRow
+                if !bookmarks.isEmpty {
+                    bookFilterOnlyRow
+                }
                 bookmarksListBody
             } else {
-                bookAndColorFilterRows
+                if !highlights.isEmpty {
+                    bookAndColorFilterRows
+                }
                 highlightListBody
             }
 
             if isSelecting {
                 batchSelectBar
             }
+        }
+        .onChange(of: activeTab) { _ in
+            isSelecting = false
+            selectedIDs.removeAll()
+        }
+        .confirmationDialog("批量删除摘录", isPresented: $showBatchDeleteConfirm, titleVisibility: .visible) {
+            Button("删除所选 \(selectedIDs.count) 条摘录", role: .destructive) {
+                let targets = highlights.filter { selectedIDs.contains($0.id) }
+                Task {
+                    for item in targets {
+                        try? await container.highlightStore.delete(id: item.id, bookUrl: item.bookUrl)
+                    }
+                    isSelecting = false
+                    selectedIDs.removeAll()
+                    await load()
+                    Toast.show("已删除 \(targets.count) 条摘录")
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("删除后不可恢复。")
         }
         .background(ReadingTheme.canvas.ignoresSafeArea())
         .navigationTitle("笔记与摘录")
@@ -284,12 +310,9 @@ struct PureReadKnowledgeHubView: View {
             .padding(.horizontal, 20)
 
             HStack(spacing: 8) {
-                compactPill("全部", active: !quickOnlyNotes && selectedColor == nil) {
+                compactPill("全部颜色", active: selectedColor == nil) {
                     quickOnlyNotes = false
                     selectedColor = nil
-                }
-                compactPill("有想法", active: quickOnlyNotes) {
-                    quickOnlyNotes.toggle()
                 }
                 Rectangle()
                     .fill(ReadingTheme.separator)
@@ -581,15 +604,7 @@ struct PureReadKnowledgeHubView: View {
             .disabled(selectedIDs.isEmpty)
 
             Button(role: .destructive) {
-                let targets = highlights.filter { selectedIDs.contains($0.id) }
-                Task {
-                    for item in targets {
-                        try? await container.highlightStore.delete(id: item.id, bookUrl: item.bookUrl)
-                    }
-                    isSelecting = false
-                    selectedIDs.removeAll()
-                    await load()
-                }
+                showBatchDeleteConfirm = true
             } label: {
                 Label("删除", systemImage: "trash")
             }
@@ -788,75 +803,79 @@ struct PureReadQuoteCardSheet: View {
     var body: some View {
         let tpl = templates[templateIndex]
         ReadingNavigationStack {
-            VStack(spacing: 20) {
-                VStack(alignment: .leading, spacing: 16) {
-                    Text("“")
-                        .font(.system(size: 40, weight: .bold, design: .serif))
-                        .foregroundStyle(tpl.fg.opacity(0.32))
-                    Text(highlight.quote)
-                        .font(.system(size: 18, weight: .regular, design: .serif))
-                        .lineSpacing(7)
-                        .foregroundStyle(tpl.fg)
-                    if highlight.hasNote {
-                        Text(highlight.note)
-                            .font(.footnote)
-                            .foregroundStyle(tpl.fg.opacity(0.72))
-                    }
-                    Divider().overlay(tpl.fg.opacity(0.18))
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("《\(highlight.bookName)》")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(tpl.fg)
-                            Text(highlight.chapterTitle)
+            ScrollView {
+                VStack(spacing: 20) {
+                    VStack(alignment: .leading, spacing: 16) {
+                        Text("“")
+                            .font(.system(size: 40, weight: .bold, design: .serif))
+                            .foregroundStyle(tpl.fg.opacity(0.32))
+                        Text(highlight.quote)
+                            .font(.system(size: 18, weight: .regular, design: .serif))
+                            .lineSpacing(7)
+                            .foregroundStyle(tpl.fg)
+                        if highlight.hasNote {
+                            Text(highlight.note)
+                                .font(.footnote)
+                                .foregroundStyle(tpl.fg.opacity(0.72))
+                        }
+                        Divider().overlay(tpl.fg.opacity(0.18))
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("《\(highlight.bookName)》")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(tpl.fg)
+                                    .lineLimit(1)
+                                Text(highlight.chapterTitle)
+                                    .font(.caption2)
+                                    .foregroundStyle(tpl.fg.opacity(0.65))
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            Text("纯阅 PureRead")
                                 .font(.caption2)
-                                .foregroundStyle(tpl.fg.opacity(0.65))
+                                .foregroundStyle(tpl.fg.opacity(0.48))
                         }
-                        Spacer()
-                        Text("纯阅 PureRead")
-                            .font(.caption2)
-                            .foregroundStyle(tpl.fg.opacity(0.48))
                     }
-                }
-                .padding(24)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(tpl.bg, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 20, style: .continuous)
-                        .strokeBorder(ReadingTheme.separator.opacity(0.4), lineWidth: 0.6)
-                }
-                .shadow(color: .black.opacity(0.10), radius: 16, y: 8)
-                .padding(.horizontal)
+                    .padding(24)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(tpl.bg, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 20, style: .continuous)
+                            .strokeBorder(ReadingTheme.separator.opacity(0.4), lineWidth: 0.6)
+                    }
+                    .shadow(color: .black.opacity(0.10), radius: 16, y: 8)
+                    .padding(.horizontal)
 
-                HStack(spacing: 10) {
-                    ForEach(templates.indices, id: \.self) { idx in
-                        Button(templates[idx].name) {
-                            templateIndex = idx
+                    HStack(spacing: 10) {
+                        ForEach(templates.indices, id: \.self) { idx in
+                            Button(templates[idx].name) {
+                                templateIndex = idx
+                            }
+                            .readingChoiceButtonStyle(isSelected: templateIndex == idx)
                         }
-                        .readingChoiceButtonStyle(isSelected: templateIndex == idx)
+                    }
+
+                    HStack(spacing: 12) {
+                        Button {
+                            shareImage = renderQuoteImage(template: tpl)
+                            showShareSheet = shareImage != nil
+                        } label: {
+                            Label("分享图片", systemImage: "square.and.arrow.up")
+                        }
+                        .readingProminentButtonStyle()
+
+                        Button {
+                            let text = "「\(highlight.quote)」\n—— 《\(highlight.bookName)》· \(highlight.chapterTitle)"
+                            UIPasteboard.general.string = text
+                            Toast.show("已复制金句文本")
+                        } label: {
+                            Label("复制文本", systemImage: "doc.on.doc")
+                        }
+                        .readingSecondaryButtonStyle()
                     }
                 }
-
-                HStack(spacing: 12) {
-                    Button {
-                        shareImage = renderQuoteImage(template: tpl)
-                        showShareSheet = shareImage != nil
-                    } label: {
-                        Label("分享图片", systemImage: "square.and.arrow.up")
-                    }
-                    .readingProminentButtonStyle()
-
-                    Button {
-                        let text = "「\(highlight.quote)」\n—— 《\(highlight.bookName)》· \(highlight.chapterTitle)"
-                        UIPasteboard.general.string = text
-                        Toast.show("已复制金句文本")
-                    } label: {
-                        Label("复制文本", systemImage: "doc.on.doc")
-                    }
-                    .readingSecondaryButtonStyle()
-                }
+                .padding(.vertical)
             }
-            .padding(.vertical)
             .navigationTitle("金句卡片")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -890,7 +909,23 @@ struct PureReadQuoteCardSheet: View {
             attributes: quoteAttrs,
             context: nil
         )
-        let totalHeight = max(720, ceil(quoteRect.height) + 380)
+        let noteStyle = NSMutableParagraphStyle()
+        noteStyle.lineSpacing = 12
+        let noteAttrs: [NSAttributedString.Key: Any] = [
+            .font: UIFont.systemFont(ofSize: 30),
+            .foregroundColor: template.uiFg.withAlphaComponent(0.72),
+            .paragraphStyle: noteStyle
+        ]
+        let noteRect: CGRect = highlight.hasNote
+            ? (highlight.note as NSString).boundingRect(
+                with: CGSize(width: contentWidth, height: 800),
+                options: [.usesLineFragmentOrigin, .usesFontLeading],
+                attributes: noteAttrs,
+                context: nil
+            )
+            : .zero
+        let noteBlockHeight = highlight.hasNote ? ceil(noteRect.height) + 44 : 0
+        let totalHeight = max(720, ceil(quoteRect.height) + noteBlockHeight + 380)
 
         let renderer = UIGraphicsImageRenderer(size: CGSize(width: width, height: totalHeight))
         return renderer.image { ctx in
@@ -908,16 +943,26 @@ struct PureReadQuoteCardSheet: View {
                 withAttributes: quoteAttrs
             )
 
+            if highlight.hasNote {
+                (highlight.note as NSString).draw(
+                    in: CGRect(x: padding, y: 196 + ceil(quoteRect.height), width: contentWidth, height: noteRect.height + 16),
+                    withAttributes: noteAttrs
+                )
+            }
+
             let footerY = totalHeight - 130
             template.uiFg.withAlphaComponent(0.18).setFill()
             ctx.fill(CGRect(x: padding, y: footerY - 24, width: contentWidth, height: 1.5))
 
+            let metaStyle = NSMutableParagraphStyle()
+            metaStyle.lineBreakMode = .byTruncatingTail
             let metaAttrs: [NSAttributedString.Key: Any] = [
                 .font: UIFont.systemFont(ofSize: 28, weight: .semibold),
-                .foregroundColor: template.uiFg.withAlphaComponent(0.82)
+                .foregroundColor: template.uiFg.withAlphaComponent(0.82),
+                .paragraphStyle: metaStyle
             ]
             ("《\(highlight.bookName)》· \(highlight.chapterTitle)" as NSString).draw(
-                at: CGPoint(x: padding, y: footerY),
+                in: CGRect(x: padding, y: footerY, width: contentWidth - 210, height: 42),
                 withAttributes: metaAttrs
             )
             let brandAttrs: [NSAttributedString.Key: Any] = [
