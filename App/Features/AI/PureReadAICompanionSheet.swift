@@ -191,7 +191,7 @@ struct PureReadAICompanionSheet: View {
                             isStreaming = false
                         }
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(.red)
+                        .foregroundStyle(ReadingTheme.accent)
                     }
                 }
 
@@ -305,8 +305,7 @@ struct PureReadAICompanionSheet: View {
                             activeSection = .wholeBook
                             startBackgroundAnalysis(includeUnread: false)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(ReadingTheme.accent)
+                        .readingProminentButtonStyle()
                     }
                     .frame(maxWidth: .infinity)
                     .padding(32)
@@ -700,8 +699,7 @@ struct PureReadCharacterDetailSheet: View {
                             Label("问 AI 深挖", systemImage: "sparkles")
                                 .frame(maxWidth: .infinity)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(ReadingTheme.accent)
+                        .readingProminentButtonStyle()
                     }
 
                     if !ftsMatchedChapters.isEmpty {

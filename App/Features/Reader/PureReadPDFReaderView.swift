@@ -34,7 +34,7 @@ struct PureReadPDFReaderView: View {
                     Text("无法加载 PDF 文件")
                         .font(.headline)
                     Button("返回") { dismiss() }
-                        .buttonStyle(.borderedProminent)
+                        .readingProminentButtonStyle()
                 }
             }
 

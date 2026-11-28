@@ -156,9 +156,9 @@ struct PureReadSettingsView: View {
                 }
                 .frame(maxWidth: 760)
                 .frame(maxWidth: .infinity)
-                .padding(.bottom, 32)
+                .padding(.bottom, container.audioController.hasActiveSession ? 104 : 32)
             }
-            .background(ReadingTheme.groupedCanvas.ignoresSafeArea())
+            .background(ReadingTheme.canvas.ignoresSafeArea())
             .navigationBarHidden(true)
             .task {
                 await refreshSummaryBadges()
@@ -205,12 +205,26 @@ struct PureReadReplaceRulesView: View {
             } else {
                 Section("已保存规则（\(container.replaceRules.count)）") {
                     ForEach(container.replaceRules) { rule in
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(rule.name).font(.subheadline.weight(.medium))
-                            Text(rule.pattern)
-                                .font(.system(.caption, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(2)
+                        HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(rule.name)
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(rule.isEnabled ? ReadingTheme.ink : ReadingTheme.secondaryInk)
+                                Text(rule.pattern)
+                                    .font(.system(.caption, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                            }
+                            Spacer(minLength: 4)
+                            Toggle("", isOn: Binding(
+                                get: { rule.isEnabled },
+                                set: { enabled in
+                                    var updated = rule
+                                    updated.isEnabled = enabled
+                                    Task { await container.saveReplaceRule(updated) }
+                                }
+                            ))
+                            .labelsHidden()
                         }
                         .padding(.vertical, 2)
                         .swipeActions(edge: .trailing) {

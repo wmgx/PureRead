@@ -29,11 +29,14 @@ struct PureReadSyncAndBackupView: View {
             webdavRemoteSection
             iCloudSection
             localBackupSection
+            Section {
+                Color.clear.frame(height: 54)
+            }
+            .listRowBackground(Color.clear)
         }
-        .safeAreaInset(edge: .bottom) {
-            Color.clear.frame(height: 56)
-        }
+        .readingHideTabBar()
         .navigationTitle("云同步与备份")
+        .navigationBarTitleDisplayMode(.inline)
         .task {
             let acc = await container.syncCoordinator.loadWebDAVAccount()
             webdavURL = acc.url

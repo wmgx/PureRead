@@ -18,6 +18,8 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
     @Published var isSynthesizing: Bool = false
     @Published var currentBookTitle: String = ""
     @Published var currentChapterTitle: String = ""
+    @Published var activeBook: PureReadBook? = nil
+    @Published var activeChapterBody: String = ""
     @Published var segments: [PureReadDialogueSegment] = []
     @Published var currentSegmentIndex: Int = 0
     @Published var prefetchedCount: Int = 0
@@ -25,6 +27,20 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
     @Published var enableDialoguePitch: Bool = true
     @Published var sleepMinutesRemaining: Int? = nil
     @Published var lastError: String? = nil
+
+    var hasActiveSession: Bool {
+        !segments.isEmpty && !currentBookTitle.isEmpty
+    }
+
+    var progressFraction: Double {
+        guard !segments.isEmpty else { return 0 }
+        return min(1, max(0, Double(currentSegmentIndex + 1) / Double(segments.count)))
+    }
+
+    var currentSegmentText: String {
+        guard segments.indices.contains(currentSegmentIndex) else { return "" }
+        return segments[currentSegmentIndex].text
+    }
 
     /// 章末自动连播下一章回调：返回 `(nextChapterTitle, nextChapterBody)` 则无缝续播，返回 `nil` 停止。
     var onRequestNextChapter: (() async -> (title: String, body: String)?)?
@@ -56,6 +72,7 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
     }
 
     func startReading(
+        book: PureReadBook? = nil,
         bookTitle: String,
         chapterTitle: String,
         text: String,
@@ -69,6 +86,8 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
             return
         }
         generation &+= 1
+        if let book { self.activeBook = book }
+        self.activeChapterBody = text
         self.currentBookTitle = bookTitle
         self.currentChapterTitle = chapterTitle
         self.segments = split
@@ -84,6 +103,22 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
         updateNowPlaying()
         schedulePrefetchWindow(around: 0)
         speakCurrentSegment()
+    }
+
+    func seekToSegment(_ index: Int) {
+        guard segments.indices.contains(index) else { return }
+        generation &+= 1
+        playTask?.cancel()
+        audioPlayer?.stop()
+        synthesizer.stopSpeaking(at: .immediate)
+        currentSegmentIndex = index
+        lastError = nil
+        isPlaying = true
+        configureAudioSession()
+        startSilentKeepAliveIfNeeded()
+        schedulePrefetchWindow(around: index)
+        speakCurrentSegment()
+        updateNowPlaying()
     }
 
     func togglePlayPause() {

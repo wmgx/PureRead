@@ -130,7 +130,7 @@ private struct PureReadOPDSFeedView: View {
             } else if let errorMessage {
                 VStack(spacing: 12) {
                     Text(errorMessage).font(.footnote).foregroundStyle(.red).multilineTextAlignment(.center)
-                    Button("重试") { Task { await load() } }.buttonStyle(.borderedProminent)
+                    Button("重试") { Task { await load() } }.readingProminentButtonStyle()
                 }
                 .padding()
             } else if let feed {
@@ -174,7 +174,7 @@ private struct PureReadOPDSFeedView: View {
                                         Text("下载").font(.caption.weight(.semibold))
                                     }
                                 }
-                                .buttonStyle(.borderedProminent)
+                                .readingProminentButtonStyle()
                                 .controlSize(.small)
                                 .disabled(downloadingID != nil)
                             }

@@ -108,8 +108,7 @@ struct PureReadQuickExplainSheet: View {
                         Label("存为笔记", systemImage: "highlighter")
                             .font(.caption.weight(.medium))
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(ReadingTheme.accent)
+                    .readingProminentButtonStyle()
                 }
             }
         }

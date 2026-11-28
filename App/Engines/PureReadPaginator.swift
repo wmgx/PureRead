@@ -305,16 +305,24 @@ struct PureReadTapZoneOverlayView: View {
                     })
 
                 VStack {
-                    HStack {
-                        Text("点击格子切换功能 · 拖动圆点调整分界线")
+                    HStack(spacing: 10) {
+                        Text("点击格子切换 · 拖动白点调分界")
                             .font(.caption)
                             .foregroundStyle(.white)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 6)
-                            .background(Color.black.opacity(0.75), in: Capsule())
+                            .background(Color.black.opacity(0.76), in: Capsule())
                         Spacer()
+                        Button("重置") {
+                            config = PureReadTapZoneConfig()
+                        }
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.black.opacity(0.62), in: Capsule())
                         Button("完成") { onDone() }
-                            .buttonStyle(.borderedProminent)
+                            .readingProminentButtonStyle()
                             .controlSize(.small)
                     }
                     .padding()
@@ -335,10 +343,10 @@ struct PureReadTapZoneOverlayView: View {
 
     private func colorForAction(_ action: PureReadTapAction) -> Color {
         switch action {
-        case .prevPage: return .blue
-        case .nextPage: return .green
-        case .toggleMenu: return .orange
-        case .none: return .gray
+        case .prevPage: return Color(white: 0.28)
+        case .nextPage: return Color(white: 0.16)
+        case .toggleMenu: return Color(white: 0.42)
+        case .none: return Color(white: 0.56)
         }
     }
 }

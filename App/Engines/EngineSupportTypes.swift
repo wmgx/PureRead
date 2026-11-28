@@ -238,6 +238,15 @@ extension View {
         }
     }
 
+    @ViewBuilder
+    func readingHideTabBar() -> some View {
+        if #available(iOS 16.0, *) {
+            self.toolbar(.hidden, for: .tabBar)
+        } else {
+            self
+        }
+    }
+
     func readingProminentButtonStyle() -> some View {
         self.buttonStyle(.borderedProminent)
             .tint(ReadingTheme.accentFill)
@@ -248,6 +257,115 @@ extension View {
         self.buttonStyle(.bordered)
             .tint(ReadingTheme.accentFill)
             .foregroundStyle(ReadingTheme.accent)
+    }
+
+    @ViewBuilder
+    func readingChoiceButtonStyle(isSelected: Bool) -> some View {
+        if isSelected {
+            self.readingProminentButtonStyle()
+        } else {
+            self.readingSecondaryButtonStyle()
+        }
+    }
+}
+
+/// 统一书籍封面组件：优先加载 `customCoverUrl` / `coverUrl` 真封面图，缺失或加载失败时呈现克制的书脊质感排印封面。
+struct PureReadBookCoverView: View {
+    @Environment(\.colorScheme) private var colorScheme
+
+    let title: String
+    let author: String
+    let coverURL: String?
+    var cornerRadius: CGFloat = 8
+
+    private static let lightPalettes: [(bg: Color, ink: Color)] = [
+        (Color(red: 0.96, green: 0.94, blue: 0.90), Color(red: 0.16, green: 0.15, blue: 0.14)),
+        (Color(red: 0.93, green: 0.94, blue: 0.93), Color(red: 0.15, green: 0.18, blue: 0.17)),
+        (Color(red: 0.94, green: 0.93, blue: 0.95), Color(red: 0.18, green: 0.16, blue: 0.20))
+    ]
+
+    private static let darkPalettes: [(bg: Color, ink: Color)] = [
+        (Color(red: 0.17, green: 0.17, blue: 0.19), Color(red: 0.88, green: 0.87, blue: 0.85)),
+        (Color(red: 0.15, green: 0.18, blue: 0.18), Color(red: 0.86, green: 0.89, blue: 0.88)),
+        (Color(red: 0.18, green: 0.16, blue: 0.20), Color(red: 0.89, green: 0.87, blue: 0.91))
+    ]
+
+    private var palette: (bg: Color, ink: Color) {
+        let hash = abs(title.unicodeScalars.reduce(0) { $0 * 31 + Int($1.value) })
+        let list = colorScheme == .dark ? Self.darkPalettes : Self.lightPalettes
+        return list[hash % list.count]
+    }
+
+    private var resolvedURL: URL? {
+        guard let raw = coverURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              let url = URL(string: raw),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "https" || scheme == "http" || scheme == "file" else {
+            return nil
+        }
+        return url
+    }
+
+    var body: some View {
+        ZStack {
+            if let url = resolvedURL {
+                AsyncImage(url: url, transaction: Transaction(animation: .easeInOut(duration: 0.18))) { phase in
+                    switch phase {
+                    case .success(let image):
+                        image
+                            .resizable()
+                            .scaledToFill()
+                    default:
+                        editorialPlaceholder
+                    }
+                }
+            } else {
+                editorialPlaceholder
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        .overlay {
+            // 左侧微妙书脊光影 + 极细外边框
+            ZStack(alignment: .leading) {
+                LinearGradient(
+                    colors: [.black.opacity(0.10), .clear],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+                .frame(width: 5)
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(ReadingTheme.separator.opacity(0.75), lineWidth: 0.5)
+            }
+            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .allowsHitTesting(false)
+        }
+        .shadow(color: .black.opacity(0.08), radius: 5, x: 0, y: 2)
+    }
+
+    private var editorialPlaceholder: some View {
+        ZStack(alignment: .topLeading) {
+            palette.bg
+            VStack(alignment: .leading, spacing: 4) {
+                Rectangle()
+                    .fill(palette.ink.opacity(0.22))
+                    .frame(width: 14, height: 1.5)
+                    .padding(.bottom, 2)
+                Text(title.isEmpty ? "无题" : title)
+                    .font(.system(size: 12, weight: .semibold, design: .serif))
+                    .foregroundStyle(palette.ink)
+                    .lineLimit(3)
+                    .multilineTextAlignment(.leading)
+                Spacer(minLength: 0)
+                if !author.isEmpty {
+                    Text(author)
+                        .font(.system(size: 9, weight: .regular))
+                        .foregroundStyle(palette.ink.opacity(0.62))
+                        .lineLimit(1)
+                }
+            }
+            .padding(8)
+        }
     }
 }
 

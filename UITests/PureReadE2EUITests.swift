@@ -116,7 +116,27 @@ final class PureReadE2EUITests: XCTestCase {
         let centerCoord = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
         centerCoord.tap()
 
-        // 4. 硬断言：打开沉浸听书，校验底部 5 键统一文字标签
+        // 4. 验证升级后的阅读器目录抽屉与半屏阅读设置
+        let tocBtn = app.buttons["目录"].firstMatch
+        XCTAssertTrue(tocBtn.waitForExistence(timeout: 5), "阅读器菜单未展示「目录」按钮")
+        tocBtn.tap()
+        XCTAssertTrue(app.staticTexts["阅读"].waitForExistence(timeout: 4), "目录抽屉缺少阅读状态筛选")
+        XCTAssertTrue(app.staticTexts["离线"].waitForExistence(timeout: 4), "目录抽屉缺少离线状态筛选")
+        saveScreenshot(named: "02b-reader-toc-drawer")
+        app.buttons.matching(NSPredicate(format: "label CONTAINS 'xmark' OR label == 'Close' OR label == '关闭'")).firstMatch.tap()
+        sleep(1)
+        centerCoord.tap()
+
+        let settingsBtn = app.buttons["设置"].firstMatch
+        XCTAssertTrue(settingsBtn.waitForExistence(timeout: 5), "阅读器菜单未展示「设置」按钮")
+        settingsBtn.tap()
+        let appearanceTab = app.buttons["外观"].firstMatch
+        XCTAssertTrue(appearanceTab.waitForExistence(timeout: 5), "阅读设置缺少「外观」分栏")
+        appearanceTab.tap()
+        saveScreenshot(named: "02c-reader-settings-appearance")
+        app.buttons["完成"].firstMatch.tap()
+
+        // 5. 硬断言：打开沉浸听书，校验底部 5 键统一文字标签
         let audioBtn = app.buttons["reader.audioButton"].firstMatch
         XCTAssertTrue(audioBtn.waitForExistence(timeout: 6), "阅读器菜单未展示「朗读」按钮")
         audioBtn.tap()
@@ -128,7 +148,7 @@ final class PureReadE2EUITests: XCTestCase {
         XCTAssertTrue(closeAudio.waitForExistence(timeout: 4), "听书面板缺少「收起」按钮")
         closeAudio.tap()
 
-        // 5. 硬断言：打开 AI 伴读，校验 3 栏（对话 / 人物 / 全书）清爽切换
+        // 6. 硬断言：打开 AI 伴读，校验 3 栏（对话 / 人物 / 全书）清爽切换
         let aiBtn = app.buttons["reader.aiButton"].firstMatch
         XCTAssertTrue(aiBtn.waitForExistence(timeout: 6), "阅读器菜单未展示「AI」按钮")
         aiBtn.tap()
@@ -143,24 +163,46 @@ final class PureReadE2EUITests: XCTestCase {
         closeAI.tap()
     }
 
-    func test02_SettingsCardLayoutAndBackupZIPPickerRestore() {
+    func test02_SearchSourcesStatsKnowledgeAndBackupZIPRestore() {
         let app = XCUIApplication()
         app.launch()
 
+        // 1. 校验「找书」发现中心与书源管理（无嵌套双导航栏）
+        let searchTab = app.tabBars.buttons["找书"]
+        XCTAssertTrue(searchTab.waitForExistence(timeout: 8), "未找到「找书」标签页")
+        searchTab.tap()
+        XCTAssertTrue(app.staticTexts["发现与扩展书库"].waitForExistence(timeout: 5), "找书页缺少发现中心卡片")
+        saveScreenshot(named: "05-search-discovery")
+
+        app.staticTexts["书源管理"].firstMatch.tap()
+        XCTAssertTrue(app.navigationBars["书源管理"].waitForExistence(timeout: 5), "书源管理导航栏未正常展示")
+        saveScreenshot(named: "06-sources-manager")
+
+        // 2. 切换「我的」并依次验证「阅读统计」「笔记与摘录」和「同步与备份」ZIP 恢复
         let mineTab = app.tabBars.buttons["我的"]
         XCTAssertTrue(mineTab.waitForExistence(timeout: 8), "未找到「我的」标签页")
         mineTab.tap()
 
-        // 验证黑白卡片式「我的」页面 4 大分组与核心入口
         for section in ["我的阅读", "阅读偏好", "内容与来源", "应用与数据"] {
             XCTAssertTrue(app.staticTexts[section].waitForExistence(timeout: 5), "设置页缺少分组：\(section)")
         }
-        for row in ["阅读统计", "笔记与摘录", "朗读设置", "AI 伴读", "书源管理", "替换净化", "同步与备份"] {
-            XCTAssertTrue(app.staticTexts[row].exists, "设置页缺少入口：\(row)")
-        }
-        saveScreenshot(named: "05-settings-card-layout")
+        saveScreenshot(named: "07-settings-card-layout")
 
-        // 进入「同步与备份」并点击「从本地 .zip 备份恢复」，在系统文件选择器中点选 PureReadTestBackup.zip
+        // 阅读统计（校验标题为「阅读统计」而非 2.5，含今日主卡与每日目标）
+        app.staticTexts["阅读统计"].firstMatch.tap()
+        XCTAssertTrue(app.navigationBars["阅读统计"].waitForExistence(timeout: 5), "阅读统计导航标题异常")
+        XCTAssertTrue(app.staticTexts["每日阅读目标"].waitForExistence(timeout: 5), "阅读统计缺少每日目标卡")
+        saveScreenshot(named: "08-statistics-dashboard")
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+
+        // 笔记与摘录（校验标题统一为「笔记与摘录」+ 3 分栏）
+        app.staticTexts["笔记与摘录"].firstMatch.tap()
+        XCTAssertTrue(app.navigationBars["笔记与摘录"].waitForExistence(timeout: 5), "笔记与摘录导航标题异常")
+        XCTAssertTrue(app.buttons["每日回顾"].waitForExistence(timeout: 5), "笔记与摘录缺少「每日回顾」分栏")
+        saveScreenshot(named: "09-knowledge-hub")
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+
+        // 同步与备份：在系统文件选择器中点选 PureReadTestBackup.zip
         app.staticTexts["同步与备份"].firstMatch.tap()
         let restoreBtn = app.buttons["sync.importZipButton"]
         if !restoreBtn.waitForExistence(timeout: 4) {
@@ -171,9 +213,8 @@ final class PureReadE2EUITests: XCTestCase {
 
         pickZipInDocumentPicker(app: app, fileNamePrefix: "PureReadTestBackup", expectsOpenButton: false)
 
-        // 验证恢复成功状态提示出现（含具体恢复数量）
         let restoredText = app.staticTexts.matching(NSPredicate(format: "label CONTAINS '已恢复'")).firstMatch
         XCTAssertTrue(restoredText.waitForExistence(timeout: 10), "ZIP 备份恢复后未显示成功结果")
-        saveScreenshot(named: "06-backup-zip-restored")
+        saveScreenshot(named: "10-backup-zip-restored")
     }
 }

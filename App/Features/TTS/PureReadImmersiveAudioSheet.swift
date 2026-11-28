@@ -1,7 +1,8 @@
 import PureReadModels
+import PureReadTTS
 import SwiftUI
 
-/// 沉浸式听书播放面板：统一 5 键图文操作栏（倍速 / 定时 / 氛围 / 声源 / 设置）、滑窗缓冲状态与无缝连播控制。
+/// 沉浸式听书播放面板：真封面、可点击跳转的同步滚动文稿、可拖动进度条、5 键统一图文操作栏（倍速 / 定时 / 氛围 / 声源 / 设置）。
 struct PureReadImmersiveAudioSheet: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var container: PureReadAppContainer
@@ -17,19 +18,20 @@ struct PureReadImmersiveAudioSheet: View {
     @State private var showSpeedSheet = false
     @State private var showTimerSheet = false
     @State private var showQuickOptions = false
+    @State private var followActiveSentence = true
 
     var body: some View {
         ReadingNavigationStack {
-            VStack(spacing: 22) {
+            VStack(spacing: 16) {
                 headerCard
-                subtitleBox
+                transcriptView
                 progressStrip
                 transportControls
-                Spacer(minLength: 8)
                 unifiedActionToolbar
             }
             .padding(.horizontal, 20)
             .padding(.bottom, 16)
+            .background(ReadingTheme.canvas.ignoresSafeArea())
             .navigationTitle("沉浸听书")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -58,215 +60,312 @@ struct PureReadImmersiveAudioSheet: View {
             }
             .confirmationDialog("睡眠定时关闭", isPresented: $showTimerSheet, titleVisibility: .visible) {
                 Button("关闭定时") { audio.setSleepTimer(minutes: nil) }
-                Button("15 分钟后停止") { audio.setSleepTimer(minutes: 15) }
-                Button("30 分钟后停止") { audio.setSleepTimer(minutes: 30) }
-                Button("60 分钟后停止") { audio.setSleepTimer(minutes: 60) }
+                ForEach([15, 30, 45, 60, 90], id: \.self) { mins in
+                    Button("\(mins) 分钟后停止") { audio.setSleepTimer(minutes: mins) }
+                }
                 Button("取消", role: .cancel) {}
             }
             .sheet(isPresented: $showQuickOptions) {
-                ReadingNavigationStack {
-                    Form {
-                        Section("朗读偏好") {
-                            Toggle("对白角色自动变调", isOn: $audio.enableDialoguePitch)
-                            PureReadLabeledRow("当前声源", value: container.defaultTTSEngine?.name ?? "系统离线语音")
-                            PureReadLabeledRow("滑窗预取缓冲", value: "\(audio.prefetchedCount) 段就绪")
-                        }
-                        Section {
-                            Text("已启用独占音频焦点与锁屏静音保活，支持后台无缝切段与章末自动连播下一章。")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .navigationTitle("听书设置")
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar {
-                        ToolbarItem(placement: .confirmationAction) {
-                            Button("完成") { showQuickOptions = false }
-                        }
-                    }
+                quickOptionsSheet
+            }
+            .onAppear {
+                if let onRequestNextChapter {
+                    audio.onRequestNextChapter = onRequestNextChapter
                 }
-                .readingScrollableHalfSheet(fraction: 0.45)
             }
         }
     }
 
+    // MARK: - 头部真封面与状态
+
     private var headerCard: some View {
-        VStack(spacing: 8) {
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .fill(ReadingTheme.accent.opacity(0.14))
-                .frame(width: 84, height: 84)
-                .overlay {
-                    Image(systemName: audio.isPlaying ? "waveform" : "headphones")
-                        .font(.system(size: 34, weight: .semibold))
-                        .foregroundStyle(ReadingTheme.accent)
+        HStack(spacing: 14) {
+            PureReadBookCoverView(
+                title: book.name,
+                author: book.author,
+                coverURL: book.customCoverUrl ?? book.coverUrl,
+                cornerRadius: 10
+            )
+            .frame(width: 56, height: 76)
+
+            VStack(alignment: .leading, spacing: 5) {
+                Text(book.name)
+                    .font(.headline)
+                    .foregroundStyle(ReadingTheme.ink)
+                    .lineLimit(1)
+                Text(audio.currentChapterTitle.isEmpty ? chapterTitle : audio.currentChapterTitle)
+                    .font(.subheadline)
+                    .foregroundStyle(ReadingTheme.secondaryInk)
+                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    statusChip(container.defaultTTSEngine?.name ?? "系统离线语音")
+                    if audio.prefetchedCount > 0 {
+                        statusChip("已缓冲 \(audio.prefetchedCount) 段")
+                    }
+                    if let mins = audio.sleepMinutesRemaining {
+                        statusChip("\(mins)m 定时")
+                    }
                 }
-            Text(book.name)
-                .font(.title3.weight(.bold))
-                .lineLimit(1)
-            Text(audio.currentChapterTitle.isEmpty ? chapterTitle : audio.currentChapterTitle)
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+            }
+            Spacer(minLength: 0)
         }
-        .padding(.top, 14)
+        .padding(.top, 4)
     }
 
-    private var subtitleBox: some View {
-        VStack(spacing: 8) {
-            if audio.segments.indices.contains(audio.currentSegmentIndex) {
-                let seg = audio.segments[audio.currentSegmentIndex]
-                if seg.isDialogue, let speaker = seg.inferredSpeaker {
-                    Text("对白 · \(speaker)")
-                        .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 2)
-                        .background(ReadingTheme.accent.opacity(0.16), in: Capsule())
-                        .foregroundStyle(ReadingTheme.accent)
-                }
-                Text(seg.text)
-                    .font(.body)
-                    .multilineTextAlignment(.center)
-                    .lineSpacing(5)
-                    .lineLimit(4)
+    private func statusChip(_ text: String) -> some View {
+        Text(text)
+            .font(.caption2)
+            .foregroundStyle(ReadingTheme.secondaryInk)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(ReadingTheme.accentSoft, in: Capsule())
+            .lineLimit(1)
+    }
+
+    // MARK: - 同步滚动字幕文稿（支持点击任意句跳转）
+
+    private var transcriptView: some View {
+        ZStack(alignment: .bottomTrailing) {
+            if audio.segments.isEmpty {
+                transcriptEmptyPlaceholder
             } else {
-                Text("点击下方播放键开始听书，支持后台锁屏与章末自动连播。")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
+                transcriptList
             }
 
             if let err = audio.lastError {
-                Text(err)
-                    .font(.caption2)
-                    .foregroundStyle(.orange)
-                    .lineLimit(1)
+                transcriptErrorBanner(err)
             }
         }
-        .frame(minHeight: 92)
-        .padding(.horizontal, 8)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(ReadingTheme.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(ReadingTheme.separator.opacity(0.45), lineWidth: 0.5)
+        }
     }
+
+    private var transcriptEmptyPlaceholder: some View {
+        let trimmed = chapterBody.trimmingCharacters(in: .whitespacesAndNewlines)
+        let preview = trimmed.count > 130 ? String(trimmed.prefix(130)) + "…" : trimmed
+        return VStack(spacing: 8) {
+            Text(preview)
+                .font(.subheadline)
+                .foregroundStyle(ReadingTheme.secondaryInk)
+                .lineSpacing(6)
+                .multilineTextAlignment(.leading)
+            Text("点击下方播放键开始连续听书（支持锁屏自动续播与跨章连播）")
+                .font(.caption)
+                .foregroundStyle(ReadingTheme.secondaryInk.opacity(0.75))
+        }
+        .padding(18)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var transcriptList: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 12) {
+                    ForEach(Array(audio.segments.enumerated()), id: \.offset) { idx, seg in
+                        transcriptRow(index: idx, segment: seg)
+                            .id(idx)
+                    }
+                }
+                .padding(12)
+            }
+            .onChange(of: audio.currentSegmentIndex) { newIdx in
+                if followActiveSentence {
+                    withAnimation(.easeInOut(duration: 0.22)) {
+                        proxy.scrollTo(newIdx, anchor: .center)
+                    }
+                }
+            }
+        }
+    }
+
+    private func transcriptRow(index: Int, segment: PureReadDialogueSegment) -> some View {
+        let isCurrent = index == audio.currentSegmentIndex
+        return Button {
+            followActiveSentence = true
+            audio.seekToSegment(index)
+        } label: {
+            HStack(alignment: .top, spacing: 10) {
+                RoundedRectangle(cornerRadius: 2)
+                    .fill(isCurrent ? ReadingTheme.accent : Color.clear)
+                    .frame(width: 3)
+                VStack(alignment: .leading, spacing: 3) {
+                    if let speaker = segment.inferredSpeaker, !speaker.isEmpty {
+                        Text(speaker)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(ReadingTheme.secondaryInk)
+                    }
+                    Text(segment.text)
+                        .font(isCurrent ? .body.weight(.semibold) : .subheadline)
+                        .foregroundStyle(isCurrent ? ReadingTheme.ink : ReadingTheme.secondaryInk.opacity(0.72))
+                        .lineSpacing(5)
+                        .multilineTextAlignment(.leading)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.vertical, 6)
+            .padding(.horizontal, 10)
+            .background(
+                isCurrent ? ReadingTheme.accentSoft.opacity(0.75) : Color.clear,
+                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func transcriptErrorBanner(_ err: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle")
+                .font(.caption)
+            Text(err)
+                .font(.caption)
+                .lineLimit(2)
+            Spacer()
+            Button("重试") {
+                audio.seekToSegment(audio.currentSegmentIndex)
+            }
+            .font(.caption.weight(.semibold))
+        }
+        .foregroundStyle(ReadingTheme.ink)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(ReadingTheme.elevatedSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(ReadingTheme.separator, lineWidth: 0.6)
+        }
+        .padding(10)
+    }
+
+    // MARK: - 可拖动进度条
 
     private var progressStrip: some View {
-        VStack(spacing: 6) {
-            let total = max(1, audio.segments.count)
-            ProgressView(value: Double(min(audio.currentSegmentIndex + 1, total)), total: Double(total))
+        let total = max(1, audio.segments.count)
+        let current = min(total, audio.currentSegmentIndex + 1)
+        let pct = audio.segments.isEmpty ? 0 : Int((Double(current) / Double(total) * 100).rounded())
+
+        return VStack(spacing: 6) {
+            if audio.segments.count > 1 {
+                Slider(
+                    value: Binding(
+                        get: { Double(audio.currentSegmentIndex) },
+                        set: { audio.seekToSegment(Int($0.rounded())) }
+                    ),
+                    in: 0...Double(audio.segments.count - 1),
+                    step: 1
+                )
                 .tint(ReadingTheme.accent)
-            HStack {
-                Text(audio.isSynthesizing ? "正在预取音频…" : "第 \(min(audio.currentSegmentIndex + 1, total)) / \(total) 句")
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                Spacer()
-                if container.defaultTTSEngine != nil {
-                    Text("已缓冲 \(audio.prefetchedCount) 句")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
+            } else {
+                ProgressView(value: audio.segments.isEmpty ? 0 : 1)
+                    .tint(ReadingTheme.accent)
             }
+            HStack {
+                Text(audio.segments.isEmpty ? "准备朗读" : "第 \(current) / \(total) 句")
+                Spacer()
+                Text(audio.isSynthesizing ? "缓冲中…" : "\(pct)%")
+            }
+            .font(.caption2.monospacedDigit())
+            .foregroundStyle(ReadingTheme.secondaryInk)
         }
     }
+
+    // MARK: - 主播放控制区
 
     private var transportControls: some View {
-        HStack(spacing: 42) {
-            Button { audio.previousSegment() } label: {
-                Image(systemName: "backward.fill").font(.title2)
+        HStack(spacing: 34) {
+            Button {
+                audio.previousSegment()
+            } label: {
+                Image(systemName: "backward.fill")
+                    .font(.title2)
+                    .frame(width: 44, height: 44)
             }
-            .foregroundStyle(.primary)
+            .disabled(audio.currentSegmentIndex <= 0)
 
             Button {
-                if audio.isPlaying {
-                    audio.pause()
-                } else if !audio.segments.isEmpty {
-                    audio.togglePlayPause()
-                } else {
-                    Task { await startPlayback() }
-                }
+                handlePlayPauseTap()
             } label: {
-                Image(systemName: audio.isPlaying ? "pause.circle.fill" : "play.circle.fill")
-                    .font(.system(size: 64))
-                    .foregroundStyle(ReadingTheme.accent)
+                ZStack {
+                    Circle()
+                        .fill(ReadingTheme.accent)
+                        .frame(width: 66, height: 66)
+                    if audio.isSynthesizing {
+                        ProgressView().tint(ReadingTheme.canvas)
+                    } else {
+                        Image(systemName: audio.isPlaying ? "pause.fill" : "play.fill")
+                            .font(.title2.weight(.bold))
+                            .foregroundStyle(ReadingTheme.canvas)
+                    }
+                }
             }
+            .buttonStyle(.plain)
 
-            Button { audio.nextSegment() } label: {
-                Image(systemName: "forward.fill").font(.title2)
+            Button {
+                audio.nextSegment()
+            } label: {
+                Image(systemName: "forward.fill")
+                    .font(.title2)
+                    .frame(width: 44, height: 44)
             }
-            .foregroundStyle(.primary)
+            .disabled(audio.segments.isEmpty)
         }
-        .padding(.vertical, 6)
+        .foregroundStyle(ReadingTheme.accent)
     }
 
-    /// 统一 5 键图文操作栏：所有按键严格「等宽 + 上图标/数值 + 下双字中文标签」。
+    // MARK: - 统一 5 键图文底部操作栏
+
     private var unifiedActionToolbar: some View {
         HStack(spacing: 0) {
-            toolbarItem(
-                topText: String(format: "%.1fx", audio.speechRate),
-                icon: nil,
-                label: "倍速",
-                isActive: abs(audio.speechRate - 1.0) > 0.05
-            ) {
-                showSpeedSheet = true
-            }
-            toolbarItem(
-                topText: nil,
-                icon: "timer",
-                label: audio.sleepMinutesRemaining.map { "\($0)分" } ?? "定时",
-                isActive: audio.sleepMinutesRemaining != nil
-            ) {
-                showTimerSheet = true
-            }
-            toolbarItem(
-                topText: nil,
-                icon: AmbientNoisePlayer.shared.kind == .off ? "cloud.rain" : AmbientNoisePlayer.shared.kind.icon,
-                label: "氛围",
-                isActive: AmbientNoisePlayer.shared.kind != .off
-            ) {
-                showAmbientSheet = true
-            }
-            toolbarItem(
-                topText: nil,
-                icon: "waveform.circle",
-                label: "声源",
-                isActive: container.defaultTTSEngine != nil
-            ) {
-                showTTSSettings = true
-            }
-            toolbarItem(
-                topText: nil,
-                icon: "slider.horizontal.3",
-                label: "设置",
-                isActive: false
-            ) {
-                showQuickOptions = true
-            }
+            toolbarItem(label: "倍速") {
+                Text(String(format: "%.1fx", audio.speechRate))
+                    .font(.system(size: 16, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+            } action: { showSpeedSheet = true }
+
+            toolbarItem(label: audio.sleepMinutesRemaining.map { "\($0)分" } ?? "定时") {
+                Image(systemName: audio.sleepMinutesRemaining == nil ? "timer" : "timer.circle.fill")
+                    .font(.system(size: 18, weight: .medium))
+            } action: { showTimerSheet = true }
+
+            toolbarItem(label: "氛围") {
+                Image(systemName: AmbientNoisePlayer.shared.kind == .off ? "cloud.rain" : "cloud.rain.fill")
+                    .font(.system(size: 18, weight: .medium))
+            } action: { showAmbientSheet = true }
+
+            toolbarItem(label: "声源") {
+                Image(systemName: "waveform.circle")
+                    .font(.system(size: 18, weight: .medium))
+            } action: { showTTSSettings = true }
+
+            toolbarItem(label: "设置") {
+                Image(systemName: "slider.horizontal.3")
+                    .font(.system(size: 18, weight: .medium))
+            } action: { showQuickOptions = true }
         }
-        .padding(.vertical, 12)
+        .padding(.vertical, 10)
         .background(ReadingTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(ReadingTheme.separator.opacity(0.45), lineWidth: 0.5)
+        }
     }
 
-    private func toolbarItem(
-        topText: String?,
-        icon: String?,
+    private func toolbarItem<Icon: View>(
         label: String,
-        isActive: Bool,
+        @ViewBuilder icon: () -> Icon,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
             VStack(spacing: 5) {
-                Group {
-                    if let topText {
-                        Text(topText)
-                            .font(.system(size: 16, weight: .bold, design: .rounded))
-                            .monospacedDigit()
-                    } else if let icon {
-                        Image(systemName: icon)
-                            .font(.system(size: 18, weight: .medium))
-                    }
-                }
-                .frame(height: 22)
-                .foregroundStyle(isActive ? ReadingTheme.accent : .primary)
-
+                icon()
+                    .frame(height: 22)
+                    .foregroundStyle(ReadingTheme.accent)
                 Text(label)
                     .font(.caption2.weight(.medium))
-                    .foregroundStyle(isActive ? ReadingTheme.accent : .secondary)
+                    .foregroundStyle(ReadingTheme.secondaryInk)
                     .lineLimit(1)
             }
             .frame(maxWidth: .infinity)
@@ -275,21 +374,53 @@ struct PureReadImmersiveAudioSheet: View {
         .buttonStyle(.plain)
     }
 
-    private func startPlayback() async {
-        audio.onRequestNextChapter = onRequestNextChapter
-        let engine = container.defaultTTSEngine
-        let key: String?
-        if let engine {
-            key = await container.ttsConfigStore.loadAPIKey(forEngineId: engine.id)
-        } else {
-            key = nil
+    private var quickOptionsSheet: some View {
+        ReadingNavigationStack {
+            Form {
+                Section("听书偏好") {
+                    Toggle("对话角色自动变调区分", isOn: $audio.enableDialoguePitch)
+                    Toggle("字幕跟随当前朗读句", isOn: $followActiveSentence)
+                    Button("管理在线语音与音色") {
+                        showQuickOptions = false
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                            showTTSSettings = true
+                        }
+                    }
+                }
+            }
+            .navigationTitle("听书设置")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { showQuickOptions = false }
+                }
+            }
         }
-        audio.startReading(
-            bookTitle: book.name,
-            chapterTitle: chapterTitle,
-            text: chapterBody,
-            engine: engine,
-            apiKey: key
-        )
+        .readingScrollableHalfSheet(fraction: 0.36)
+    }
+
+    private func handlePlayPauseTap() {
+        if audio.segments.isEmpty {
+            Task {
+                let engine = container.defaultTTSEngine
+                let key: String?
+                if let engine {
+                    key = await container.ttsConfigStore.loadAPIKey(forEngineId: engine.id)
+                } else {
+                    key = nil
+                }
+                audio.onRequestNextChapter = onRequestNextChapter
+                audio.startReading(
+                    book: book,
+                    bookTitle: book.name,
+                    chapterTitle: chapterTitle,
+                    text: chapterBody,
+                    engine: engine,
+                    apiKey: key
+                )
+            }
+        } else {
+            audio.togglePlayPause()
+        }
     }
 }

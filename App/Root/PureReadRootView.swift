@@ -1,43 +1,220 @@
+import PureReadModels
 import SwiftUI
 
-enum PureReadTab: Hashable {
+enum PureReadTab: String, CaseIterable, Identifiable, Hashable {
     case bookshelf
     case search
-    case sources
     case settings
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .bookshelf: return "书架"
+        case .search: return "找书"
+        case .settings: return "我的"
+        }
+    }
+    var icon: String {
+        switch self {
+        case .bookshelf: return "book.fill"
+        case .search: return "magnifyingglass"
+        case .settings: return "person.crop.circle"
+        }
+    }
+}
+
+private enum PureReadSidebarDestination: String, CaseIterable, Identifiable, Hashable {
+    case bookshelf = "书架"
+    case search = "找书"
+    case sources = "书源管理"
+    case statistics = "阅读统计"
+    case settings = "我的"
+
+    var id: String { rawValue }
+    var icon: String {
+        switch self {
+        case .bookshelf: return "book.fill"
+        case .search: return "magnifyingglass"
+        case .sources: return "globe"
+        case .statistics: return "chart.bar"
+        case .settings: return "person.crop.circle"
+        }
+    }
 }
 
 struct PureReadRootView: View {
     @EnvironmentObject private var container: PureReadAppContainer
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+
     @State private var selectedTab: PureReadTab = .bookshelf
+    @State private var sidebarSelection: PureReadSidebarDestination? = .bookshelf
+    @State private var showMiniPlayerSheet = false
 
     var body: some View {
+        ZStack(alignment: .bottom) {
+            if horizontalSizeClass == .regular {
+                iPadSidebarShell
+            } else {
+                iPhoneTabShell
+            }
+
+            PureReadGlobalMiniAudioBar(
+                audio: container.audioController,
+                bottomInset: horizontalSizeClass == .regular ? 16 : 58
+            ) {
+                showMiniPlayerSheet = true
+            }
+        }
+        .tint(ReadingTheme.accent)
+        .toggleStyle(SwitchToggleStyle(tint: ReadingTheme.toggleTint))
+        .id(container.useOLEDPureBlack)
+        .sheet(isPresented: $showMiniPlayerSheet) {
+            let book = container.audioController.activeBook ?? PureReadBook(
+                bookUrl: "audio://current",
+                name: container.audioController.currentBookTitle
+            )
+            PureReadImmersiveAudioSheet(
+                audio: container.audioController,
+                book: book,
+                chapterTitle: container.audioController.currentChapterTitle,
+                chapterBody: container.audioController.activeChapterBody
+            )
+            .environmentObject(container)
+        }
+    }
+
+    private var iPhoneTabShell: some View {
         TabView(selection: $selectedTab) {
             PureReadBookshelfView()
                 .tabItem {
-                    Label("书架", systemImage: "books.vertical")
+                    Label(PureReadTab.bookshelf.title, systemImage: PureReadTab.bookshelf.icon)
                 }
                 .tag(PureReadTab.bookshelf)
 
             PureReadSearchView()
                 .tabItem {
-                    Label("找书", systemImage: "magnifyingglass")
+                    Label(PureReadTab.search.title, systemImage: PureReadTab.search.icon)
                 }
                 .tag(PureReadTab.search)
 
-            PureReadSourcesView()
-                .tabItem {
-                    Label("书源", systemImage: "shippingbox")
-                }
-                .tag(PureReadTab.sources)
-
             PureReadSettingsView()
                 .tabItem {
-                    Label("我的", systemImage: "person.crop.circle")
+                    Label(PureReadTab.settings.title, systemImage: PureReadTab.settings.icon)
                 }
                 .tag(PureReadTab.settings)
         }
-        .tint(ReadingTheme.accent)
+    }
+
+    @ViewBuilder
+    private var iPadSidebarShell: some View {
+        if #available(iOS 16.0, *) {
+            NavigationSplitView {
+                List(PureReadSidebarDestination.allCases, selection: $sidebarSelection) { dest in
+                    Label(dest.rawValue, systemImage: dest.icon)
+                        .tag(dest)
+                }
+                .listStyle(.sidebar)
+                .navigationTitle("纯阅")
+            } detail: {
+                switch sidebarSelection ?? .bookshelf {
+                case .bookshelf:
+                    PureReadBookshelfView()
+                case .search:
+                    PureReadSearchView()
+                case .sources:
+                    ReadingNavigationStack {
+                        PureReadSourcesView()
+                    }
+                case .statistics:
+                    ReadingNavigationStack {
+                        PureReadStatisticsView()
+                    }
+                case .settings:
+                    PureReadSettingsView()
+                }
+            }
+        } else {
+            iPhoneTabShell
+        }
+    }
+}
+
+/// 全局悬浮听书迷你栏：后台听书时浮现在 TabBar / 底部上方，随时暂停/续播或点击展开沉浸听书面板。
+struct PureReadGlobalMiniAudioBar: View {
+    @ObservedObject var audio: PureReadAudioPlaybackController
+    let bottomInset: CGFloat
+    let onExpand: () -> Void
+
+    var body: some View {
+        if audio.hasActiveSession {
+            HStack(spacing: 12) {
+                PureReadBookCoverView(
+                    title: audio.currentBookTitle,
+                    author: audio.activeBook?.author ?? "",
+                    coverURL: audio.activeBook?.customCoverUrl ?? audio.activeBook?.coverUrl,
+                    cornerRadius: 6
+                )
+                .frame(width: 32, height: 42)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(audio.currentBookTitle)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(ReadingTheme.ink)
+                        .lineLimit(1)
+                    Text(audio.currentSegmentText.isEmpty ? audio.currentChapterTitle : audio.currentSegmentText)
+                        .font(.caption)
+                        .foregroundStyle(ReadingTheme.secondaryInk)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 4)
+
+                Button {
+                    audio.togglePlayPause()
+                } label: {
+                    ZStack {
+                        Circle()
+                            .stroke(ReadingTheme.separator, lineWidth: 2)
+                        Circle()
+                            .trim(from: 0, to: audio.progressFraction)
+                            .stroke(ReadingTheme.accent, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                            .rotationEffect(.degrees(-90))
+                        if audio.isSynthesizing {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Image(systemName: audio.isPlaying ? "pause.fill" : "play.fill")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(ReadingTheme.ink)
+                        }
+                    }
+                    .frame(width: 34, height: 34)
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    audio.stop()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(ReadingTheme.secondaryInk)
+                        .frame(width: 28, height: 28)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(ReadingTheme.separator.opacity(0.75), lineWidth: 0.6)
+            }
+            .shadow(color: .black.opacity(0.10), radius: 14, y: 4)
+            .padding(.horizontal, 16)
+            .padding(.bottom, bottomInset)
+            .onTapGesture { onExpand() }
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+            .animation(.easeInOut(duration: 0.2), value: audio.hasActiveSession)
+        }
     }
 }
 
