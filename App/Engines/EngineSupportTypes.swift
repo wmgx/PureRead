@@ -433,14 +433,27 @@ private struct PureReadInteractivePopEnabler: UIViewControllerRepresentable {
             }
         }
 
+        private func isSuppressed(for nav: UINavigationController) -> Bool {
+            if nav.presentedViewController != nil { return true }
+            if nav.presentingViewController == nil && PureReadEdgeBackSettings.suppressGlobalEdgeBack {
+                return true
+            }
+            return false
+        }
+
+        private func canGoBack(in nav: UINavigationController) -> Bool {
+            nav.viewControllers.count > 1 || nav.presentingViewController != nil
+        }
+
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-            guard let nav = navController, let hostView = nav.view, nav.viewControllers.count > 1 else { return false }
+            guard let nav = navController, let hostView = nav.view, canGoBack(in: nav) else { return false }
             let dampedEnabled = PureReadEdgeBackSettings.isEnabled
+            let suppressed = isSuppressed(for: nav)
             if gestureRecognizer === nav.interactivePopGestureRecognizer {
-                return !dampedEnabled && !PureReadEdgeBackSettings.suppressGlobalEdgeBack
+                return nav.viewControllers.count > 1 && !dampedEnabled && !suppressed
             }
             if let pan = gestureRecognizer as? UIPanGestureRecognizer, pan === edgePanGesture {
-                guard dampedEnabled && !PureReadEdgeBackSettings.suppressGlobalEdgeBack else { return false }
+                guard dampedEnabled && !suppressed else { return false }
                 let loc = pan.location(in: hostView)
                 let vel = pan.velocity(in: hostView)
                 guard abs(vel.x) > abs(vel.y) * 1.15 else { return false }
@@ -463,10 +476,12 @@ private struct PureReadInteractivePopEnabler: UIViewControllerRepresentable {
             _ gestureRecognizer: UIGestureRecognizer,
             shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
         ) -> Bool {
-            guard !PureReadEdgeBackSettings.suppressGlobalEdgeBack,
+            guard let nav = navController,
+                  !isSuppressed(for: nav),
+                  canGoBack(in: nav),
                   let pan = gestureRecognizer as? UIPanGestureRecognizer,
                   pan === edgePanGesture,
-                  let hostView = navController?.view,
+                  let hostView = nav.view,
                   otherGestureRecognizer is UIPanGestureRecognizer,
                   otherGestureRecognizer !== pan else {
                 return false
@@ -478,7 +493,7 @@ private struct PureReadInteractivePopEnabler: UIViewControllerRepresentable {
         }
 
         @MainActor @objc func handleEdgePan(_ gesture: UIPanGestureRecognizer) {
-            guard let nav = navController, let hostView = nav.view, nav.viewControllers.count > 1 else {
+            guard let nav = navController, let hostView = nav.view, canGoBack(in: nav) else {
                 bubbleView?.hideAnimated()
                 return
             }
@@ -511,7 +526,11 @@ private struct PureReadInteractivePopEnabler: UIViewControllerRepresentable {
                 bubbleView?.hideAnimated()
                 wasArmed = false
                 if armed || quickFlick {
-                    nav.popViewController(animated: true)
+                    if nav.viewControllers.count > 1 {
+                        nav.popViewController(animated: true)
+                    } else if nav.presentingViewController != nil {
+                        nav.dismiss(animated: true)
+                    }
                 }
             case .cancelled, .failed:
                 bubbleView?.hideAnimated()

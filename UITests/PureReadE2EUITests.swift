@@ -225,6 +225,7 @@ final class PureReadE2EUITests: XCTestCase {
         let charTab = app.buttons["图鉴"].firstMatch
         XCTAssertTrue(charTab.waitForExistence(timeout: 4), "AI 伴读缺少「图鉴」分栏")
         charTab.tap()
+        XCTAssertTrue(app.buttons["全部已读"].waitForExistence(timeout: 4), "AI 图鉴页缺少与回顾统一的范围选择胶囊")
         saveScreenshot(named: "04b-ai-companion-characters")
 
         let closeAI = app.buttons["关闭"].firstMatch

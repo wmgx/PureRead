@@ -57,6 +57,19 @@ struct PureReadImmersiveAudioSheet: View {
             .padding(.horizontal, 20)
             .padding(.bottom, 12)
             .offset(y: max(0, dismissDragY))
+
+            PureReadDampedEdgeBackOverlay(
+                enabled: PureReadEdgeBackSettings.isEnabled
+                    && !showAmbientSheet
+                    && !showTTSSettings
+                    && !showVoicePicker
+                    && !showSpeedSheet
+                    && !showTimerSheet,
+                allowRightEdge: PureReadEdgeBackSettings.allowBothSides
+            ) {
+                dismiss()
+            }
+            .ignoresSafeArea()
         }
         .sheet(isPresented: $showAmbientSheet) {
             AmbientSoundPickerSheet(player: AmbientNoisePlayer.shared)

@@ -553,9 +553,14 @@ struct PureReadReaderView: View {
             .components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
-        for line in lines {
-            if currentPageIndex == 0 && !title.isEmpty && line == title { continue }
-            if line.count >= 2 { return String(line.prefix(36)) }
+        let candidates = lines.filter { line in
+            !(currentPageIndex == 0 && !title.isEmpty && line == title)
+        }
+        if let substantial = candidates.first(where: { $0.count >= 8 }) {
+            return String(substantial.prefix(36))
+        }
+        if let short = candidates.first(where: { $0.count >= 2 }) {
+            return String(short.prefix(36))
         }
         return lines.first.map { String($0.prefix(36)) }
     }
@@ -1013,8 +1018,9 @@ struct PureReadReaderView: View {
                 .ignoresSafeArea()
             }
 
-            // 阅读页内悬浮朗读胶囊（置于 chromeOverlay 与侧滑层之上，呼出菜单或贴边折叠时依然可随时点击与拖动）
-            if hasAudioOverlayForThisBook && !showTOCDrawer && !showSettingsSheet && !showAudioSheet && activeSelectedText == nil {
+            // 阅读页内悬浮朗读胶囊（保持挂载并通过透明度/交互切换隐藏，避免进出沉浸听书后位置重置）
+            if hasAudioOverlayForThisBook {
+                let capsuleVisible = !showTOCDrawer && !showSettingsSheet && !showAudioSheet && activeSelectedText == nil
                 PureReadReaderFloatingAudioCapsule(
                     audio: container.audioController,
                     book: activeBook,
@@ -1046,6 +1052,8 @@ struct PureReadReaderView: View {
                         startSpeakingCurrentChapter(fromExcerpt: currentPageFirstReadableSnippet)
                     }
                 )
+                .opacity(capsuleVisible ? 1 : 0)
+                .allowsHitTesting(capsuleVisible)
             }
 
             // 护眼暖光滤镜置于最顶层（非阻断触控），确保分页与滚动正文区域完整生效
@@ -2526,7 +2534,7 @@ struct PureReadReaderView: View {
                     if hasAudioOverlayForThisBook {
                         container.audioController.togglePlayPause()
                     } else {
-                        startSpeakingCurrentChapter(fromExcerpt: nil)
+                        startSpeakingCurrentChapter(fromExcerpt: currentPageFirstReadableSnippet)
                     }
                 }
                 .accessibilityIdentifier("reader.audioButton")
@@ -3150,6 +3158,22 @@ struct PureReadReaderView: View {
                     .offset(y: max(0, settingsSheetDragOffset))
                 }
                 .animation(.easeInOut(duration: 0.18), value: isPreviewing)
+
+                PureReadDampedEdgeBackOverlay(
+                    enabled: PureReadEdgeBackSettings.isEnabled && !isPreviewing,
+                    allowRightEdge: PureReadEdgeBackSettings.allowBothSides
+                ) {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        if showMoreSettings {
+                            showMoreSettings = false
+                        } else {
+                            showSettingsSheet = false
+                            activePreviewSlider = nil
+                            settingsSheetDragOffset = 0
+                        }
+                    }
+                }
+                .ignoresSafeArea()
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
         }
@@ -4301,10 +4325,10 @@ struct PureReadReaderView: View {
         case .toggleBookmark:
             Task { await toggleCurrentChapterBookmark() }
         case .toggleSpeech:
-            if container.audioController.isPlaying {
-                container.audioController.pause()
+            if hasAudioOverlayForThisBook {
+                container.audioController.togglePlayPause()
             } else {
-                startSpeakingCurrentChapter(fromExcerpt: nil)
+                startSpeakingCurrentChapter(fromExcerpt: currentPageFirstReadableSnippet)
             }
         case .editContent:
             editContentDraft = chapterBody

@@ -151,16 +151,22 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
     static func findStartingSegmentIndex(in segments: [PureReadDialogueSegment], matching startingAtText: String?) -> Int {
         guard let needleRaw = startingAtText?.trimmingCharacters(in: .whitespacesAndNewlines),
               !needleRaw.isEmpty else { return 0 }
-        let prefix = String(needleRaw.prefix(24))
+        let prefix24 = String(needleRaw.prefix(24))
         if let exact = segments.firstIndex(where: { $0.text == needleRaw }) {
             return exact
         }
-        if let forward = segments.firstIndex(where: { $0.text.contains(prefix) }) {
+        if let forward = segments.firstIndex(where: { $0.text.contains(prefix24) }) {
             return forward
         }
-        if prefix.count >= 6,
+        if needleRaw.count >= 12 {
+            let prefix12 = String(needleRaw.prefix(12))
+            if let forwardShort = segments.firstIndex(where: { $0.text.contains(prefix12) }) {
+                return forwardShort
+            }
+        }
+        if needleRaw.count >= 6,
            let reverse = segments.firstIndex(where: {
-               $0.text.count >= 6 && prefix.contains(String($0.text.prefix(min(18, $0.text.count))))
+               $0.text.count >= 6 && needleRaw.contains(String($0.text.prefix(min(18, $0.text.count))))
            }) {
             return reverse
         }

@@ -357,9 +357,9 @@ struct PureReadReaderFloatingAudioCapsule: View {
     let onReturnToSpokenPosition: () -> Void
     let onSpeakFromCurrentPage: () -> Void
 
-    @State private var isCollapsed = false
-    @State private var dockTrailing = true
-    @State private var verticalOffset: CGFloat = 0
+    @AppStorage("pureread.audioCapsule.isCollapsed") private var isCollapsed = false
+    @AppStorage("pureread.audioCapsule.dockTrailing") private var dockTrailing = true
+    @AppStorage("pureread.audioCapsule.verticalOffset") private var verticalOffset: Double = 0
     @State private var dragDelta: CGSize = .zero
     @State private var bufferSpinnerAngle: Double = 0
 
@@ -371,9 +371,13 @@ struct PureReadReaderFloatingAudioCapsule: View {
     var body: some View {
         GeometryReader { geo in
             let bottomDriftBarHeight: CGFloat = (isViewingDifferentPosition && !liftForBottomChrome) ? 56 : 0
-            let baseBottom: CGFloat = liftForBottomChrome ? 216 : (footerClearance + 14 + bottomDriftBarHeight)
-            let maxUp = -max(60, geo.size.height - baseBottom - 116)
-            let clampedVertical = min(0, max(maxUp, verticalOffset + dragDelta.height))
+            let footerBase: CGFloat = footerClearance + 14 + bottomDriftBarHeight
+            let maxUp = -max(60, geo.size.height - footerBase - 116)
+            // 仅当悬浮球停靠在底栏覆盖区内时才平滑上移避让，停靠在中上部时不位移
+            let chromeMinLift: CGFloat = liftForBottomChrome ? -max(0, 216 - footerBase) : 0
+            let savedY = CGFloat(verticalOffset)
+            let effectiveAnchorY = min(chromeMinLift, savedY)
+            let clampedVertical = min(chromeMinLift, max(maxUp, effectiveAnchorY + dragDelta.height))
             let horizontalFollow: CGFloat = isCollapsed
                 ? (dockTrailing ? min(0, max(-32, dragDelta.width)) : max(0, min(32, dragDelta.width)))
                 : dragDelta.width
@@ -441,9 +445,9 @@ struct PureReadReaderFloatingAudioCapsule: View {
                                 dragDelta = value.translation
                             }
                             .onEnded { value in
-                                let clampedY = min(0, max(maxUp, verticalOffset + value.translation.height))
+                                let clampedY = min(0, max(maxUp, effectiveAnchorY + value.translation.height))
                                 withAnimation(.spring(response: 0.30, dampingFraction: 0.85)) {
-                                    verticalOffset = clampedY
+                                    verticalOffset = Double(clampedY)
                                     if isCollapsed {
                                         if (dockTrailing && value.translation.width < -24) || (!dockTrailing && value.translation.width > 24) {
                                             UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -465,12 +469,12 @@ struct PureReadReaderFloatingAudioCapsule: View {
                     if !dockTrailing { Spacer() }
                 }
                 .padding(.horizontal, isCollapsed ? 0 : 12)
-                .padding(.bottom, baseBottom)
+                .padding(.bottom, footerBase)
                 .offset(x: horizontalFollow, y: clampedVertical)
                 .animation(.spring(response: 0.30, dampingFraction: 0.85), value: liftForBottomChrome)
                 .animation(.spring(response: 0.30, dampingFraction: 0.85), value: isViewingDifferentPosition)
                 .onChange(of: geo.size.height) { _ in
-                    verticalOffset = min(0, max(maxUp, verticalOffset))
+                    verticalOffset = Double(min(0, max(maxUp, CGFloat(verticalOffset))))
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)

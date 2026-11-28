@@ -28,14 +28,6 @@ private enum AIRecapScope: String, CaseIterable, Identifiable {
     }
 }
 
-private enum AICharacterWindow: String, CaseIterable, Identifiable {
-    case recent3 = "近 3 章"
-    case recent5 = "近 5 章"
-    case recent10 = "近 10 章"
-    case allRead = "全部已读"
-    var id: String { rawValue }
-}
-
 private enum AICharacterSortOrder: String, CaseIterable, Identifiable {
     case frequency = "按出场频次"
     case firstSeen = "按首次出场"
@@ -239,7 +231,6 @@ struct PureReadAICompanionSheet: View {
     @State private var recapTask: Task<Void, Never>? = nil
     @State private var showAllDigests: Bool = false
 
-    @State private var characterWindow: AICharacterWindow = .allRead
     @State private var characterSort: AICharacterSortOrder = .frequency
     @State private var characterSearch: String = ""
     @State private var allowSpoilerWholeBook: Bool = false
@@ -472,21 +463,7 @@ struct PureReadAICompanionSheet: View {
                     Button {
                         startWindowCharacterAnalysis()
                     } label: {
-                        Label("同步回顾与图鉴", systemImage: "arrow.triangle.2.circlepath")
-                    }
-                    Section("分析范围") {
-                        ForEach(AICharacterWindow.allCases) { w in
-                            Button {
-                                characterWindow = w
-                                startWindowCharacterAnalysis()
-                            } label: {
-                                if characterWindow == w {
-                                    Label(w.rawValue, systemImage: "checkmark")
-                                } else {
-                                    Text(w.rawValue)
-                                }
-                            }
-                        }
+                        Label("同步回顾与图鉴（\(recapScope.rawValue)）", systemImage: "arrow.triangle.2.circlepath")
                     }
                     Divider()
                     Button { showAISettings = true } label: {
@@ -861,6 +838,31 @@ struct PureReadAICompanionSheet: View {
         }
     }
 
+    /// 回顾与图鉴共用的页内范围选择器（全部已读 / 近 3 章 / 近 5 章 / 近 10 章）。
+    private var sharedScopeSelectorPills: some View {
+        HStack(spacing: 6) {
+            ForEach(AIRecapScope.allCases) { scope in
+                let selected = recapScope == scope
+                Button {
+                    recapScope = scope
+                } label: {
+                    Text(scope.rawValue)
+                        .font(.caption.weight(selected ? .semibold : .medium))
+                        .foregroundStyle(selected ? ReadingTheme.onAccent : ReadingTheme.ink)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                        .background(
+                            selected ? ReadingTheme.accentFill : ReadingTheme.flatCard,
+                            in: Capsule()
+                        )
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
     private var recapView: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
@@ -891,29 +893,9 @@ struct PureReadAICompanionSheet: View {
                     .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
 
-                // 回顾范围胶囊（含「全部已读」与近期聚焦）+ 生成/同步主按钮
+                // 回顾与图鉴统一范围胶囊（含「全部已读」与近期聚焦）+ 生成/同步主按钮
                 VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 6) {
-                        ForEach(AIRecapScope.allCases) { scope in
-                            let selected = recapScope == scope
-                            Button {
-                                recapScope = scope
-                            } label: {
-                                Text(scope.rawValue)
-                                    .font(.caption.weight(selected ? .semibold : .medium))
-                                    .foregroundStyle(selected ? ReadingTheme.onAccent : ReadingTheme.ink)
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.85)
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 8)
-                                    .background(
-                                        selected ? ReadingTheme.accentFill : ReadingTheme.flatCard,
-                                        in: Capsule()
-                                    )
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
+                    sharedScopeSelectorPills
 
                     Button {
                         generateRecap()
@@ -1192,6 +1174,9 @@ struct PureReadAICompanionSheet: View {
                 }
 
                 sharedAnalysisProgressCard
+
+                // 与「回顾」页完全统一的范围选择胶囊
+                sharedScopeSelectorPills
 
                 // 二级统计行 + 共享同步回顾与图鉴
                 HStack(spacing: 8) {
@@ -1561,7 +1546,7 @@ struct PureReadAICompanionSheet: View {
         }
         let valid = chapters.filter { !$0.isVolume && $0.index <= chapterIndex }.map(\.index)
         let target: [Int]
-        switch characterWindow {
+        switch recapScope {
         case .recent3: target = Array(valid.suffix(3))
         case .recent5: target = Array(valid.suffix(5))
         case .recent10: target = Array(valid.suffix(10))
@@ -1573,7 +1558,7 @@ struct PureReadAICompanionSheet: View {
                 chapters: chapters,
                 targetIndices: target.isEmpty ? [chapterIndex] : target
             )
-            Toast.show("正在同步回顾与图鉴，可继续阅读")
+            Toast.show("正在同步回顾与图鉴（\(recapScope.rawValue)），可继续阅读")
         }
     }
 
