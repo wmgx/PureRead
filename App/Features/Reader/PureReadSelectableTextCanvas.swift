@@ -12,6 +12,11 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
     let lineSpacing: CGFloat
     let paragraphSpacing: CGFloat
     let textColor: UIColor
+    var fontName: String = ""
+    var letterSpacing: CGFloat = 0
+    var justified: Bool = true
+    var highlights: [ReadingHighlight] = []
+    var isDark: Bool = false
     @Binding var selectedText: String?
     @Binding var selectedRect: CGRect?
     let clearSelectionToken: UUID
@@ -136,7 +141,8 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
 
         var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
         textColor.getRed(&r, green: &g, blue: &b, alpha: &a)
-        let signature = "\(text.hashValue)|\(text.count)|\(chapterTitle ?? "")|\(Int(fontSize * 10))|\(Int(lineSpacing * 10))|\(Int(paragraphSpacing * 10))|\(Int(r * 255))-\(Int(g * 255))-\(Int(b * 255))"
+        let hlSig = highlights.map { "\($0.id):\($0.color.rawValue):\($0.style.rawValue):\($0.quote.count)" }.joined(separator: ",")
+        let signature = "\(text.hashValue)|\(text.count)|\(chapterTitle ?? "")|\(fontName)|\(Int(fontSize * 10))|\(Int(lineSpacing * 10))|\(Int(paragraphSpacing * 10))|\(Int(letterSpacing * 10))|\(justified)|\(isDark)|\(Int(r * 255))-\(Int(g * 255))-\(Int(b * 255))|\(hlSig.hashValue)"
 
         guard context.coordinator.lastRenderSignature != signature else { return }
         context.coordinator.lastRenderSignature = signature
@@ -144,17 +150,20 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
         let style = NSMutableParagraphStyle()
         style.lineSpacing = lineSpacing
         style.paragraphSpacing = paragraphSpacing
-        style.alignment = .justified
+        style.alignment = justified ? .justified : .left
         style.lineBreakMode = .byWordWrapping
 
-        let attributed = NSMutableAttributedString(
-            string: text,
-            attributes: [
-                .font: UIFont.systemFont(ofSize: fontSize),
-                .foregroundColor: textColor,
-                .paragraphStyle: style
-            ]
-        )
+        let fontKind = PureReadReaderFont.resolve(fontName)
+        var baseAttrs: [NSAttributedString.Key: Any] = [
+            .font: fontKind.uiFont(size: fontSize, bold: false),
+            .foregroundColor: textColor,
+            .paragraphStyle: style
+        ]
+        if abs(letterSpacing) > 0.05 {
+            baseAttrs[.kern] = letterSpacing
+        }
+
+        let attributed = NSMutableAttributedString(string: text, attributes: baseAttrs)
         if let title = chapterTitle, !title.isEmpty, text.hasPrefix(title) {
             let titleRange = NSRange(location: 0, length: (title as NSString).length)
             let titleStyle = NSMutableParagraphStyle()
@@ -162,9 +171,45 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
             titleStyle.paragraphSpacing = paragraphSpacing + 10
             titleStyle.alignment = .left
             attributed.addAttributes([
-                .font: UIFont.boldSystemFont(ofSize: fontSize + 5),
+                .font: fontKind.uiFont(size: fontSize + 5, bold: true),
                 .paragraphStyle: titleStyle
             ], range: titleRange)
+        }
+
+        // 内联渲染本章所有保存的彩色高亮 / 下划线 / 波浪线
+        if !highlights.isEmpty {
+            let nsText = text as NSString
+            for hl in highlights {
+                let needle = hl.quote.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !needle.isEmpty else { continue }
+                var searchRange = NSRange(location: 0, length: nsText.length)
+                let rgb = hl.color.rgb(isDark: isDark)
+                let tint = UIColor(red: rgb.red, green: rgb.green, blue: rgb.blue, alpha: 1.0)
+                while searchRange.location < nsText.length {
+                    let found = nsText.range(of: needle, options: [], range: searchRange)
+                    guard found.location != NSNotFound, found.length > 0 else { break }
+                    switch hl.style {
+                    case .marker:
+                        attributed.addAttribute(
+                            .backgroundColor,
+                            value: tint.withAlphaComponent(isDark ? 0.34 : 0.36),
+                            range: found
+                        )
+                    case .underline:
+                        attributed.addAttributes([
+                            .underlineStyle: NSUnderlineStyle.single.rawValue,
+                            .underlineColor: tint
+                        ], range: found)
+                    case .wavy:
+                        attributed.addAttributes([
+                            .underlineStyle: (NSUnderlineStyle.patternDot.rawValue | NSUnderlineStyle.thick.rawValue),
+                            .underlineColor: tint
+                        ], range: found)
+                    }
+                    let nextLoc = found.location + found.length
+                    searchRange = NSRange(location: nextLoc, length: max(0, nsText.length - nextLoc))
+                }
+            }
         }
         uiView.attributedText = attributed
     }

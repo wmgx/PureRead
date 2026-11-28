@@ -1,4 +1,5 @@
 import PureReadFoundation
+import PureReadModels
 import SwiftUI
 import UIKit
 
@@ -12,11 +13,20 @@ struct PureReadKnowledgeHubView: View {
         var id: String { rawValue }
     }
 
+    enum SortOrder: String, CaseIterable, Identifiable {
+        case newest = "最新优先"
+        case oldest = "最早优先"
+        case bookName = "按书名"
+        var id: String { rawValue }
+    }
+
     @Environment(\.colorScheme) private var colorScheme
     @EnvironmentObject private var container: PureReadAppContainer
 
     @State private var highlights: [ReadingHighlight] = []
+    @State private var bookmarks: [PureReadBookmark] = []
     @State private var activeTab: HubTab = .all
+    @State private var sortOrder: SortOrder = .newest
     @State private var searchText = ""
     @State private var selectedColor: HighlightColor? = nil
     @State private var selectedBookName: String? = nil
@@ -24,14 +34,16 @@ struct PureReadKnowledgeHubView: View {
     @State private var isSelecting = false
     @State private var selectedIDs: Set<String> = []
     @State private var selectedForCard: ReadingHighlight? = nil
+    @State private var editingHighlight: ReadingHighlight? = nil
+    @State private var jumpBook: PureReadBook? = nil
     @State private var reviewIndex: Int = 0
 
     private var distinctBooks: [String] {
-        Array(Set(highlights.map(\.bookName))).sorted()
+        Array(Set(highlights.map(\.bookName) + bookmarks.map(\.bookName))).sorted()
     }
 
     private var filtered: [ReadingHighlight] {
-        highlights.filter { item in
+        let base = highlights.filter { item in
             if (activeTab == .notes || quickOnlyNotes) && !item.hasNote { return false }
             if let selectedColor, item.color != selectedColor { return false }
             if let selectedBookName, item.bookName != selectedBookName { return false }
@@ -41,6 +53,28 @@ struct PureReadKnowledgeHubView: View {
                 || item.note.lowercased().contains(q)
                 || item.bookName.lowercased().contains(q)
                 || item.chapterTitle.lowercased().contains(q)
+        }
+        switch sortOrder {
+        case .newest: return base.sorted { $0.updatedAt > $1.updatedAt }
+        case .oldest: return base.sorted { $0.updatedAt < $1.updatedAt }
+        case .bookName: return base.sorted { $0.bookName.localizedStandardCompare($1.bookName) == .orderedAscending }
+        }
+    }
+
+    private var filteredBookmarks: [PureReadBookmark] {
+        let base = bookmarks.filter { bm in
+            if let selectedBookName, bm.bookName != selectedBookName { return false }
+            let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if q.isEmpty { return true }
+            return bm.bookName.lowercased().contains(q)
+                || bm.chapterTitle.lowercased().contains(q)
+                || bm.excerpt.lowercased().contains(q)
+                || bm.note.lowercased().contains(q)
+        }
+        switch sortOrder {
+        case .newest: return base.sorted { $0.createdAt > $1.createdAt }
+        case .oldest: return base.sorted { $0.createdAt < $1.createdAt }
+        case .bookName: return base.sorted { $0.bookName.localizedStandardCompare($1.bookName) == .orderedAscending }
         }
     }
 
@@ -62,7 +96,8 @@ struct PureReadKnowledgeHubView: View {
             if activeTab == .review {
                 dailyReviewDeck
             } else if activeTab == .bookmarks {
-                bookmarksPlaceholder
+                bookFilterOnlyRow
+                bookmarksListBody
             } else {
                 bookAndColorFilterRows
                 highlightListBody
@@ -77,31 +112,64 @@ struct PureReadKnowledgeHubView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .navigationBarTrailing) {
-                Button(isSelecting ? "完成" : "多选") {
-                    isSelecting.toggle()
-                    if !isSelecting { selectedIDs.removeAll() }
+                if activeTab != .review && activeTab != .bookmarks {
+                    Button(isSelecting ? "完成" : "多选") {
+                        isSelecting.toggle()
+                        if !isSelecting { selectedIDs.removeAll() }
+                    }
+                    .font(.subheadline)
                 }
-                .font(.subheadline)
 
-                Button {
-                    Task {
-                        let md = await container.highlightStore.exportMarkdown(for: filtered)
-                        if md.isEmpty {
-                            Toast.show("暂无可导出的笔记", kind: .information)
-                        } else {
-                            UIPasteboard.general.string = md
-                            Toast.show("已复制 Markdown 笔记（\(filtered.count) 条）")
+                Menu {
+                    Picker("排序方式", selection: $sortOrder) {
+                        ForEach(SortOrder.allCases) { s in
+                            Text(s.rawValue).tag(s)
                         }
+                    }
+                    Divider()
+                    Button {
+                        Task {
+                            let md = await container.highlightStore.exportMarkdown(for: filtered)
+                            if md.isEmpty {
+                                Toast.show("暂无可导出的划线笔记", kind: .information)
+                            } else {
+                                UIPasteboard.general.string = md
+                                Toast.show("已复制 Markdown 笔记（\(filtered.count) 条）")
+                            }
+                        }
+                    } label: {
+                        Label("复制划线 Markdown", systemImage: "doc.text")
+                    }
+                    Button {
+                        let enc = JSONEncoder()
+                        enc.outputFormatting = [.prettyPrinted]
+                        if let d = try? enc.encode(filteredBookmarks), let s = String(data: d, encoding: .utf8) {
+                            UIPasteboard.general.string = s
+                            Toast.show("已复制书签 JSON（\(filteredBookmarks.count) 条）")
+                        }
+                    } label: {
+                        Label("复制书签 JSON", systemImage: "bookmark")
                     }
                 } label: {
                     Image(systemName: "square.and.arrow.up")
                 }
-                .disabled(filtered.isEmpty)
             }
         }
         .task { await load() }
         .sheet(item: $selectedForCard) { item in
             PureReadQuoteCardSheet(highlight: item)
+        }
+        .sheet(item: $editingHighlight) { item in
+            PureReadHighlightEditorSheet(highlight: item) { updated in
+                Task {
+                    try? await container.highlightStore.upsert(updated)
+                    await load()
+                    Toast.show("摘录笔记已更新")
+                }
+            }
+        }
+        .fullScreenCover(item: $jumpBook) { target in
+            PureReadReaderView(book: target).environmentObject(container)
         }
     }
 
@@ -109,7 +177,7 @@ struct PureReadKnowledgeHubView: View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
                 .foregroundStyle(ReadingTheme.secondaryInk)
-            TextField("搜索摘录、想法、标签或书名", text: $searchText)
+            TextField("搜索摘录、想法、书签或书名", text: $searchText)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
             if !searchText.isEmpty {
@@ -135,7 +203,7 @@ struct PureReadKnowledgeHubView: View {
             metricDivider
             metricCell(value: "\(noteCount)", label: "想法")
             metricDivider
-            metricCell(value: "0", label: "书签")
+            metricCell(value: "\(bookmarks.count)", label: "书签")
             metricDivider
             metricCell(value: "\(distinctBooks.count)", label: "书籍")
         }
@@ -163,37 +231,53 @@ struct PureReadKnowledgeHubView: View {
             .frame(width: 0.5, height: 22)
     }
 
+    private var bookFilterOnlyRow: some View {
+        HStack {
+            bookFilterMenu
+            Spacer()
+            Text("\(filteredBookmarks.count) 个书签")
+                .font(.caption)
+                .foregroundStyle(ReadingTheme.secondaryInk)
+        }
+        .padding(.horizontal, 20)
+        .padding(.bottom, 10)
+    }
+
+    private var bookFilterMenu: some View {
+        Menu {
+            Button("全部书籍") { selectedBookName = nil }
+            Divider()
+            ForEach(distinctBooks, id: \.self) { name in
+                Button {
+                    selectedBookName = name
+                } label: {
+                    HStack {
+                        Text(name)
+                        if selectedBookName == name { Image(systemName: "checkmark") }
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "books.vertical")
+                    .font(.caption)
+                Text("按书筛选：\(selectedBookName ?? "全部书籍")")
+                    .font(.caption.weight(.medium))
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 10, weight: .semibold))
+            }
+            .foregroundStyle(ReadingTheme.ink)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(ReadingTheme.flatCard, in: Capsule())
+        }
+    }
+
     private var bookAndColorFilterRows: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Menu {
-                    Button("全部书籍") { selectedBookName = nil }
-                    Divider()
-                    ForEach(distinctBooks, id: \.self) { name in
-                        Button {
-                            selectedBookName = name
-                        } label: {
-                            HStack {
-                                Text(name)
-                                if selectedBookName == name { Image(systemName: "checkmark") }
-                            }
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "books.vertical")
-                            .font(.caption)
-                        Text("按书筛选：\(selectedBookName ?? "全部书籍")")
-                            .font(.caption.weight(.medium))
-                            .lineLimit(1)
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 10, weight: .semibold))
-                    }
-                    .foregroundStyle(ReadingTheme.ink)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 7)
-                    .background(ReadingTheme.flatCard, in: Capsule())
-                }
+                bookFilterMenu
                 Spacer()
             }
             .padding(.horizontal, 20)
@@ -211,7 +295,6 @@ struct PureReadKnowledgeHubView: View {
                     .frame(width: 0.5, height: 18)
                     .padding(.horizontal, 2)
 
-                // 5 枚紧凑纯色圆点（一屏完整展示，零裁切）
                 HStack(spacing: 10) {
                     ForEach(HighlightColor.allCases, id: \.self) { color in
                         let active = selectedColor == color
@@ -252,19 +335,91 @@ struct PureReadKnowledgeHubView: View {
             .background(active ? ReadingTheme.accent : ReadingTheme.flatCard, in: Capsule())
     }
 
-    private var bookmarksPlaceholder: some View {
-        VStack(spacing: 10) {
-            Image(systemName: "bookmark")
-                .font(.largeTitle)
-                .foregroundStyle(ReadingTheme.secondaryInk)
-            Text("暂无书签")
-                .font(.headline)
-                .foregroundStyle(ReadingTheme.ink)
-            Text("在阅读器菜单中收藏关键页码后将汇总于此。")
-                .font(.caption)
-                .foregroundStyle(ReadingTheme.secondaryInk)
+    private var bookmarksListBody: some View {
+        Group {
+            if filteredBookmarks.isEmpty {
+                VStack(spacing: 10) {
+                    Image(systemName: "bookmark")
+                        .font(.largeTitle)
+                        .foregroundStyle(ReadingTheme.secondaryInk)
+                    Text("暂无书签")
+                        .font(.headline)
+                        .foregroundStyle(ReadingTheme.ink)
+                    Text("在阅读页顶栏点击书签按钮收藏当前章节后，将实时汇总于此。")
+                        .font(.caption)
+                        .foregroundStyle(ReadingTheme.secondaryInk)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 36)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 12) {
+                        ForEach(filteredBookmarks) { bm in
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack {
+                                    Image(systemName: "bookmark.fill")
+                                        .font(.caption)
+                                        .foregroundStyle(ReadingTheme.coral)
+                                    Text(bm.bookName)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(ReadingTheme.ink)
+                                    Text("· \(bm.chapterTitle)")
+                                        .font(.caption)
+                                        .foregroundStyle(ReadingTheme.secondaryInk)
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Button("跳转") {
+                                        jumpToBook(bookUrl: bm.bookUrl, bookName: bm.bookName, chapterIndex: bm.chapterIndex)
+                                    }
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(ReadingTheme.accent)
+                                }
+                                if !bm.excerpt.isEmpty {
+                                    Text(bm.excerpt)
+                                        .font(.subheadline)
+                                        .foregroundStyle(ReadingTheme.ink)
+                                        .lineLimit(3)
+                                }
+                                if !bm.note.isEmpty {
+                                    Text(bm.note)
+                                        .font(.caption)
+                                        .foregroundStyle(ReadingTheme.secondaryInk)
+                                }
+                            }
+                            .padding(14)
+                            .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            .contextMenu {
+                                Button {
+                                    jumpToBook(bookUrl: bm.bookUrl, bookName: bm.bookName, chapterIndex: bm.chapterIndex)
+                                } label: {
+                                    Label("跳转阅读该章", systemImage: "book")
+                                }
+                                Button {
+                                    UIPasteboard.general.string = bm.excerpt.isEmpty ? bm.chapterTitle : bm.excerpt
+                                    Toast.show("已复制书签内容")
+                                } label: {
+                                    Label("复制内容", systemImage: "doc.on.doc")
+                                }
+                                Button(role: .destructive) {
+                                    Task {
+                                        try? await container.libraryStore.deleteBookmark(id: bm.id)
+                                        await load()
+                                    }
+                                } label: {
+                                    Label("删除书签", systemImage: "trash")
+                                }
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.top, 4)
+                    .frame(maxWidth: 760)
+                    .frame(maxWidth: .infinity)
+                    .padding(.bottom, container.audioController.hasActiveSession ? 96 : 24)
+                }
+            }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var highlightListBody: some View {
@@ -321,6 +476,14 @@ struct PureReadKnowledgeHubView: View {
                     .lineLimit(1)
                 Spacer()
                 Button {
+                    jumpToBook(bookUrl: item.bookUrl, bookName: item.bookName, chapterIndex: item.chapterIndex)
+                } label: {
+                    Image(systemName: "arrow.up.right.square")
+                        .font(.caption)
+                        .foregroundStyle(ReadingTheme.secondaryInk)
+                }
+                .buttonStyle(.plain)
+                Button {
                     selectedForCard = item
                 } label: {
                     Image(systemName: "photo.on.rectangle")
@@ -353,10 +516,23 @@ struct PureReadKnowledgeHubView: View {
         .padding(14)
         .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .onTapGesture {
-            guard isSelecting else { return }
-            if picked { selectedIDs.remove(item.id) } else { selectedIDs.insert(item.id) }
+            if isSelecting {
+                if picked { selectedIDs.remove(item.id) } else { selectedIDs.insert(item.id) }
+            } else {
+                editingHighlight = item
+            }
         }
         .contextMenu {
+            Button {
+                jumpToBook(bookUrl: item.bookUrl, bookName: item.bookName, chapterIndex: item.chapterIndex)
+            } label: {
+                Label("跳转阅读该章", systemImage: "book")
+            }
+            Button {
+                editingHighlight = item
+            } label: {
+                Label("编辑想法与配色", systemImage: "pencil")
+            }
             Button {
                 UIPasteboard.general.string = item.quote
                 Toast.show("已复制摘录")
@@ -385,6 +561,17 @@ struct PureReadKnowledgeHubView: View {
                 .font(.subheadline)
                 .foregroundStyle(ReadingTheme.secondaryInk)
             Spacer()
+            Button("复制 Markdown") {
+                let targets = highlights.filter { selectedIDs.contains($0.id) }
+                Task {
+                    let md = await container.highlightStore.exportMarkdown(for: targets)
+                    UIPasteboard.general.string = md
+                    Toast.show("已复制所选 \(targets.count) 条 Markdown")
+                }
+            }
+            .font(.subheadline)
+            .disabled(selectedIDs.isEmpty)
+
             Button(role: .destructive) {
                 let targets = highlights.filter { selectedIDs.contains($0.id) }
                 Task {
@@ -396,7 +583,7 @@ struct PureReadKnowledgeHubView: View {
                     await load()
                 }
             } label: {
-                Label("删除所选", systemImage: "trash")
+                Label("删除", systemImage: "trash")
             }
             .disabled(selectedIDs.isEmpty)
         }
@@ -461,6 +648,16 @@ struct PureReadKnowledgeHubView: View {
         }
     }
 
+    private func jumpToBook(bookUrl: String, bookName: String, chapterIndex: Int) {
+        if var found = container.books.first(where: { $0.bookUrl == bookUrl || $0.name == bookName })
+            ?? container.privateBooks.first(where: { $0.bookUrl == bookUrl || $0.name == bookName }) {
+            found.currentChapterIndex = max(0, chapterIndex)
+            jumpBook = found
+        } else {
+            Toast.show("书架中未找到《\(bookName)》", kind: .warning)
+        }
+    }
+
     private func swiftColor(_ color: HighlightColor) -> Color {
         let rgb = color.rgb(isDark: colorScheme == .dark)
         return Color(red: rgb.red, green: rgb.green, blue: rgb.blue)
@@ -468,6 +665,69 @@ struct PureReadKnowledgeHubView: View {
 
     private func load() async {
         highlights = (try? await container.highlightStore.allHighlights()) ?? []
+        bookmarks = (try? await container.libraryStore.loadBookmarks()) ?? []
+    }
+}
+
+private struct PureReadHighlightEditorSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let highlight: ReadingHighlight
+    let onSave: (ReadingHighlight) -> Void
+
+    @State private var note: String
+    @State private var color: HighlightColor
+    @State private var style: HighlightStyle
+
+    init(highlight: ReadingHighlight, onSave: @escaping (ReadingHighlight) -> Void) {
+        self.highlight = highlight
+        self.onSave = onSave
+        _note = State(initialValue: highlight.note)
+        _color = State(initialValue: highlight.color)
+        _style = State(initialValue: highlight.style)
+    }
+
+    var body: some View {
+        ReadingNavigationStack {
+            Form {
+                Section("原文摘录") {
+                    Text(highlight.quote).font(.subheadline)
+                }
+                Section("配色与样式") {
+                    Picker("颜色", selection: $color) {
+                        ForEach(HighlightColor.allCases, id: \.self) { c in
+                            Text(c.displayName).tag(c)
+                        }
+                    }
+                    Picker("样式", selection: $style) {
+                        ForEach(HighlightStyle.allCases, id: \.self) { s in
+                            Text(s.displayName).tag(s)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                }
+                Section("想法批注") {
+                    TextEditor(text: $note).frame(minHeight: 100)
+                }
+            }
+            .navigationTitle("编辑摘录与想法")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") {
+                        var copy = highlight
+                        copy.note = note
+                        copy.color = color
+                        copy.style = style
+                        copy.updatedAt = Int64(Date().timeIntervalSince1970 * 1000)
+                        onSave(copy)
+                        dismiss()
+                    }
+                }
+            }
+        }
     }
 }
 

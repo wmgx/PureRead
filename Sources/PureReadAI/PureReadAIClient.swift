@@ -13,31 +13,147 @@ public enum PureReadAITaskKind: String, CaseIterable, Identifiable, Codable, Sen
     public var id: String { rawValue }
 }
 
-/// AI 服务提供方配置（密钥统一存入 Keychain，不落明文 SQLite）。
+/// AI 按功能细粒度模型与思考深度覆盖键（严格对应 5 项独立功能子项）。
+public enum PureReadAIFeatureKind: String, CaseIterable, Identifiable, Codable, Hashable, Sendable {
+    case dialogue = "dialogue"
+    case recap = "recap"
+    case characterCard = "characterCard"
+    case selectionExplain = "selectionExplain"
+    case askBook = "askBook"
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .dialogue: return "角色分析"
+        case .recap: return "前情提要"
+        case .characterCard: return "人物小传"
+        case .selectionExplain: return "选句释义"
+        case .askBook: return "AI 问书"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .dialogue: return "自动识别对话说话人与音色特征"
+        case .recap: return "仅基于已读正文生成防剧透剧情回顾"
+        case .characterCard: return "整理截至当前进度的人物关系与档案"
+        case .selectionExplain: return "解释选中文言、典故、人物或背景"
+        case .askBook: return "基于已读全书检索进行防剧透多轮问答"
+        }
+    }
+}
+
+/// AI 思考深度枚举。
+public enum PureReadAIReasoningEffort: String, CaseIterable, Identifiable, Codable, Hashable, Sendable {
+    case unspecified = ""
+    case low = "low"
+    case medium = "medium"
+    case high = "high"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .unspecified: return "不指定"
+        case .low: return "低"
+        case .medium: return "中"
+        case .high: return "高"
+        }
+    }
+}
+
+/// 单个 AI 功能子项的模型与思考深度覆盖配置。
+public struct PureReadAIFeatureOverride: Codable, Hashable, Sendable {
+    public var model: String
+    /// `nil` = 跟随默认；`""` = 显式不指定；`"low"` / `"medium"` / `"high"` = 覆盖思考深度。
+    public var reasoningEffort: String?
+
+    public init(model: String = "", reasoningEffort: String? = nil) {
+        self.model = model
+        self.reasoningEffort = reasoningEffort
+    }
+
+    public var isOverridden: Bool {
+        !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || reasoningEffort != nil
+    }
+}
+
+/// AI 服务提供方配置（支持全局默认模型/思考深度 + 5 项按功能独立模型/思考深度覆盖）。
 public struct PureReadAIProviderConfig: Codable, Hashable, Sendable {
     public var baseURL: String
     public var model: String
     public var fastModel: String
+    public var reasoningEffort: String
+    public var featureOverrides: [String: PureReadAIFeatureOverride]
     public var temperature: Double
     public var maxContextChars: Int
 
     public init(
-        baseURL: String = "https://api.deepseek.com/v1",
+        baseURL: String = "https://api.openai.com/v1",
         model: String = "deepseek-chat",
         fastModel: String = "",
+        reasoningEffort: String = "",
+        featureOverrides: [String: PureReadAIFeatureOverride] = [:],
         temperature: Double = 0.4,
         maxContextChars: Int = 6000
     ) {
         self.baseURL = baseURL
         self.model = model
         self.fastModel = fastModel
+        self.reasoningEffort = reasoningEffort
+        self.featureOverrides = featureOverrides
         self.temperature = temperature
         self.maxContextChars = maxContextChars
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case baseURL, model, fastModel, reasoningEffort, featureOverrides, temperature, maxContextChars
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        baseURL = (try? c.decodeIfPresent(String.self, forKey: .baseURL)) ?? "https://api.openai.com/v1"
+        model = (try? c.decodeIfPresent(String.self, forKey: .model)) ?? "deepseek-chat"
+        fastModel = (try? c.decodeIfPresent(String.self, forKey: .fastModel)) ?? ""
+        reasoningEffort = (try? c.decodeIfPresent(String.self, forKey: .reasoningEffort)) ?? ""
+        featureOverrides = (try? c.decodeIfPresent([String: PureReadAIFeatureOverride].self, forKey: .featureOverrides)) ?? [:]
+        temperature = (try? c.decodeIfPresent(Double.self, forKey: .temperature)) ?? 0.4
+        maxContextChars = (try? c.decodeIfPresent(Int.self, forKey: .maxContextChars)) ?? 6000
     }
 
     public var resolvedFastModel: String {
         let trimmed = fastModel.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? model : trimmed
+    }
+
+    public func override(for feature: PureReadAIFeatureKind) -> PureReadAIFeatureOverride {
+        featureOverrides[feature.rawValue] ?? PureReadAIFeatureOverride()
+    }
+
+    public func resolvedModel(for feature: PureReadAIFeatureKind) -> String {
+        let custom = override(for: feature).model.trimmingCharacters(in: .whitespacesAndNewlines)
+        return custom.isEmpty ? model : custom
+    }
+
+    public func resolvedEffort(for feature: PureReadAIFeatureKind) -> String {
+        if let custom = override(for: feature).reasoningEffort {
+            return custom
+        }
+        return reasoningEffort
+    }
+
+    public func summaryLabel(for feature: PureReadAIFeatureKind) -> String {
+        let ov = override(for: feature)
+        guard ov.isOverridden else { return "跟随默认" }
+        var parts: [String] = []
+        let m = ov.model.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !m.isEmpty { parts.append(m) }
+        if let e = ov.reasoningEffort {
+            let eff = PureReadAIReasoningEffort(rawValue: e) ?? .unspecified
+            parts.append(eff.displayName)
+        }
+        return parts.isEmpty ? "跟随默认" : parts.joined(separator: " · ")
     }
 }
 
@@ -294,14 +410,30 @@ public actor PureReadAIService {
         userQuestion: String? = nil,
         ragSnippets: [String] = [],
         webCitations: [PureReadWebCitation] = [],
-        useFastModel: Bool = false
+        useFastModel: Bool = false,
+        feature: PureReadAIFeatureKind? = nil
     ) async throws -> AsyncThrowingStream<String, Error> {
         let cfg = await loadConfig()
         let key = await loadAPIKey()
         guard !key.isEmpty else { throw PureReadAIError.missingAPIKey }
 
         let url = try resolveCompletionsURL(baseURL: cfg.baseURL)
-        let activeModel = useFastModel ? cfg.resolvedFastModel : cfg.model
+        let resolvedFeature: PureReadAIFeatureKind = feature ?? {
+            switch task {
+            case .summary: return .recap
+            case .characters: return .characterCard
+            case .explain: return .selectionExplain
+            case .qa: return .askBook
+            }
+        }()
+        let hasExplicitOverride = !(cfg.featureOverrides[resolvedFeature.rawValue]?.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let activeModel: String
+        if hasExplicitOverride {
+            activeModel = cfg.resolvedModel(for: resolvedFeature)
+        } else {
+            activeModel = useFastModel ? cfg.resolvedFastModel : cfg.resolvedModel(for: resolvedFeature)
+        }
+        let effort = cfg.resolvedEffort(for: resolvedFeature).trimmingCharacters(in: .whitespacesAndNewlines)
         let prompts = Self.buildPrompt(
             bookTitle: bookTitle,
             chapterTitle: chapterTitle,
@@ -321,7 +453,7 @@ public actor PureReadAIService {
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
 
-        let payload: [String: Any] = [
+        var payload: [String: Any] = [
             "model": activeModel,
             "temperature": cfg.temperature,
             "stream": true,
@@ -330,6 +462,9 @@ public actor PureReadAIService {
                 ["role": "user", "content": prompts.user]
             ]
         ]
+        if !effort.isEmpty {
+            payload["reasoning_effort"] = effort
+        }
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
         let start = Date()
@@ -440,14 +575,23 @@ public actor PureReadAIService {
         system: String,
         user: String,
         taskKind: String,
-        useFastModel: Bool = true
+        useFastModel: Bool = true,
+        feature: PureReadAIFeatureKind? = nil
     ) async throws -> String {
         let cfg = await loadConfig()
         let key = await loadAPIKey()
         guard !key.isEmpty else { throw PureReadAIError.missingAPIKey }
 
         let url = try resolveCompletionsURL(baseURL: cfg.baseURL)
-        let activeModel = useFastModel ? cfg.resolvedFastModel : cfg.model
+        let activeModel: String
+        let effort: String
+        if let feature {
+            activeModel = cfg.resolvedModel(for: feature)
+            effort = cfg.resolvedEffort(for: feature).trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            activeModel = useFastModel ? cfg.resolvedFastModel : cfg.model
+            effort = cfg.reasoningEffort.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
 
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -455,7 +599,7 @@ public actor PureReadAIService {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
 
-        let payload: [String: Any] = [
+        var payload: [String: Any] = [
             "model": activeModel,
             "temperature": 0.2,
             "messages": [
@@ -463,6 +607,9 @@ public actor PureReadAIService {
                 ["role": "user", "content": user]
             ]
         ]
+        if !effort.isEmpty {
+            payload["reasoning_effort"] = effort
+        }
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
         let start = Date()
@@ -503,6 +650,115 @@ public actor PureReadAIService {
         return content.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    // MARK: - 拉取远端可用模型列表（GET /models）
+
+    public func fetchAvailableModels(baseURL: String, apiKey: String) async throws -> [String] {
+        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedKey.isEmpty else { throw PureReadAIError.missingAPIKey }
+        let url = try resolveModelsURL(baseURL: baseURL)
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.timeoutInterval = 20
+        req.setValue("Bearer \(trimmedKey)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+
+        let (data, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse else {
+            throw PureReadAIError.invalidResponse
+        }
+        guard (200...299).contains(http.statusCode) else {
+            let msg = Self.extractErrorMessage(from: data) ?? "拉取模型列表失败"
+            throw PureReadAIError.httpError(http.statusCode, msg)
+        }
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let items = obj["data"] as? [[String: Any]] else {
+            throw PureReadAIError.invalidResponse
+        }
+        let excludedFragments = [
+            "embedding", "whisper", "tts", "dall-e", "moderation",
+            "rerank", "bge-", "text-similarity", "davinci-002", "babbage-002"
+        ]
+        var seen = Set<String>()
+        var ids: [String] = []
+        for item in items {
+            guard let id = item["id"] as? String else { continue }
+            let clean = id.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty, seen.insert(clean).inserted else { continue }
+            let lower = clean.lowercased()
+            if excludedFragments.contains(where: { lower.contains($0) }) { continue }
+            ids.append(clean)
+        }
+        return ids.sorted()
+    }
+
+    // MARK: - 连接探活测试
+
+    public func testConnection(
+        baseURL: String,
+        apiKey: String,
+        model: String,
+        reasoningEffort: String = ""
+    ) async throws -> Int {
+        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedKey.isEmpty else { throw PureReadAIError.missingAPIKey }
+        let cleanModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanModel.isEmpty else { throw PureReadAIError.httpError(400, "请先填写模型名称") }
+        let url = try resolveCompletionsURL(baseURL: baseURL)
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 25
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("Bearer \(trimmedKey)", forHTTPHeaderField: "Authorization")
+
+        var payload: [String: Any] = [
+            "model": cleanModel,
+            "max_tokens": 8,
+            "temperature": 0,
+            "messages": [
+                ["role": "user", "content": "回复 ok"]
+            ]
+        ]
+        let cleanEffort = reasoningEffort.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanEffort.isEmpty {
+            payload["reasoning_effort"] = cleanEffort
+        }
+        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+
+        let start = Date()
+        let (data, response) = try await session.data(for: req)
+        let latencyMs = Int(Date().timeIntervalSince(start) * 1000)
+        guard let http = response as? HTTPURLResponse else {
+            throw PureReadAIError.invalidResponse
+        }
+        guard (200...299).contains(http.statusCode) else {
+            let msg = Self.extractErrorMessage(from: data) ?? "连接测试失败"
+            await recordUsage(PureReadAIUsageRecord(
+                model: cleanModel,
+                taskKind: "连接测试",
+                promptTokens: 0,
+                completionTokens: 0,
+                latencyMs: latencyMs,
+                succeeded: false
+            ))
+            throw PureReadAIError.httpError(http.statusCode, msg)
+        }
+        let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        let usage = obj?["usage"] as? [String: Any]
+        let promptTokens = (usage?["prompt_tokens"] as? Int) ?? 4
+        let completionTokens = (usage?["completion_tokens"] as? Int) ?? 2
+        await recordUsage(PureReadAIUsageRecord(
+            model: cleanModel,
+            taskKind: "连接测试",
+            promptTokens: promptTokens,
+            completionTokens: completionTokens,
+            latencyMs: latencyMs,
+            succeeded: true
+        ))
+        return latencyMs
+    }
+
     private func resolveCompletionsURL(baseURL: String) throws -> URL {
         var base = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         if !base.lowercased().hasPrefix("http://") && !base.lowercased().hasPrefix("https://") {
@@ -510,6 +766,20 @@ public actor PureReadAIService {
         }
         while base.hasSuffix("/") { base.removeLast() }
         let endpointStr = base.hasSuffix("/chat/completions") ? base : "\(base)/chat/completions"
+        guard let url = URL(string: endpointStr) else { throw PureReadAIError.invalidEndpoint }
+        return url
+    }
+
+    private func resolveModelsURL(baseURL: String) throws -> URL {
+        var base = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !base.lowercased().hasPrefix("http://") && !base.lowercased().hasPrefix("https://") {
+            base = "https://\(base)"
+        }
+        while base.hasSuffix("/") { base.removeLast() }
+        if base.hasSuffix("/chat/completions") {
+            base = String(base.dropLast("/chat/completions".count))
+        }
+        let endpointStr = base.hasSuffix("/models") ? base : "\(base)/models"
         guard let url = URL(string: endpointStr) else { throw PureReadAIError.invalidEndpoint }
         return url
     }

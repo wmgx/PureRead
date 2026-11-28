@@ -120,6 +120,142 @@ public final class PureReadBookSourceService: Sendable {
         return aggregator.rankedResults(for: keyword)
     }
 
+    /// 返回未合并的原始多书源命中列表，用于多源选择器按书名/作者展开全部可选来源。
+    public func searchAllRaw(
+        keyword: String,
+        page: Int = 1,
+        sources: [PureReadBookSource],
+        preferredSourceIDs: Set<String> = []
+    ) async -> [PureReadSearchResult] {
+        let enabled = sources.filter { $0.enabled && !($0.searchUrl ?? "").isEmpty }
+        let stream = scheduler.runStream(
+            items: enabled,
+            descriptor: { source in
+                PureReadSearchTaskDescriptor(
+                    sourceID: source.bookSourceUrl,
+                    host: source.host,
+                    isComplexOrSlow: source.usesJavaScriptInSearch,
+                    qualityBonus: source.weight
+                )
+            },
+            preferredSourceIDs: preferredSourceIDs
+        ) { source in
+            do {
+                let hits = try await self.search(keyword: keyword, page: page, source: source)
+                return (payload: hits, resultCount: hits.count, succeeded: !hits.isEmpty)
+            } catch {
+                return (payload: [PureReadSearchResult](), resultCount: 0, succeeded: false)
+            }
+        }
+        var collected: [PureReadSearchResult] = []
+        for await outcome in stream {
+            collected.append(contentsOf: outcome.payload)
+        }
+        return collected
+    }
+
+    /// 书源发现分类条目。
+    public struct ExploreCategory: Identifiable, Hashable, Sendable {
+        public let id: String
+        public let title: String
+        public let url: String
+
+        public init(title: String, url: String) {
+            self.id = "\(title)|\(url)"
+            self.title = title
+            self.url = url
+        }
+    }
+
+    /// 解析书源 `exploreUrl`（兼容 JSON 数组与 `标题::链接` 换行/`&&` 格式）。
+    public static func exploreCategories(for source: PureReadBookSource) -> [ExploreCategory] {
+        guard let raw = source.exploreUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return []
+        }
+        if raw.hasPrefix("["),
+           let data = raw.data(using: .utf8),
+           let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+            var list: [ExploreCategory] = []
+            for item in arr {
+                let title = (item["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let url = (item["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if !title.isEmpty && !url.isEmpty {
+                    list.append(ExploreCategory(title: title, url: url))
+                }
+            }
+            if !list.isEmpty { return list }
+        }
+        let normalized = raw.replacingOccurrences(of: "&&", with: "\n")
+        var list: [ExploreCategory] = []
+        for line in normalized.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, let range = trimmed.range(of: "::") else { continue }
+            let title = String(trimmed[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let url = String(trimmed[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !title.isEmpty && !url.isEmpty {
+                list.append(ExploreCategory(title: title, url: url))
+            }
+        }
+        return list
+    }
+
+    /// 拉取单个发现分类频道的书籍列表（支持 `{{page}}` 分页）。
+    public func fetchExploreBooks(
+        categoryURL: String,
+        page: Int = 1,
+        source: PureReadBookSource
+    ) async throws -> [PureReadSearchResult] {
+        guard let rule = source.ruleExplore ?? source.ruleSearch,
+              let listRule = rule.bookList, !listRule.isEmpty else {
+            return []
+        }
+        var request = try PureReadURLTemplateEngine.buildRequest(
+            template: categoryURL,
+            baseUrl: source.bookSourceUrl,
+            scopeID: source.bookSourceUrl,
+            key: "",
+            page: page
+        )
+        Self.applySourceHeaders(source.header, to: &request.urlRequest)
+        request.urlRequest.timeoutInterval = 12
+        request.maxRetries = 1
+        let response = try await transport.send(request)
+        let baseUrl = response.finalURL.absoluteString
+        let ctx = PureReadJSContext(baseUrl: baseUrl, key: "", page: page, source: source)
+
+        let rawItems = try await ruleEngine.evaluateList(rule: listRule, input: response.decodedText, context: ctx)
+        var results: [PureReadSearchResult] = []
+        results.reserveCapacity(rawItems.count)
+        for itemHTML in rawItems {
+            let title = try await evaluateOptional(rule.name, input: itemHTML, context: ctx) ?? ""
+            let rawBookUrl = try await evaluateOptional(rule.bookUrl, input: itemHTML, context: ctx) ?? ""
+            let resolvedBookUrl = PureReadURLTemplateEngine.resolveURL(rawBookUrl, relativeTo: baseUrl)
+            guard !title.isEmpty, !resolvedBookUrl.isEmpty else { continue }
+
+            let author = try await evaluateOptional(rule.author, input: itemHTML, context: ctx) ?? ""
+            let rawCover = try await evaluateOptional(rule.coverUrl, input: itemHTML, context: ctx)
+            let cover = rawCover.map { PureReadURLTemplateEngine.resolveURL($0, relativeTo: baseUrl) }
+            let intro = try await evaluateOptional(rule.intro, input: itemHTML, context: ctx)
+            let latest = try await evaluateOptional(rule.lastChapter, input: itemHTML, context: ctx)
+            let category = try await evaluateOptional(rule.kind, input: itemHTML, context: ctx)
+            let wordCount = try await evaluateOptional(rule.wordCount, input: itemHTML, context: ctx)
+
+            results.append(PureReadSearchResult(
+                bookUrl: resolvedBookUrl,
+                title: title,
+                author: author,
+                sourceID: source.bookSourceUrl,
+                sourceName: source.bookSourceName,
+                category: category,
+                wordCount: wordCount,
+                coverURL: cover,
+                intro: intro,
+                latestChapter: latest
+            ))
+        }
+        return results
+    }
+
     /// 拉取并解析书籍详情。
     public func fetchBookDetail(book: PureReadBook, source: PureReadBookSource) async throws -> PureReadBook {
         var request = try PureReadURLTemplateEngine.buildRequest(

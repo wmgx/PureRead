@@ -2,7 +2,7 @@ import PureReadLibrary
 import SwiftUI
 import UIKit
 
-/// 阅读统计仪表盘：纯白底 + 扁平 `#F4F4F5` 卡片体系、简洁今日主卡、周/月/年/全部切换、每日/年度目标、看听分布、7 天柱图与带月/周坐标轴的 12 周热力图。
+/// 阅读统计仪表盘：真实周/月/年/全部分期统计、看书与听书真实时长占比、动态周期柱状图、12 周热力图、周期书籍排行榜与可视化战报卡片分享/CSV导出。
 struct PureReadStatisticsView: View {
     enum Period: String, CaseIterable, Identifiable {
         case week = "周"
@@ -12,13 +12,22 @@ struct PureReadStatisticsView: View {
         var id: String { rawValue }
     }
 
+    struct ChartBucket: Identifiable {
+        let id: String
+        let label: String
+        let seconds: Int
+        let isHighlight: Bool
+    }
+
     @EnvironmentObject private var container: PureReadAppContainer
     @AppStorage("pureread.dailyGoalMinutes") private var dailyGoalMinutes: Int = 30
     @AppStorage("pureread.yearlyGoalBooks") private var yearlyGoalBooks: Int = 24
 
+    @State private var sessions: [PureReadReadingSession] = []
     @State private var snapshot: PureReadReadingStatsSnapshot? = nil
     @State private var period: Period = .week
-    @State private var selectedDayKey: String? = nil
+    @State private var selectedBucketID: String? = nil
+    @State private var showShareCardSheet = false
 
     private var shortDateLabel: String {
         let f = DateFormatter()
@@ -29,6 +38,104 @@ struct PureReadStatisticsView: View {
 
     private var currentYear: Int {
         Calendar.current.component(.year, from: Date())
+    }
+
+    private var periodSessions: [PureReadReadingSession] {
+        let cal = Calendar.current
+        let now = Date()
+        let todayStart = cal.startOfDay(for: now)
+        switch period {
+        case .week:
+            let start = cal.date(byAdding: .day, value: -6, to: todayStart) ?? todayStart
+            return sessions.filter { $0.startedAt >= start }
+        case .month:
+            let start = cal.date(byAdding: .day, value: -29, to: todayStart) ?? todayStart
+            return sessions.filter { $0.startedAt >= start }
+        case .year:
+            let yearStart = cal.date(from: DateComponents(year: currentYear, month: 1, day: 1)) ?? todayStart
+            return sessions.filter { $0.startedAt >= yearStart }
+        case .all:
+            return sessions
+        }
+    }
+
+    private var periodTotalSeconds: Int {
+        periodSessions.reduce(0) { $0 + $1.durationSeconds }
+    }
+
+    private var periodListeningSeconds: Int {
+        periodSessions.filter(\.isListening).reduce(0) { $0 + $1.durationSeconds }
+    }
+
+    private var periodTotalWords: Int {
+        periodSessions.reduce(0) { $0 + $1.wordsRead }
+    }
+
+    private var periodTopBooks: [PureReadBookStatEntry] {
+        var map: [String: (title: String, sec: Int, words: Int, count: Int)] = [:]
+        for s in periodSessions {
+            var e = map[s.bookUrl] ?? (s.bookTitle, 0, 0, 0)
+            e.sec += s.durationSeconds
+            e.words += s.wordsRead
+            e.count += 1
+            map[s.bookUrl] = e
+        }
+        return map.map { url, v in
+            PureReadBookStatEntry(bookUrl: url, bookTitle: v.title, totalSeconds: v.sec, totalWords: v.words, sessionCount: v.count)
+        }.sorted { $0.totalSeconds > $1.totalSeconds }
+    }
+
+    private var chartBuckets: [ChartBucket] {
+        let cal = Calendar.current
+        let now = Date()
+        let todayStart = cal.startOfDay(for: now)
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyy-MM-dd"
+
+        switch period {
+        case .week:
+            return (-6...0).map { offset in
+                let d = cal.date(byAdding: .day, value: offset, to: todayStart) ?? todayStart
+                let key = df.string(from: d)
+                let sec = sessions.filter { df.string(from: $0.startedAt) == key }.reduce(0) { $0 + $1.durationSeconds }
+                return ChartBucket(id: key, label: weekdayShortLabel(from: key, isToday: offset == 0), seconds: sec, isHighlight: offset == 0)
+            }
+        case .month:
+            // 6 个 5 天桶（近 30 天）
+            return (0..<6).map { idx in
+                let endOffset = -((5 - idx) * 5)
+                let startOffset = endOffset - 4
+                let startD = cal.date(byAdding: .day, value: startOffset, to: todayStart) ?? todayStart
+                let endD = cal.date(byAdding: .day, value: endOffset + 1, to: todayStart) ?? todayStart
+                let sec = sessions.filter { $0.startedAt >= startD && $0.startedAt < endD }.reduce(0) { $0 + $1.durationSeconds }
+                let label = "\(cal.component(.month, from: startD))/\(cal.component(.day, from: startD))"
+                return ChartBucket(id: "m-\(idx)", label: label, seconds: sec, isHighlight: idx == 5)
+            }
+        case .year:
+            let curMonth = cal.component(.month, from: now)
+            return (1...12).map { m in
+                let sec = sessions.filter {
+                    cal.component(.year, from: $0.startedAt) == currentYear && cal.component(.month, from: $0.startedAt) == m
+                }.reduce(0) { $0 + $1.durationSeconds }
+                return ChartBucket(id: "y-\(m)", label: "\(m)月", seconds: sec, isHighlight: m == curMonth)
+            }
+        case .all:
+            let mf = DateFormatter()
+            mf.dateFormat = "yyyy-MM"
+            var monthMap: [String: Int] = [:]
+            for s in sessions {
+                monthMap[mf.string(from: s.startedAt), default: 0] += s.durationSeconds
+            }
+            let keys = monthMap.keys.sorted().suffix(8)
+            if keys.isEmpty {
+                return [ChartBucket(id: "all-0", label: "累计", seconds: 0, isHighlight: true)]
+            }
+            return keys.enumerated().map { idx, k in
+                let short = String(k.suffix(2)) + "月"
+                return ChartBucket(id: k, label: short, seconds: monthMap[k] ?? 0, isHighlight: idx == keys.count - 1)
+            }
+        }
     }
 
     var body: some View {
@@ -43,14 +150,15 @@ struct PureReadStatisticsView: View {
                         }
                     }
                     .pickerStyle(.segmented)
+                    .onChange(of: period) { _ in selectedBucketID = nil }
 
                     dailyGoalCard(snap)
                     yearlyGoalCard
                     readingVsListeningCard(snap)
                     summaryQuadCard(snap)
-                    sevenDayChartCard(snap)
+                    periodChartCard
                     heatmapCard(snap)
-                    leaderboardCard(snap)
+                    leaderboardCard
                 } else {
                     ProgressView("正在汇总阅读统计…")
                         .frame(maxWidth: .infinity, minHeight: 220)
@@ -67,28 +175,46 @@ struct PureReadStatisticsView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .navigationBarTrailing) {
-                Button {
-                    if let snap = snapshot {
-                        let report = buildTextReport(snap)
-                        UIPasteboard.general.string = report
-                        Toast.show("已复制阅读统计报告")
+                Menu {
+                    Button {
+                        UIPasteboard.general.string = buildCSVReport()
+                        Toast.show("已复制阅读统计 CSV 数据")
+                    } label: {
+                        Label("复制 CSV 表格", systemImage: "tablecells")
+                    }
+                    Button {
+                        if let snap = snapshot {
+                            UIPasteboard.general.string = buildTextReport(snap)
+                            Toast.show("已复制纯文本战报")
+                        }
+                    } label: {
+                        Label("复制纯文本战报", systemImage: "doc.text")
                     }
                 } label: {
                     Image(systemName: "arrow.down.doc")
                 }
+
                 Button {
-                    if let snap = snapshot {
-                        let report = buildTextReport(snap)
-                        UIPasteboard.general.string = report
-                        Toast.show("已复制分享文案")
-                    }
+                    showShareCardSheet = true
                 } label: {
                     Image(systemName: "square.and.arrow.up")
                 }
+                .disabled(snapshot == nil)
             }
         }
         .task {
-            snapshot = await container.statsStore.snapshot()
+            sessions = await container.statsStore.loadSessions()
+            snapshot = PureReadReadingStatsStore.computeSnapshot(sessions: sessions)
+        }
+        .sheet(isPresented: $showShareCardSheet) {
+            if let snap = snapshot {
+                PureReadStatsShareCardSheet(
+                    snapshot: snap,
+                    periodTitle: period.rawValue,
+                    periodSeconds: periodTotalSeconds,
+                    topBooks: Array(periodTopBooks.prefix(3))
+                )
+            }
         }
     }
 
@@ -242,7 +368,9 @@ struct PureReadStatisticsView: View {
     }
 
     private func readingVsListeningCard(_ snap: PureReadReadingStatsSnapshot) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let todayRead = max(0, snap.todaySeconds - snap.todayListeningSeconds)
+        let periodRead = max(0, periodTotalSeconds - periodListeningSeconds)
+        return VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text("看书与听书分布")
                     .font(.subheadline.weight(.semibold))
@@ -262,31 +390,34 @@ struct PureReadStatisticsView: View {
                 .foregroundStyle(ReadingTheme.secondaryInk)
             }
 
-            distributionRow(title: "今日", readingSeconds: snap.todaySeconds, listeningSeconds: 0)
-            distributionRow(title: "累计", readingSeconds: snap.totalSeconds, listeningSeconds: 0)
+            distributionRow(title: "今日", readingSeconds: todayRead, listeningSeconds: snap.todayListeningSeconds)
+            distributionRow(title: "本周期（\(period.rawValue)）", readingSeconds: periodRead, listeningSeconds: periodListeningSeconds)
         }
         .padding(18)
         .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
     }
 
     private func distributionRow(title: String, readingSeconds: Int, listeningSeconds: Int) -> some View {
-        let total = max(1, readingSeconds + listeningSeconds)
+        let sum = readingSeconds + listeningSeconds
+        let total = max(1, sum)
         let readRatio = CGFloat(readingSeconds) / CGFloat(total)
         return VStack(alignment: .leading, spacing: 5) {
             HStack {
                 Text(title).font(.caption).foregroundStyle(ReadingTheme.secondaryInk)
                 Spacer()
-                Text(formatDuration(readingSeconds + listeningSeconds))
-                    .font(.caption.monospacedDigit())
+                Text("看 \(formatDuration(readingSeconds)) · 听 \(formatDuration(listeningSeconds))")
+                    .font(.caption2.monospacedDigit())
                     .foregroundStyle(ReadingTheme.ink)
             }
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
                     Capsule().fill(ReadingTheme.separator.opacity(0.65))
-                    if readingSeconds + listeningSeconds > 0 {
+                    if sum > 0 {
                         HStack(spacing: 1) {
-                            Capsule().fill(ReadingTheme.accent)
-                                .frame(width: max(4, geo.size.width * readRatio))
+                            if readingSeconds > 0 {
+                                Capsule().fill(ReadingTheme.accent)
+                                    .frame(width: max(4, geo.size.width * readRatio))
+                            }
                             if listeningSeconds > 0 {
                                 Capsule().fill(ReadingTheme.coral)
                             }
@@ -299,7 +430,6 @@ struct PureReadStatisticsView: View {
     }
 
     private func summaryQuadCard(_ snap: PureReadReadingStatsSnapshot) -> some View {
-        let recent7Sec = snap.recent14Days.suffix(7).reduce(0) { $0 + $1.totalSeconds }
         let periodLabel: String = {
             switch period {
             case .week: return "近 7 天阅读"
@@ -308,17 +438,17 @@ struct PureReadStatisticsView: View {
             case .all: return "历史累计"
             }
         }()
-        let periodSec = period == .week ? recent7Sec : snap.totalSeconds
+        let wpm = periodTotalSeconds >= 30 ? Int((Double(periodTotalWords) / (Double(periodTotalSeconds) / 60.0)).rounded()) : snap.wordsPerMinute
 
         return VStack(spacing: 14) {
             HStack(spacing: 0) {
-                quadMetric(title: periodLabel, value: formatDuration(periodSec))
-                quadMetric(title: "连续阅读", value: "\(snap.currentStreakDays) 天")
+                quadMetric(title: periodLabel, value: formatDuration(periodTotalSeconds))
+                quadMetric(title: "最长连续", value: "\(snap.longestStreakDays) 天")
             }
             Rectangle().fill(ReadingTheme.separator.opacity(0.8)).frame(height: 0.5)
             HStack(spacing: 0) {
-                quadMetric(title: "累计字数", value: formatWords(snap.totalWords))
-                quadMetric(title: "估算语速", value: "\(snap.wordsPerMinute) 字/分")
+                quadMetric(title: "周期字数", value: formatWords(periodTotalWords))
+                quadMetric(title: "估算语速", value: "\(wpm) 字/分")
             }
         }
         .padding(18)
@@ -337,44 +467,53 @@ struct PureReadStatisticsView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func sevenDayChartCard(_ snap: PureReadReadingStatsSnapshot) -> some View {
-        let days = Array(snap.recent14Days.suffix(7))
-        let maxSec = max(60, days.map(\.totalSeconds).max() ?? 60)
+    private var periodChartCard: some View {
+        let buckets = chartBuckets
+        let maxSec = max(60, buckets.map(\.seconds).max() ?? 60)
+        let title: String = {
+            switch period {
+            case .week: return "最近 7 天"
+            case .month: return "最近 30 天（每 5 日汇总）"
+            case .year: return "\(currentYear) 年度月度趋势"
+            case .all: return "历史月度趋势"
+            }
+        }()
 
         return VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text("最近 7 天")
+                Text(title)
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(ReadingTheme.ink)
                 Spacer()
-                Text("每日阅读时长")
-                    .font(.caption)
+                Text(formatDuration(periodTotalSeconds))
+                    .font(.caption.monospacedDigit())
                     .foregroundStyle(ReadingTheme.secondaryInk)
             }
 
-            HStack(alignment: .bottom, spacing: 10) {
-                ForEach(Array(days.enumerated()), id: \.element.id) { idx, day in
-                    let isToday = idx == days.count - 1
-                    let isSelected = selectedDayKey == day.dayKey || (selectedDayKey == nil && isToday)
-                    let ratio = CGFloat(day.totalSeconds) / CGFloat(maxSec)
+            HStack(alignment: .bottom, spacing: buckets.count > 8 ? 5 : 10) {
+                ForEach(buckets) { bucket in
+                    let isSelected = selectedBucketID == bucket.id || (selectedBucketID == nil && bucket.isHighlight)
+                    let ratio = CGFloat(bucket.seconds) / CGFloat(maxSec)
                     Button {
-                        withAnimation(.easeInOut(duration: 0.15)) { selectedDayKey = day.dayKey }
+                        withAnimation(.easeInOut(duration: 0.15)) { selectedBucketID = bucket.id }
                     } label: {
                         VStack(spacing: 6) {
-                            Text(day.totalSeconds > 0 ? shortBarValue(day.totalSeconds) : "")
-                                .font(.system(size: 10, weight: .medium).monospacedDigit())
+                            Text(bucket.seconds > 0 ? shortBarValue(bucket.seconds) : "")
+                                .font(.system(size: buckets.count > 8 ? 8 : 10, weight: .medium).monospacedDigit())
                                 .foregroundStyle(isSelected ? ReadingTheme.ink : ReadingTheme.secondaryInk)
+                                .lineLimit(1)
                                 .frame(height: 14)
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
                                 .fill(
-                                    day.totalSeconds > 0
+                                    bucket.seconds > 0
                                         ? (isSelected ? ReadingTheme.accent : ReadingTheme.accent.opacity(0.45))
                                         : ReadingTheme.separator.opacity(0.65)
                                 )
                                 .frame(height: max(8, ratio * 104))
-                            Text(weekdayShortLabel(from: day.dayKey, isToday: isToday))
-                                .font(.system(size: 11, weight: isToday ? .semibold : .regular))
-                                .foregroundStyle(isToday ? ReadingTheme.ink : ReadingTheme.secondaryInk)
+                            Text(bucket.label)
+                                .font(.system(size: buckets.count > 8 ? 9 : 11, weight: bucket.isHighlight ? .semibold : .regular))
+                                .foregroundStyle(bucket.isHighlight ? ReadingTheme.ink : ReadingTheme.secondaryInk)
+                                .lineLimit(1)
                         }
                         .frame(maxWidth: .infinity)
                     }
@@ -388,27 +527,26 @@ struct PureReadStatisticsView: View {
     }
 
     private func heatmapCard(_ snap: PureReadReadingStatsSnapshot) -> some View {
-        let weekColumns = stride(from: 0, to: snap.heatmapDays.count, by: 7).map { start in
+        let weeks = stride(from: 0, to: snap.heatmapDays.count, by: 7).map { start in
             Array(snap.heatmapDays[start..<min(start + 7, snap.heatmapDays.count)])
         }
-        let activeDays = snap.heatmapDays.filter { $0.intensityLevel > 0 }.count
-        let months = recentMonthLabels()
+        let monthLabels = recentMonthLabels()
 
-        return VStack(alignment: .leading, spacing: 10) {
+        return VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("阅读热力图")
+                Text("12 周阅读热力图")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(ReadingTheme.ink)
                 Spacer()
-                Text("近 12 周 · 活跃 \(activeDays) 天")
+                Text("最近 84 天")
                     .font(.caption)
                     .foregroundStyle(ReadingTheme.secondaryInk)
             }
 
-            HStack {
-                Spacer().frame(width: 22)
-                ForEach(months, id: \.self) { m in
-                    Text(m)
+            HStack(spacing: 0) {
+                Spacer().frame(width: 24)
+                ForEach(monthLabels, id: \.self) { label in
+                    Text(label)
                         .font(.caption2)
                         .foregroundStyle(ReadingTheme.secondaryInk)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -416,40 +554,36 @@ struct PureReadStatisticsView: View {
             }
 
             HStack(alignment: .top, spacing: 6) {
-                VStack(alignment: .trailing, spacing: 0) {
-                    Text("一").frame(maxHeight: .infinity)
-                    Spacer().frame(maxHeight: .infinity)
-                    Text("三").frame(maxHeight: .infinity)
-                    Spacer().frame(maxHeight: .infinity)
-                    Text("五").frame(maxHeight: .infinity)
-                    Spacer().frame(maxHeight: .infinity)
-                    Spacer().frame(maxHeight: .infinity)
+                VStack(spacing: 4) {
+                    ForEach(["一", "", "三", "", "五", "", "日"], id: \.self) { w in
+                        Text(w)
+                            .font(.system(size: 10))
+                            .foregroundStyle(ReadingTheme.secondaryInk)
+                            .frame(width: 18, height: 15, alignment: .leading)
+                    }
                 }
-                .font(.system(size: 10))
-                .foregroundStyle(ReadingTheme.secondaryInk)
-                .frame(width: 16)
 
                 HStack(spacing: 4) {
-                    ForEach(Array(weekColumns.enumerated()), id: \.offset) { _, week in
+                    ForEach(Array(weeks.enumerated()), id: \.offset) { _, week in
                         VStack(spacing: 4) {
                             ForEach(week) { day in
-                                RoundedRectangle(cornerRadius: 3)
+                                RoundedRectangle(cornerRadius: 3, style: .continuous)
                                     .fill(heatmapColor(level: day.intensityLevel))
-                                    .aspectRatio(1, contentMode: .fit)
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 15)
                             }
                         }
-                        .frame(maxWidth: .infinity)
                     }
                 }
             }
 
-            HStack(spacing: 4) {
+            HStack(spacing: 6) {
                 Spacer()
                 Text("少").font(.caption2).foregroundStyle(ReadingTheme.secondaryInk)
                 ForEach(0..<5, id: \.self) { level in
-                    RoundedRectangle(cornerRadius: 2)
+                    RoundedRectangle(cornerRadius: 2.5, style: .continuous)
                         .fill(heatmapColor(level: level))
-                        .frame(width: 10, height: 10)
+                        .frame(width: 11, height: 11)
                 }
                 Text("多").font(.caption2).foregroundStyle(ReadingTheme.secondaryInk)
             }
@@ -458,55 +592,50 @@ struct PureReadStatisticsView: View {
         .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
     }
 
-    private func leaderboardCard(_ snap: PureReadReadingStatsSnapshot) -> some View {
-        let maxBookSec = max(1, snap.topBooks.first?.totalSeconds ?? 1)
-        return VStack(alignment: .leading, spacing: 12) {
-            Text("书籍时长排行")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(ReadingTheme.ink)
-            if snap.topBooks.isEmpty {
-                Text("完成首次阅读后自动生成书籍阅读时长排行。")
+    private var leaderboardCard: some View {
+        let books = periodTopBooks
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("书籍阅读时长榜（\(period.rawValue)）")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(ReadingTheme.ink)
+                Spacer()
+                Text("共 \(books.count) 本")
                     .font(.caption)
                     .foregroundStyle(ReadingTheme.secondaryInk)
+            }
+
+            if books.isEmpty {
+                Text("当前周期暂无阅读记录。")
+                    .font(.footnote)
+                    .foregroundStyle(ReadingTheme.secondaryInk)
             } else {
-                ForEach(Array(snap.topBooks.prefix(10).enumerated()), id: \.element.id) { idx, item in
-                    let matchedBook = container.books.first { $0.bookUrl == item.bookUrl || $0.name == item.bookTitle }
-                    HStack(spacing: 12) {
-                        Text("\(idx + 1)")
-                            .font(.caption.weight(.bold).monospacedDigit())
-                            .foregroundStyle(ReadingTheme.secondaryInk)
-                            .frame(width: 18)
-
-                        PureReadBookCoverView(
-                            title: item.bookTitle,
-                            author: matchedBook?.author ?? "",
-                            coverURL: matchedBook?.customCoverUrl ?? matchedBook?.coverUrl,
-                            cornerRadius: 4
-                        )
-                        .frame(width: 28, height: 40)
-
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack {
-                                Text(item.bookTitle)
-                                    .font(.subheadline.weight(.medium))
-                                    .foregroundStyle(ReadingTheme.ink)
-                                    .lineLimit(1)
-                                Spacer()
-                                Text(formatDuration(item.totalSeconds))
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(ReadingTheme.secondaryInk)
-                            }
-                            GeometryReader { geo in
-                                ZStack(alignment: .leading) {
-                                    Capsule().fill(ReadingTheme.separator.opacity(0.65))
-                                    Capsule().fill(ReadingTheme.accent)
-                                        .frame(width: geo.size.width * (CGFloat(item.totalSeconds) / CGFloat(maxBookSec)))
-                                }
-                            }
-                            .frame(height: 3.5)
+                let topSec = max(1, books.first?.totalSeconds ?? 1)
+                ForEach(Array(books.prefix(8).enumerated()), id: \.element.id) { idx, entry in
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("\(idx + 1)")
+                                .font(.caption.weight(.bold).monospacedDigit())
+                                .foregroundStyle(idx == 0 ? ReadingTheme.ink : ReadingTheme.secondaryInk)
+                                .frame(width: 18, alignment: .leading)
+                            Text(entry.bookTitle)
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(ReadingTheme.ink)
+                                .lineLimit(1)
+                            Spacer()
+                            Text(formatDuration(entry.totalSeconds))
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(ReadingTheme.secondaryInk)
                         }
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                Capsule().fill(ReadingTheme.separator.opacity(0.65))
+                                Capsule().fill(ReadingTheme.accent)
+                                    .frame(width: max(8, geo.size.width * CGFloat(entry.totalSeconds) / CGFloat(topSec)))
+                            }
+                        }
+                        .frame(height: 5)
                     }
-                    .padding(.vertical, 2)
                 }
             }
         }
@@ -518,55 +647,211 @@ struct PureReadStatisticsView: View {
     private func heatmapColor(level: Int) -> Color {
         switch level {
         case 0: return ReadingTheme.separator.opacity(0.55)
-        case 1: return ReadingTheme.accent.opacity(0.24)
-        case 2: return ReadingTheme.accent.opacity(0.45)
-        case 3: return ReadingTheme.accent.opacity(0.70)
-        default: return ReadingTheme.accent.opacity(0.95)
+        case 1: return ReadingTheme.accent.opacity(0.28)
+        case 2: return ReadingTheme.accent.opacity(0.52)
+        case 3: return ReadingTheme.accent.opacity(0.78)
+        default: return ReadingTheme.accent
         }
     }
 
     private func recentMonthLabels() -> [String] {
         let cal = Calendar.current
         let now = Date()
-        return [-2, -1, 0].compactMap { offset in
-            guard let dt = cal.date(byAdding: .month, value: offset, to: now) else { return nil }
-            return "\(cal.component(.month, from: dt))月"
+        return (-2...0).map { offset in
+            let d = cal.date(byAdding: .month, value: offset, to: now) ?? now
+            return "\(cal.component(.month, from: d))月"
         }
     }
 
-    private func weekdayShortLabel(from dayKey: String, isToday: Bool) -> String {
-        if isToday { return "今天" }
-        let f = DateFormatter()
-        f.dateFormat = "yyyy-MM-dd"
-        guard let dt = f.date(from: dayKey) else { return String(dayKey.suffix(2)) }
-        let wd = Calendar.current.component(.weekday, from: dt)
-        let names = ["", "周日", "周一", "周二", "周三", "周四", "周五", "周六"]
-        return names.indices.contains(wd) ? names[wd] : String(dayKey.suffix(2))
+    private func weekdayShortLabel(from key: String, isToday: Bool) -> String {
+        if isToday { return "今" }
+        let df = DateFormatter()
+        df.dateFormat = "yyyy-MM-dd"
+        guard let date = df.date(from: key) else { return "" }
+        let weekday = Calendar.current.component(.weekday, from: date)
+        let names = ["", "日", "一", "二", "三", "四", "五", "六"]
+        return names.indices.contains(weekday) ? names[weekday] : ""
     }
 
     private func shortBarValue(_ seconds: Int) -> String {
-        let mins = seconds / 60
-        if mins >= 60 { return String(format: "%.1f时", Double(mins) / 60.0) }
-        return "\(max(1, mins))分"
+        if seconds < 60 { return "\(seconds)s" }
+        if seconds < 3600 { return "\(seconds / 60)m" }
+        return String(format: "%.1fh", Double(seconds) / 3600.0)
     }
 
     private func formatDuration(_ seconds: Int) -> String {
-        if seconds < 60 { return "\(seconds) 秒" }
-        let mins = seconds / 60
-        if mins < 60 { return "\(mins) 分钟" }
-        let h = mins / 60
-        let m = mins % 60
-        return m == 0 ? "\(h) 小时" : "\(h) 时 \(m) 分"
+        let h = seconds / 3600
+        let m = (seconds % 3600) / 60
+        if h > 0 { return "\(h)h \(m)m" }
+        if m > 0 { return "\(m) 分钟" }
+        return "\(seconds) 秒"
     }
 
     private func formatWords(_ words: Int) -> String {
-        if words >= 10_000 {
-            return String(format: "%.1f 万字", Double(words) / 10_000.0)
-        }
+        if words >= 10000 { return String(format: "%.1f 万字", Double(words) / 10000.0) }
         return "\(words) 字"
     }
 
     private func buildTextReport(_ snap: PureReadReadingStatsSnapshot) -> String {
-        "【纯阅阅读报告】今日阅读 \(formatDuration(snap.todaySeconds))，累计阅读 \(formatDuration(snap.totalSeconds))，连续打卡 \(snap.currentStreakDays) 天，均速 \(snap.wordsPerMinute) 字/分。"
+        "【纯阅阅读统计（\(period.rawValue)）】\n今日阅读：\(formatDuration(snap.todaySeconds))\n周期累计：\(formatDuration(periodTotalSeconds))（听书 \(formatDuration(periodListeningSeconds))）\n连续阅读：\(snap.currentStreakDays) 天（最长 \(snap.longestStreakDays) 天）\n周期字数：\(formatWords(periodTotalWords))"
+    }
+
+    private func buildCSVReport() -> String {
+        let df = ISO8601DateFormatter()
+        var lines = ["date,book_title,mode,duration_seconds,words_read"]
+        for s in periodSessions {
+            let cleanTitle = s.bookTitle.replacingOccurrences(of: ",", with: " ")
+            lines.append("\(df.string(from: s.startedAt)),\(cleanTitle),\(s.isListening ? "listen" : "read"),\(s.durationSeconds),\(s.wordsRead)")
+        }
+        return lines.joined(separator: "\n")
+    }
+}
+
+// MARK: - 可视化阅读统计战报卡片分享页
+
+struct PureReadStatsShareCardSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let snapshot: PureReadReadingStatsSnapshot
+    let periodTitle: String
+    let periodSeconds: Int
+    let topBooks: [PureReadBookStatEntry]
+
+    @State private var shareImage: UIImage? = nil
+    @State private var showActivitySheet = false
+
+    private func formatHours(_ sec: Int) -> String {
+        let h = Double(sec) / 3600.0
+        if h >= 1.0 { return String(format: "%.1f 小时", h) }
+        return "\(max(1, sec / 60)) 分钟"
+    }
+
+    var body: some View {
+        ReadingNavigationStack {
+            ScrollView {
+                VStack(spacing: 20) {
+                    VStack(alignment: .leading, spacing: 18) {
+                        HStack {
+                            Text("纯阅 · 阅读战报")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white.opacity(0.75))
+                            Spacer()
+                            Text(periodTitle)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(.white.opacity(0.18), in: Capsule())
+                        }
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("累计阅读时长")
+                                .font(.caption)
+                                .foregroundStyle(.white.opacity(0.7))
+                            Text(formatHours(periodSeconds))
+                                .font(.system(size: 36, weight: .bold, design: .rounded))
+                                .foregroundStyle(.white)
+                        }
+                        HStack(spacing: 18) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("连续打卡").font(.caption2).foregroundStyle(.white.opacity(0.65))
+                                Text("\(snapshot.currentStreakDays) 天").font(.headline).foregroundStyle(.white)
+                            }
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("今日阅读").font(.caption2).foregroundStyle(.white.opacity(0.65))
+                                Text(formatHours(snapshot.todaySeconds)).font(.headline).foregroundStyle(.white)
+                            }
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("估算语速").font(.caption2).foregroundStyle(.white.opacity(0.65))
+                                Text("\(snapshot.wordsPerMinute) 字/分").font(.headline).foregroundStyle(.white)
+                            }
+                        }
+                        if !topBooks.isEmpty {
+                            Divider().overlay(.white.opacity(0.2))
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("最常阅读").font(.caption2).foregroundStyle(.white.opacity(0.65))
+                                ForEach(topBooks) { b in
+                                    HStack {
+                                        Text("《\(b.bookTitle)》").font(.caption.weight(.medium)).foregroundStyle(.white).lineLimit(1)
+                                        Spacer()
+                                        Text(formatHours(b.totalSeconds)).font(.caption2).foregroundStyle(.white.opacity(0.75))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .padding(24)
+                    .background(
+                        LinearGradient(
+                            colors: [Color(red: 0.11, green: 0.12, blue: 0.15), Color(red: 0.20, green: 0.21, blue: 0.25)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        in: RoundedRectangle(cornerRadius: 22, style: .continuous)
+                    )
+                    .padding(.horizontal, 20)
+
+                    Button {
+                        shareImage = renderCardImage()
+                        showActivitySheet = true
+                    } label: {
+                        Label("保存或分享战报图片", systemImage: "square.and.arrow.up")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                    }
+                    .readingProminentButtonStyle()
+                    .padding(.horizontal, 20)
+                }
+                .padding(.vertical, 20)
+            }
+            .navigationTitle("分享阅读战报")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+            .sheet(isPresented: $showActivitySheet) {
+                if let img = shareImage {
+                    PureReadActivityShareSheet(items: [img])
+                }
+            }
+        }
+    }
+
+    private func renderCardImage() -> UIImage {
+        let size = CGSize(width: 900, height: 1120)
+        let renderer = UIGraphicsImageRenderer(size: size)
+        return renderer.image { ctx in
+            let rect = CGRect(origin: .zero, size: size)
+            UIColor(red: 0.11, green: 0.12, blue: 0.15, alpha: 1).setFill()
+            ctx.fill(rect)
+
+            let titleAttr: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 30, weight: .semibold),
+                .foregroundColor: UIColor.white.withAlphaComponent(0.75)
+            ]
+            ("纯阅 · 阅读战报（\(periodTitle)）" as NSString).draw(at: CGPoint(x: 64, y: 76), withAttributes: titleAttr)
+
+            let heroAttr: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 92, weight: .bold),
+                .foregroundColor: UIColor.white
+            ]
+            (formatHours(periodSeconds) as NSString).draw(at: CGPoint(x: 64, y: 170), withAttributes: heroAttr)
+
+            let metaAttr: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 34, weight: .medium),
+                .foregroundColor: UIColor.white.withAlphaComponent(0.88)
+            ]
+            ("连续阅读 \(snapshot.currentStreakDays) 天 · 今日 \(formatHours(snapshot.todaySeconds))" as NSString).draw(at: CGPoint(x: 64, y: 316), withAttributes: metaAttr)
+
+            var y: CGFloat = 440
+            for (idx, b) in topBooks.enumerated() {
+                ("\(idx + 1). 《\(b.bookTitle)》  \(formatHours(b.totalSeconds))" as NSString).draw(
+                    at: CGPoint(x: 64, y: y),
+                    withAttributes: metaAttr
+                )
+                y += 66
+            }
+        }
     }
 }

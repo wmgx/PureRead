@@ -2,13 +2,15 @@ import SwiftUI
 import UniformTypeIdentifiers
 import PureReadModels
 
-/// 书架主视图：与原版对齐的极简顶部 2 键、含「搜书架」的扁平筛选胶囊条、「全部书籍 N 本 + 网格/列表切换」子标题、出版级梯度真封面与「书名→作者→进度条→章节」清晰信息流。
+/// 书架主视图：支持全部/在读/想读/搁置/已读完/本地 + 自定义书架分组、私密书架、远程目录更新徽章、4 种布局、多维排序与完整批量管理。
 struct PureReadBookshelfView: View {
     enum Filter: String, CaseIterable, Identifiable {
         case all = "全部"
         case reading = "在读"
+        case wantToRead = "想读"
+        case onHold = "搁置"
+        case finished = "已读完"
         case local = "本地"
-        case finished = "完结"
         var id: String { rawValue }
     }
 
@@ -17,14 +19,26 @@ struct PureReadBookshelfView: View {
         case recentAdded = "最近添加"
         case title = "按书名"
         case author = "按作者"
+        case progress = "按进度"
         var id: String { rawValue }
+    }
+
+    enum LayoutStyle: String, CaseIterable, Identifiable {
+        case grid3 = "3 列网格"
+        case grid4 = "4 列网格"
+        case list = "标准列表"
+        case compactList = "紧凑列表"
+        var id: String { rawValue }
+        var isGrid: Bool { self == .grid3 || self == .grid4 }
     }
 
     @EnvironmentObject private var container: PureReadAppContainer
     @AppStorage("pureread.bookshelfGrid") private var isGrid = true
+    @AppStorage("pureread.bookshelfLayout") private var layoutRaw = LayoutStyle.grid3.rawValue
     @AppStorage("pureread.bookshelfSort") private var sortModeRaw = SortMode.recentRead.rawValue
 
     @State private var filter: Filter = .all
+    @State private var activeGroupID: Int64? = nil
     @State private var query = ""
     @State private var showSearchBar = false
     @State private var isSelecting = false
@@ -32,11 +46,21 @@ struct PureReadBookshelfView: View {
     @State private var showImporter = false
     @State private var showWiFiTransfer = false
     @State private var showSourcesManager = false
+    @State private var showGroupManager = false
+    @State private var showPrivateShelf = false
+    @State private var showBatchGroupSheet = false
     @State private var activeBook: PureReadBook?
     @State private var detailBook: PureReadBook?
 
     private var sortMode: SortMode {
         SortMode(rawValue: sortModeRaw) ?? .recentRead
+    }
+
+    private var layoutStyle: LayoutStyle {
+        if let parsed = LayoutStyle(rawValue: layoutRaw) {
+            return parsed
+        }
+        return isGrid ? .grid3 : .list
     }
 
     private func count(for filter: Filter) -> Int {
@@ -47,18 +71,25 @@ struct PureReadBookshelfView: View {
         switch filter {
         case .all: return true
         case .reading: return book.status == .reading
-        case .local: return book.kind.isLocal
+        case .wantToRead: return book.status == .unread
+        case .onHold: return book.status == .onHold
         case .finished: return book.status == .finished
+        case .local: return book.kind.isLocal
         }
     }
 
     private var filteredBooks: [PureReadBook] {
         let base = container.books.filter { book in
-            guard matches(book, filter: filter) else { return false }
+            if let groupID = activeGroupID {
+                guard (book.groupMask & groupID) != 0 else { return false }
+            } else {
+                guard matches(book, filter: filter) else { return false }
+            }
             let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !q.isEmpty else { return true }
             return book.name.localizedCaseInsensitiveContains(q)
                 || book.author.localizedCaseInsensitiveContains(q)
+                || (book.category?.localizedCaseInsensitiveContains(q) ?? false)
         }
         return base.sorted { lhs, rhs in
             if lhs.isPinned != rhs.isPinned { return lhs.isPinned }
@@ -71,8 +102,20 @@ struct PureReadBookshelfView: View {
                 return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
             case .author:
                 return lhs.author.localizedStandardCompare(rhs.author) == .orderedAscending
+            case .progress:
+                let lr = lhs.totalChapters > 0 ? Double(lhs.currentChapterIndex + 1) / Double(lhs.totalChapters) : 0
+                let rr = rhs.totalChapters > 0 ? Double(rhs.currentChapterIndex + 1) / Double(rhs.totalChapters) : 0
+                return lr > rr
             }
         }
+    }
+
+    private var activeSectionTitle: String {
+        if let groupID = activeGroupID,
+           let group = container.bookGroups.first(where: { $0.id == groupID }) {
+            return group.name
+        }
+        return filter == .all ? "全部书籍" : "\(filter.rawValue)书籍"
     }
 
     var body: some View {
@@ -87,6 +130,11 @@ struct PureReadBookshelfView: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(ReadingTheme.accent)
                     } else {
+                        if container.isCheckingUpdates {
+                            ProgressView()
+                                .controlSize(.small)
+                                .padding(.trailing, 4)
+                        }
                         Button {
                             showImporter = true
                         } label: {
@@ -96,17 +144,44 @@ struct PureReadBookshelfView: View {
                         .accessibilityIdentifier("bookshelf.importButton")
 
                         Menu {
+                            Button {
+                                Task {
+                                    let count = await container.checkBookUpdates()
+                                    Toast.show(count > 0 ? "发现 \(count) 本书籍有新章节" : "书架目录已是最新")
+                                }
+                            } label: {
+                                Label("更新书架目录", systemImage: "arrow.clockwise")
+                            }
+
                             Picker("排序方式", selection: $sortModeRaw) {
                                 ForEach(SortMode.allCases) { mode in
                                     Text(mode.rawValue).tag(mode.rawValue)
                                 }
                             }
-                            Divider()
-                            Button {
-                                showImporter = true
-                            } label: {
-                                Label("导入本地书籍 / ZIP", systemImage: "doc.badge.plus")
+
+                            Picker("布局样式", selection: $layoutRaw) {
+                                ForEach(LayoutStyle.allCases) { style in
+                                    Text(style.rawValue).tag(style.rawValue)
+                                }
                             }
+
+                            Divider()
+
+                            Button {
+                                showGroupManager = true
+                            } label: {
+                                Label("书架分组管理", systemImage: "folder")
+                            }
+
+                            Button {
+                                showPrivateShelf = true
+                            } label: {
+                                Label(
+                                    container.privateBooks.isEmpty ? "私密书架" : "私密书架（\(container.privateBooks.count)）",
+                                    systemImage: "lock.shield"
+                                )
+                            }
+
                             if !container.books.isEmpty {
                                 Button {
                                     isSelecting = true
@@ -115,7 +190,14 @@ struct PureReadBookshelfView: View {
                                     Label("批量管理", systemImage: "checkmark.circle")
                                 }
                             }
+
                             Divider()
+
+                            Button {
+                                showImporter = true
+                            } label: {
+                                Label("导入本地书籍 / ZIP", systemImage: "doc.badge.plus")
+                            }
                             Button {
                                 showWiFiTransfer = true
                             } label: {
@@ -155,7 +237,7 @@ struct PureReadBookshelfView: View {
                                 .foregroundStyle(ReadingTheme.secondaryInk)
                         }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    } else if isGrid {
+                    } else if layoutStyle.isGrid {
                         gridContent
                     } else {
                         listContent
@@ -168,6 +250,11 @@ struct PureReadBookshelfView: View {
             }
             .background(ReadingTheme.canvas.ignoresSafeArea())
             .navigationBarHidden(true)
+            .onChange(of: layoutRaw) { newVal in
+                if let style = LayoutStyle(rawValue: newVal) {
+                    isGrid = style.isGrid
+                }
+            }
             .sheet(isPresented: $showImporter) {
                 PureReadDocumentPicker(
                     contentTypes: PureReadDocumentPicker.allImportableTypes,
@@ -199,6 +286,22 @@ struct PureReadBookshelfView: View {
                             }
                         }
                 }
+            }
+            .sheet(isPresented: $showGroupManager) {
+                PureReadBookGroupManagerSheet()
+                    .environmentObject(container)
+            }
+            .sheet(isPresented: $showPrivateShelf) {
+                PureReadPrivateBookshelfSheet { target in
+                    showPrivateShelf = false
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                        activeBook = target
+                    }
+                }
+                .environmentObject(container)
+            }
+            .sheet(isPresented: $showBatchGroupSheet) {
+                batchGroupPickerSheet
             }
             .sheet(item: $detailBook) { target in
                 ReadingNavigationStack {
@@ -240,7 +343,7 @@ struct PureReadBookshelfView: View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
                 .foregroundStyle(ReadingTheme.secondaryInk)
-            TextField("筛选书名或作者", text: $query)
+            TextField("筛选书名、作者或标签", text: $query)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
             if !query.isEmpty {
@@ -282,13 +385,50 @@ struct PureReadBookshelfView: View {
                 .buttonStyle(.plain)
 
                 ForEach(Filter.allCases) { item in
-                    let selected = filter == item
+                    let selected = activeGroupID == nil && filter == item
                     let num = count(for: item)
+                    if item == .all || item == .reading || item == .local || item == .finished || num > 0 {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                activeGroupID = nil
+                                filter = item
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(item.rawValue)
+                                if num > 0 {
+                                    Text("\(num)")
+                                        .font(.caption.monospacedDigit())
+                                        .opacity(selected ? 0.82 : 0.65)
+                                }
+                            }
+                            .font(.footnote.weight(selected ? .semibold : .regular))
+                            .foregroundStyle(selected ? ReadingTheme.canvas : ReadingTheme.ink)
+                            .padding(.horizontal, 13)
+                            .frame(height: 34)
+                            .background(selected ? ReadingTheme.accent : ReadingTheme.flatCard, in: Capsule())
+                            .overlay {
+                                if !selected {
+                                    Capsule().strokeBorder(ReadingTheme.separator.opacity(0.65), lineWidth: 0.5)
+                                }
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                ForEach(container.bookGroups) { group in
+                    let selected = activeGroupID == group.id
+                    let num = container.books.filter { ($0.groupMask & group.id) != 0 }.count
                     Button {
-                        withAnimation(.easeInOut(duration: 0.16)) { filter = item }
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            activeGroupID = group.id
+                        }
                     } label: {
                         HStack(spacing: 4) {
-                            Text(item.rawValue)
+                            Image(systemName: "folder")
+                                .font(.caption2)
+                            Text(group.name)
                             if num > 0 {
                                 Text("\(num)")
                                     .font(.caption.monospacedDigit())
@@ -308,6 +448,22 @@ struct PureReadBookshelfView: View {
                     }
                     .buttonStyle(.plain)
                 }
+
+                Button {
+                    showGroupManager = true
+                } label: {
+                    Image(systemName: "folder.badge.plus")
+                        .font(.footnote)
+                        .foregroundStyle(ReadingTheme.secondaryInk)
+                        .padding(.horizontal, 11)
+                        .frame(height: 34)
+                        .background(ReadingTheme.flatCard, in: Capsule())
+                        .overlay {
+                            Capsule().strokeBorder(ReadingTheme.separator.opacity(0.65), lineWidth: 0.5)
+                        }
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("管理分组")
             }
             .padding(.horizontal, 20)
             .padding(.bottom, 14)
@@ -316,7 +472,7 @@ struct PureReadBookshelfView: View {
 
     private var sectionSummaryRow: some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text(filter == .all ? "全部书籍" : "\(filter.rawValue)书籍")
+            Text(activeSectionTitle)
                 .font(.system(size: 20, weight: .semibold))
                 .foregroundStyle(ReadingTheme.ink)
             Text("\(filteredBooks.count) 本")
@@ -325,20 +481,26 @@ struct PureReadBookshelfView: View {
             Spacer()
             HStack(spacing: 14) {
                 Button {
-                    withAnimation(.easeInOut(duration: 0.18)) { isGrid = true }
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        layoutRaw = layoutStyle == .grid3 ? LayoutStyle.grid4.rawValue : LayoutStyle.grid3.rawValue
+                        isGrid = true
+                    }
                 } label: {
-                    Image(systemName: isGrid ? "square.grid.2x2.fill" : "square.grid.2x2")
+                    Image(systemName: layoutStyle.isGrid ? "square.grid.2x2.fill" : "square.grid.2x2")
                         .font(.system(size: 16))
-                        .foregroundStyle(isGrid ? ReadingTheme.ink : ReadingTheme.secondaryInk)
+                        .foregroundStyle(layoutStyle.isGrid ? ReadingTheme.ink : ReadingTheme.secondaryInk)
                 }
                 .buttonStyle(.plain)
 
                 Button {
-                    withAnimation(.easeInOut(duration: 0.18)) { isGrid = false }
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        layoutRaw = layoutStyle == .list ? LayoutStyle.compactList.rawValue : LayoutStyle.list.rawValue
+                        isGrid = false
+                    }
                 } label: {
                     Image(systemName: "list.bullet")
-                        .font(.system(size: 16, weight: isGrid ? .regular : .semibold))
-                        .foregroundStyle(isGrid ? ReadingTheme.secondaryInk : ReadingTheme.ink)
+                        .font(.system(size: 16, weight: layoutStyle.isGrid ? .regular : .semibold))
+                        .foregroundStyle(layoutStyle.isGrid ? ReadingTheme.secondaryInk : ReadingTheme.ink)
                 }
                 .buttonStyle(.plain)
             }
@@ -393,27 +555,30 @@ struct PureReadBookshelfView: View {
     }
 
     private var listContent: some View {
-        ScrollView {
+        let compact = layoutStyle == .compactList
+        return ScrollView {
             LazyVStack(spacing: 0) {
                 ForEach(Array(filteredBooks.enumerated()), id: \.element.id) { idx, book in
                     Button {
                         handleTap(book)
                     } label: {
-                        HStack(spacing: 14) {
+                        HStack(spacing: compact ? 10 : 14) {
                             if isSelecting {
                                 Image(systemName: selectedURLs.contains(book.bookUrl) ? "checkmark.circle.fill" : "circle")
                                     .font(.title3)
                                     .foregroundStyle(ReadingTheme.accent)
                             }
-                            PureReadBookCoverView(
-                                title: book.name,
-                                author: book.author,
-                                coverURL: book.customCoverUrl ?? book.coverUrl,
-                                cornerRadius: 5
-                            )
-                            .frame(width: 50, height: 70)
+                            if !compact {
+                                PureReadBookCoverView(
+                                    title: book.name,
+                                    author: book.author,
+                                    coverURL: book.customCoverUrl ?? book.coverUrl,
+                                    cornerRadius: 5
+                                )
+                                .frame(width: 50, height: 70)
+                            }
 
-                            VStack(alignment: .leading, spacing: 5) {
+                            VStack(alignment: .leading, spacing: compact ? 3 : 5) {
                                 HStack(spacing: 6) {
                                     if book.isPinned {
                                         Image(systemName: "pin.fill")
@@ -421,15 +586,25 @@ struct PureReadBookshelfView: View {
                                             .foregroundStyle(ReadingTheme.coral)
                                     }
                                     Text(book.name)
-                                        .font(.body.weight(.semibold))
+                                        .font(compact ? .subheadline.weight(.semibold) : .body.weight(.semibold))
                                         .foregroundStyle(ReadingTheme.ink)
                                         .lineLimit(1)
+                                    if book.unreadUpdateCount > 0 {
+                                        Text("更新 \(book.unreadUpdateCount)")
+                                            .font(.system(size: 10, weight: .semibold))
+                                            .foregroundStyle(.white)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(ReadingTheme.coral, in: Capsule())
+                                    }
                                 }
                                 Text(book.author.isEmpty ? (book.originName.isEmpty ? "本地书籍" : book.originName) : book.author)
                                     .font(.caption)
                                     .foregroundStyle(ReadingTheme.secondaryInk)
                                     .lineLimit(1)
-                                progressBar(for: book)
+                                if !compact {
+                                    progressBar(for: book)
+                                }
                                 Text(chapterProgressLabel(for: book))
                                     .font(.caption2)
                                     .foregroundStyle(ReadingTheme.secondaryInk)
@@ -446,7 +621,7 @@ struct PureReadBookshelfView: View {
                             }
                         }
                         .padding(.horizontal, 20)
-                        .padding(.vertical, 12)
+                        .padding(.vertical, compact ? 9 : 12)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -456,7 +631,7 @@ struct PureReadBookshelfView: View {
                         Rectangle()
                             .fill(ReadingTheme.separator)
                             .frame(height: 0.5)
-                            .padding(.leading, 84)
+                            .padding(.leading, compact ? 20 : 84)
                             .padding(.trailing, 20)
                     }
                 }
@@ -466,13 +641,17 @@ struct PureReadBookshelfView: View {
             .padding(.bottom, container.audioController.hasActiveSession ? 96 : 24)
         }
         .refreshable {
-            await container.reloadAll()
+            let count = await container.checkBookUpdates()
+            Toast.show(count > 0 ? "发现 \(count) 本书籍有新章节" : "书架已刷新")
         }
     }
 
     private var gridContent: some View {
-        ScrollView {
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 102, maximum: 132), spacing: 14)], spacing: 20) {
+        let cols: [GridItem] = layoutStyle == .grid4
+            ? Array(repeating: GridItem(.flexible(), spacing: 10), count: 4)
+            : [GridItem(.adaptive(minimum: 102, maximum: 132), spacing: 14)]
+        return ScrollView {
+            LazyVGrid(columns: cols, spacing: layoutStyle == .grid4 ? 14 : 20) {
                 ForEach(filteredBooks) { book in
                     Button {
                         handleTap(book)
@@ -493,6 +672,14 @@ struct PureReadBookshelfView: View {
                                         .foregroundStyle(ReadingTheme.accent)
                                         .background(Circle().fill(ReadingTheme.surface))
                                         .padding(6)
+                                } else if book.unreadUpdateCount > 0 {
+                                    Text("+\(book.unreadUpdateCount)")
+                                        .font(.system(size: 10, weight: .bold).monospacedDigit())
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(ReadingTheme.coral, in: Capsule())
+                                        .padding(5)
                                 } else if book.isPinned {
                                     Image(systemName: "pin.fill")
                                         .font(.system(size: 9))
@@ -503,19 +690,19 @@ struct PureReadBookshelfView: View {
                                 }
                             }
                             Text(book.name)
-                                .font(.system(size: 14, weight: .semibold))
+                                .font(.system(size: layoutStyle == .grid4 ? 12 : 14, weight: .semibold))
                                 .foregroundStyle(ReadingTheme.ink)
                                 .lineLimit(2)
                                 .multilineTextAlignment(.leading)
                                 .padding(.top, 2)
                             Text(book.author.isEmpty ? (book.originName.isEmpty ? "本地书籍" : book.originName) : book.author)
-                                .font(.system(size: 12))
+                                .font(.system(size: layoutStyle == .grid4 ? 10 : 12))
                                 .foregroundStyle(ReadingTheme.secondaryInk)
                                 .lineLimit(1)
                             progressBar(for: book)
                                 .padding(.top, 2)
                             Text(chapterProgressLabel(for: book))
-                                .font(.system(size: 11).monospacedDigit())
+                                .font(.system(size: layoutStyle == .grid4 ? 10 : 11).monospacedDigit())
                                 .foregroundStyle(ReadingTheme.secondaryInk)
                                 .lineLimit(1)
                         }
@@ -530,49 +717,133 @@ struct PureReadBookshelfView: View {
             .padding(.bottom, container.audioController.hasActiveSession ? 96 : 24)
         }
         .refreshable {
-            await container.reloadAll()
+            let count = await container.checkBookUpdates()
+            Toast.show(count > 0 ? "发现 \(count) 本书籍有新章节" : "书架已刷新")
         }
     }
 
     private var batchActionBar: some View {
-        HStack(spacing: 16) {
-            Button("全选") {
-                selectedURLs = Set(filteredBooks.map(\.bookUrl))
-            }
-            .font(.subheadline)
-            Spacer()
-            Button {
-                let targets = container.books.filter { selectedURLs.contains($0.bookUrl) }
-                Task {
-                    for b in targets { await container.togglePin(b) }
-                    isSelecting = false
-                    selectedURLs.removeAll()
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 14) {
+                Button("全选") {
+                    selectedURLs = Set(filteredBooks.map(\.bookUrl))
                 }
-            } label: {
-                Label("置顶/取消", systemImage: "pin")
-                    .font(.subheadline)
-            }
-            .disabled(selectedURLs.isEmpty)
+                .font(.subheadline)
 
-            Button(role: .destructive) {
-                let targets = container.books.filter { selectedURLs.contains($0.bookUrl) }
-                Task {
-                    for b in targets { await container.deleteBook(b) }
-                    isSelecting = false
-                    selectedURLs.removeAll()
+                Button {
+                    let targets = container.books.filter { selectedURLs.contains($0.bookUrl) }
+                    Task {
+                        for b in targets { await container.togglePin(b) }
+                        isSelecting = false
+                        selectedURLs.removeAll()
+                    }
+                } label: {
+                    Label("置顶", systemImage: "pin").font(.subheadline)
                 }
-            } label: {
-                Label("删除", systemImage: "trash")
-                    .font(.subheadline)
+                .disabled(selectedURLs.isEmpty)
+
+                Button {
+                    showBatchGroupSheet = true
+                } label: {
+                    Label("移至分组", systemImage: "folder").font(.subheadline)
+                }
+                .disabled(selectedURLs.isEmpty)
+
+                Button {
+                    let targets = container.books.filter { selectedURLs.contains($0.bookUrl) }
+                    Task {
+                        for b in targets { await container.setBookStatus(b, status: .finished) }
+                        Toast.show("已标记 \(targets.count) 本为已读完")
+                        isSelecting = false
+                        selectedURLs.removeAll()
+                    }
+                } label: {
+                    Label("标记读完", systemImage: "checkmark.seal").font(.subheadline)
+                }
+                .disabled(selectedURLs.isEmpty)
+
+                Button {
+                    let targets = container.books.filter { selectedURLs.contains($0.bookUrl) && !$0.isLocal }
+                    Task {
+                        for b in targets {
+                            if let chs = try? await container.libraryStore.loadChapters(bookUrl: b.bookUrl), !chs.isEmpty {
+                                await container.startBookDownload(book: b, chapters: chs, scope: .wholeBook)
+                            }
+                        }
+                        Toast.show("已加入批量下载队列")
+                        isSelecting = false
+                        selectedURLs.removeAll()
+                    }
+                } label: {
+                    Label("下载", systemImage: "arrow.down.circle").font(.subheadline)
+                }
+                .disabled(selectedURLs.isEmpty)
+
+                Button(role: .destructive) {
+                    let targets = container.books.filter { selectedURLs.contains($0.bookUrl) }
+                    Task {
+                        for b in targets { await container.deleteBook(b) }
+                        isSelecting = false
+                        selectedURLs.removeAll()
+                    }
+                } label: {
+                    Label("删除", systemImage: "trash").font(.subheadline)
+                }
+                .disabled(selectedURLs.isEmpty)
             }
-            .disabled(selectedURLs.isEmpty)
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
         }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 12)
         .background(.ultraThinMaterial)
         .overlay(alignment: .top) {
             Rectangle().fill(ReadingTheme.separator).frame(height: 0.5)
         }
+    }
+
+    private var batchGroupPickerSheet: some View {
+        ReadingNavigationStack {
+            List {
+                Button("移出所有自定义分组") {
+                    let targets = container.books.filter { selectedURLs.contains($0.bookUrl) }
+                    Task {
+                        for b in targets { await container.assignBookGroup(b, groupMask: 0) }
+                        showBatchGroupSheet = false
+                        isSelecting = false
+                        selectedURLs.removeAll()
+                        Toast.show("已更新书籍分组")
+                    }
+                }
+                ForEach(container.bookGroups) { group in
+                    Button {
+                        let targets = container.books.filter { selectedURLs.contains($0.bookUrl) }
+                        Task {
+                            for b in targets {
+                                await container.assignBookGroup(b, groupMask: b.groupMask | group.id)
+                            }
+                            showBatchGroupSheet = false
+                            isSelecting = false
+                            selectedURLs.removeAll()
+                            Toast.show("已加入分组「\(group.name)」")
+                        }
+                    } label: {
+                        Label(group.name, systemImage: "folder")
+                    }
+                }
+                if container.bookGroups.isEmpty {
+                    Text("尚未创建自定义分组，请先前往「书架分组管理」新建分组。")
+                        .font(.caption)
+                        .foregroundStyle(ReadingTheme.secondaryInk)
+                }
+            }
+            .navigationTitle("选择目标分组")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { showBatchGroupSheet = false }
+                }
+            }
+        }
+        .readingScrollableHalfSheet(fraction: 0.45)
     }
 
     private func handleTap(_ book: PureReadBook) {
@@ -583,6 +854,11 @@ struct PureReadBookshelfView: View {
                 selectedURLs.insert(book.bookUrl)
             }
         } else {
+            if book.unreadUpdateCount > 0 {
+                var cleared = book
+                cleared.unreadUpdateCount = 0
+                Task { await container.upsertBook(cleared) }
+            }
             activeBook = book
         }
     }
@@ -594,11 +870,49 @@ struct PureReadBookshelfView: View {
         } label: {
             Label("书籍详情", systemImage: "info.circle")
         }
+        if !book.isLocal {
+            Button {
+                Task {
+                    let count = await container.checkBookUpdates(for: [book])
+                    Toast.show(count > 0 ? "《\(book.name)》已更新最新章节" : "《\(book.name)》暂无新章节")
+                }
+            } label: {
+                Label("刷新目录", systemImage: "arrow.clockwise")
+            }
+        }
         Button {
             Task { await container.togglePin(book) }
         } label: {
             Label(book.isPinned ? "取消置顶" : "置顶", systemImage: book.isPinned ? "pin.slash" : "pin")
         }
+        Menu("阅读状态") {
+            Button("在读") { Task { await container.setBookStatus(book, status: .reading) } }
+            Button("想读") { Task { await container.setBookStatus(book, status: .unread) } }
+            Button("已读完") { Task { await container.setBookStatus(book, status: .finished) } }
+            Button("搁置") { Task { await container.setBookStatus(book, status: .onHold) } }
+        }
+        if !container.bookGroups.isEmpty {
+            Menu("分配分组") {
+                ForEach(container.bookGroups) { group in
+                    let inGroup = (book.groupMask & group.id) != 0
+                    Button {
+                        let nextMask = inGroup ? (book.groupMask & ~group.id) : (book.groupMask | group.id)
+                        Task { await container.assignBookGroup(book, groupMask: nextMask) }
+                    } label: {
+                        Label(group.name, systemImage: inGroup ? "checkmark" : "folder")
+                    }
+                }
+            }
+        }
+        Button {
+            Task {
+                await container.togglePrivate(book)
+                Toast.show("已移入私密书架")
+            }
+        } label: {
+            Label("移入私密书架", systemImage: "lock.shield")
+        }
+        Divider()
         Button(role: .destructive) {
             Task { await container.deleteBook(book) }
         } label: {
@@ -628,5 +942,157 @@ struct PureReadBookshelfView: View {
             return title
         }
         return "尚未阅读"
+    }
+}
+
+// MARK: - 自定义书架分组管理
+
+struct PureReadBookGroupManagerSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var container: PureReadAppContainer
+    @State private var newGroupName = ""
+
+    var body: some View {
+        ReadingNavigationStack {
+            Form {
+                Section("新建自定义分组") {
+                    HStack {
+                        TextField("例如：历史架空 / 科幻经典", text: $newGroupName)
+                        Button("添加") {
+                            let clean = newGroupName.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !clean.isEmpty else { return }
+                            let usedBits = Set(container.bookGroups.map(\.id))
+                            var bit: Int64 = 1
+                            while usedBits.contains(bit) && bit < (Int64(1) << 50) { bit <<= 1 }
+                            let group = PureReadBookGroup(
+                                id: bit,
+                                name: clean,
+                                sortOrder: container.bookGroups.count
+                            )
+                            container.saveBookGroup(group)
+                            newGroupName = ""
+                            Toast.show("已新建分组「\(clean)」")
+                        }
+                        .disabled(newGroupName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+
+                Section("已有分组（\(container.bookGroups.count)）") {
+                    if container.bookGroups.isEmpty {
+                        Text("暂无自定义分组")
+                            .font(.subheadline)
+                            .foregroundStyle(ReadingTheme.secondaryInk)
+                    } else {
+                        ForEach(container.bookGroups) { group in
+                            let count = container.books.filter { ($0.groupMask & group.id) != 0 }.count
+                            HStack {
+                                Label(group.name, systemImage: "folder")
+                                Spacer()
+                                Text("\(count) 本")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(ReadingTheme.secondaryInk)
+                            }
+                            .swipeActions(edge: .trailing) {
+                                Button(role: .destructive) {
+                                    container.deleteBookGroup(id: group.id)
+                                } label: {
+                                    Label("删除", systemImage: "trash")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("书架分组管理")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+        .readingScrollableHalfSheet(fraction: 0.62)
+    }
+}
+
+// MARK: - 私密书架
+
+struct PureReadPrivateBookshelfSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var container: PureReadAppContainer
+    let onOpenBook: (PureReadBook) -> Void
+
+    var body: some View {
+        ReadingNavigationStack {
+            Group {
+                if container.privateBooks.isEmpty {
+                    VStack(spacing: 10) {
+                        Image(systemName: "lock.shield")
+                            .font(.largeTitle)
+                            .foregroundStyle(ReadingTheme.secondaryInk)
+                        Text("私密书架暂无书籍")
+                            .font(.subheadline.weight(.medium))
+                        Text("长按书架中的任意书籍并选择「移入私密书架」即可隐藏收纳。")
+                            .font(.caption)
+                            .foregroundStyle(ReadingTheme.secondaryInk)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 32)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    List {
+                        ForEach(container.privateBooks) { book in
+                            Button {
+                                onOpenBook(book)
+                            } label: {
+                                HStack(spacing: 12) {
+                                    PureReadBookCoverView(
+                                        title: book.name,
+                                        author: book.author,
+                                        coverURL: book.resolvedCoverUrl,
+                                        cornerRadius: 4
+                                    )
+                                    .frame(width: 40, height: 56)
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(book.name).font(.subheadline.weight(.semibold))
+                                        Text(book.author.isEmpty ? "未知作者" : book.author)
+                                            .font(.caption)
+                                            .foregroundStyle(ReadingTheme.secondaryInk)
+                                    }
+                                    Spacer()
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .swipeActions(edge: .leading) {
+                                Button {
+                                    Task {
+                                        await container.togglePrivate(book)
+                                        Toast.show("已移回普通书架")
+                                    }
+                                } label: {
+                                    Label("移回书架", systemImage: "arrow.uturn.left")
+                                }
+                                .tint(.blue)
+                            }
+                            .swipeActions(edge: .trailing) {
+                                Button(role: .destructive) {
+                                    Task { await container.deleteBook(book) }
+                                } label: {
+                                    Label("删除", systemImage: "trash")
+                                }
+                            }
+                        }
+                    }
+                    .listStyle(.insetGrouped)
+                }
+            }
+            .navigationTitle("私密书架")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
     }
 }

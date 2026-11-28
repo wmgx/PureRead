@@ -1,10 +1,13 @@
-import SwiftUI
+import CoreImage
 import PureReadFoundation
+import PureReadLocalBook
 import PureReadModels
 import PureReadRuleEngine
+import SwiftUI
+import UniformTypeIdentifiers
+import WebKit
 
-/// 书源管理页（无嵌套 NavigationView，可安全由「我的」「找书」「书架」推入）：
-/// 支持搜索、状态筛选、统一导入入口（URL 链接 / JSON 文本 / 本地文件 / 手动编辑）与导入前新增/更新/已有预览确认。
+/// 书源管理页（支持搜索、状态与分组筛选、多维排序、统一导入（扫码图片/URL/JSON/文件 + 新增/更新/已有预览）、完整规则编辑、4 步端到端联调、WebView 登录取 Cookie 与批量操作/测速/导出）。
 struct PureReadSourcesView: View {
     enum StatusFilter: String, CaseIterable, Identifiable {
         case all = "全部"
@@ -13,15 +16,38 @@ struct PureReadSourcesView: View {
         var id: String { rawValue }
     }
 
+    enum SortMode: String, CaseIterable, Identifiable {
+        case order = "默认顺序"
+        case weight = "权重优先"
+        case name = "按名称"
+        case url = "按网址"
+        case enabledFirst = "启用优先"
+        var id: String { rawValue }
+    }
+
     @EnvironmentObject private var container: PureReadAppContainer
 
     @State private var searchText = ""
     @State private var statusFilter: StatusFilter = .all
+    @State private var selectedGroup: String = "全部"
+    @State private var sortMode: SortMode = .order
+
+    @State private var isSelecting = false
+    @State private var selectedURLs: Set<String> = []
+    @State private var isBatchChecking = false
+    @State private var checkResults: [String: String] = [:]
+    @State private var showBatchGroupSheet = false
+    @State private var batchGroupName = ""
+
     @State private var showURLImportSheet = false
     @State private var showJSONImportSheet = false
     @State private var showFileImportPicker = false
-    @State private var showManualCreateSheet = false
-    @State private var showDebuggerSheet = false
+    @State private var showQRImagePicker = false
+    @State private var editingSource: PureReadBookSource? = nil
+    @State private var isCreatingNewSource = false
+    @State private var debuggingSource: PureReadBookSource? = nil
+    @State private var loginSource: PureReadBookSource? = nil
+    @State private var showExpressionDebuggerSheet = false
 
     @State private var importURLText = ""
     @State private var isFetchingURL = false
@@ -33,26 +59,47 @@ struct PureReadSourcesView: View {
     @State private var showImportReview = false
     @State private var pendingDeleteSource: PureReadBookSource? = nil
 
-    @State private var manualName = ""
-    @State private var manualURL = ""
-    @State private var manualGroup = ""
-
     @State private var debugSampleInput = "<div class=\"book\"><a>纯阅示例</a></div>"
     @State private var debugRuleExpr = "class.book@tag.a@text"
     @State private var debugOutput = ""
 
+    private var availableGroups: [String] {
+        let raw = container.sources.compactMap { $0.bookSourceGroup?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        return ["全部"] + Array(Set(raw)).sorted()
+    }
+
     private var filteredSources: [PureReadBookSource] {
-        container.sources.filter { src in
+        let base = container.sources.filter { src in
             switch statusFilter {
             case .all: break
             case .enabled: guard src.enabled else { return false }
             case .disabled: guard !src.enabled else { return false }
+            }
+            if selectedGroup != "全部" {
+                guard (src.bookSourceGroup ?? "").contains(selectedGroup) else { return false }
             }
             let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !q.isEmpty else { return true }
             return src.bookSourceName.localizedCaseInsensitiveContains(q)
                 || src.bookSourceUrl.localizedCaseInsensitiveContains(q)
                 || (src.bookSourceGroup?.localizedCaseInsensitiveContains(q) ?? false)
+        }
+        return base.sorted { lhs, rhs in
+            switch sortMode {
+            case .order:
+                if lhs.customOrder != rhs.customOrder { return lhs.customOrder < rhs.customOrder }
+                return lhs.bookSourceName.localizedStandardCompare(rhs.bookSourceName) == .orderedAscending
+            case .weight:
+                if lhs.weight != rhs.weight { return lhs.weight > rhs.weight }
+                return lhs.bookSourceName.localizedStandardCompare(rhs.bookSourceName) == .orderedAscending
+            case .name:
+                return lhs.bookSourceName.localizedStandardCompare(rhs.bookSourceName) == .orderedAscending
+            case .url:
+                return lhs.bookSourceUrl.localizedStandardCompare(rhs.bookSourceUrl) == .orderedAscending
+            case .enabledFirst:
+                if lhs.enabled != rhs.enabled { return lhs.enabled }
+                return lhs.bookSourceName.localizedStandardCompare(rhs.bookSourceName) == .orderedAscending
+            }
         }
     }
 
@@ -68,7 +115,7 @@ struct PureReadSourcesView: View {
                     Text("暂无书源")
                         .font(.headline)
                         .foregroundStyle(ReadingTheme.ink)
-                    Text("纯阅不内置第三方书源，支持通过网络链接、JSON 文本或本地文件导入你维护的书源配置。")
+                    Text("纯阅不内置第三方书源，支持通过二维码图片、网络链接、JSON 文本或本地文件导入你维护的书源配置。")
                         .font(.footnote)
                         .foregroundStyle(ReadingTheme.secondaryInk)
                         .multilineTextAlignment(.center)
@@ -92,94 +139,103 @@ struct PureReadSourcesView: View {
                 List {
                     Section {
                         ForEach(filteredSources) { source in
-                            HStack(spacing: 12) {
-                                VStack(alignment: .leading, spacing: 3) {
-                                    HStack(spacing: 6) {
-                                        Text(source.bookSourceName)
-                                            .font(.body)
-                                            .foregroundStyle(source.enabled ? ReadingTheme.ink : ReadingTheme.secondaryInk)
-                                            .lineLimit(1)
-                                        if let grp = source.bookSourceGroup, !grp.isEmpty {
-                                            Text(grp)
-                                                .font(.caption2)
-                                                .foregroundStyle(ReadingTheme.secondaryInk)
-                                                .padding(.horizontal, 6)
-                                                .padding(.vertical, 1.5)
-                                                .background(ReadingTheme.accentSoft, in: Capsule())
-                                                .lineLimit(1)
-                                        }
-                                    }
-                                    Text(source.bookSourceUrl)
-                                        .font(.caption2)
-                                        .foregroundStyle(ReadingTheme.secondaryInk)
-                                        .lineLimit(1)
-                                }
-                                Spacer(minLength: 4)
-                                Toggle("", isOn: Binding(
-                                    get: { source.enabled },
-                                    set: { _ in Task { await container.toggleSourceEnabled(source) } }
-                                ))
-                                .labelsHidden()
-                            }
-                            .padding(.vertical, 2)
-                            .swipeActions(edge: .trailing) {
-                                Button(role: .destructive) {
-                                    pendingDeleteSource = source
-                                } label: {
-                                    Label("删除", systemImage: "trash")
-                                }
-                            }
+                            sourceRow(source)
                         }
                     } header: {
-                        Text("共 \(filteredSources.count) 条书源（已启用 \(container.sources.filter(\.enabled).count)）")
-                            .textCase(nil)
+                        HStack {
+                            Text("共 \(filteredSources.count) 条书源（已启用 \(container.sources.filter(\.enabled).count)）")
+                                .textCase(nil)
+                            if isBatchChecking {
+                                Spacer()
+                                ProgressView().controlSize(.mini)
+                            }
+                        }
                     }
                 }
                 .listStyle(.insetGrouped)
             }
+
+            if isSelecting {
+                batchActionBar
+            }
         }
         .background(ReadingTheme.canvas.ignoresSafeArea())
-        .navigationTitle("书源管理")
+        .navigationTitle(isSelecting ? "已选 \(selectedURLs.count) 条" : "书源管理")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .navigationBarTrailing) {
-                Button {
-                    showDebuggerSheet = true
-                } label: {
-                    Image(systemName: "wrench.and.screwdriver")
-                }
+                if isSelecting {
+                    Button("完成") {
+                        isSelecting = false
+                        selectedURLs.removeAll()
+                    }
+                    .font(.subheadline.weight(.semibold))
+                } else {
+                    Menu {
+                        Picker("排序方式", selection: $sortMode) {
+                            ForEach(SortMode.allCases) { m in
+                                Text(m.rawValue).tag(m)
+                            }
+                        }
+                        Divider()
+                        Button {
+                            isSelecting = true
+                            selectedURLs.removeAll()
+                        } label: {
+                            Label("批量管理 / 校验 / 导出", systemImage: "checkmark.circle")
+                        }
+                        Button {
+                            showExpressionDebuggerSheet = true
+                        } label: {
+                            Label("表达式规则调试台", systemImage: "wrench.and.screwdriver")
+                        }
+                        Button {
+                            exportSourcesToClipboard(container.sources)
+                        } label: {
+                            Label("导出全部书源 JSON", systemImage: "square.and.arrow.up")
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }
 
-                Menu {
-                    Button {
-                        importURLText = ""
-                        importError = nil
-                        showURLImportSheet = true
+                    Menu {
+                        Button {
+                            showQRImagePicker = true
+                        } label: {
+                            Label("识别二维码图片导入", systemImage: "qrcode.viewfinder")
+                        }
+                        Button {
+                            importURLText = ""
+                            importError = nil
+                            showURLImportSheet = true
+                        } label: {
+                            Label("网络链接导入（URL）", systemImage: "link")
+                        }
+                        Button {
+                            importJSONText = ""
+                            importError = nil
+                            showJSONImportSheet = true
+                        } label: {
+                            Label("粘贴 JSON 导入", systemImage: "doc.on.clipboard")
+                        }
+                        Button {
+                            showFileImportPicker = true
+                        } label: {
+                            Label("本地文件导入（.json / .zip）", systemImage: "folder")
+                        }
+                        Divider()
+                        Button {
+                            isCreatingNewSource = true
+                            editingSource = PureReadBookSource(
+                                bookSourceUrl: "https://",
+                                bookSourceName: ""
+                            )
+                        } label: {
+                            Label("高级手动新建书源", systemImage: "square.and.pencil")
+                        }
                     } label: {
-                        Label("网络链接导入（URL）", systemImage: "link")
+                        Image(systemName: "plus")
                     }
-                    Button {
-                        importJSONText = ""
-                        importError = nil
-                        showJSONImportSheet = true
-                    } label: {
-                        Label("粘贴 JSON 导入", systemImage: "doc.on.clipboard")
-                    }
-                    Button {
-                        showFileImportPicker = true
-                    } label: {
-                        Label("本地文件导入（.json / .zip）", systemImage: "folder")
-                    }
-                    Divider()
-                    Button {
-                        manualName = ""
-                        manualURL = ""
-                        manualGroup = ""
-                        showManualCreateSheet = true
-                    } label: {
-                        Label("高级手动新建", systemImage: "square.and.pencil")
-                    }
-                } label: {
-                    Image(systemName: "plus")
                 }
             }
         }
@@ -206,11 +262,183 @@ struct PureReadSourcesView: View {
                 Task { await parseAndReviewFile(url: url) }
             }
         }
+        .sheet(isPresented: $showQRImagePicker) {
+            PureReadDocumentPicker(
+                contentTypes: [.image, .png, .jpeg],
+                allowsMultipleSelection: false
+            ) { urls in
+                guard let url = urls.first else { return }
+                Task { await decodeQRImageAndImport(url: url) }
+            }
+        }
         .sheet(isPresented: $showURLImportSheet) { urlImportSheet }
         .sheet(isPresented: $showJSONImportSheet) { jsonImportSheet }
         .sheet(isPresented: $showImportReview) { importReviewSheet }
-        .sheet(isPresented: $showManualCreateSheet) { manualCreateSheet }
-        .sheet(isPresented: $showDebuggerSheet) { debuggerSheet }
+        .sheet(isPresented: $showExpressionDebuggerSheet) { debuggerSheet }
+        .sheet(isPresented: $showBatchGroupSheet) { batchGroupSheet }
+        .sheet(item: $editingSource) { src in
+            PureReadSourceEditorSheet(
+                source: src,
+                isNew: isCreatingNewSource,
+                onSave: { updated in
+                    Task {
+                        try? await container.libraryStore.upsertSources([updated])
+                        await container.reloadAll()
+                        Toast.show("书源「\(updated.bookSourceName)」已保存")
+                    }
+                },
+                onDebug: { target in
+                    editingSource = nil
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                        debuggingSource = target
+                    }
+                },
+                onLogin: { target in
+                    editingSource = nil
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                        loginSource = target
+                    }
+                }
+            )
+        }
+        .sheet(item: $debuggingSource) { src in
+            PureReadSourceDebugSheet(source: src)
+                .environmentObject(container)
+        }
+        .sheet(item: $loginSource) { src in
+            PureReadSourceLoginSheet(source: src) { cookieHeader in
+                var updated = src
+                var headerObj: [String: String] = [:]
+                if let raw = src.header,
+                   let data = raw.data(using: .utf8),
+                   let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: String] {
+                    headerObj = parsed
+                }
+                headerObj["Cookie"] = cookieHeader
+                if let encoded = try? JSONSerialization.data(withJSONObject: headerObj),
+                   let str = String(data: encoded, encoding: .utf8) {
+                    updated.header = str
+                }
+                Task {
+                    try? await container.libraryStore.upsertSources([updated])
+                    await container.reloadAll()
+                    Toast.show("已保存书源登录 Cookie")
+                }
+            }
+        }
+    }
+
+    private func sourceRow(_ source: PureReadBookSource) -> some View {
+        HStack(spacing: 12) {
+            if isSelecting {
+                Button {
+                    if selectedURLs.contains(source.bookSourceUrl) {
+                        selectedURLs.remove(source.bookSourceUrl)
+                    } else {
+                        selectedURLs.insert(source.bookSourceUrl)
+                    }
+                } label: {
+                    Image(systemName: selectedURLs.contains(source.bookSourceUrl) ? "checkmark.circle.fill" : "circle")
+                        .font(.title3)
+                        .foregroundStyle(ReadingTheme.accent)
+                }
+                .buttonStyle(.plain)
+            }
+
+            Button {
+                if isSelecting {
+                    if selectedURLs.contains(source.bookSourceUrl) {
+                        selectedURLs.remove(source.bookSourceUrl)
+                    } else {
+                        selectedURLs.insert(source.bookSourceUrl)
+                    }
+                } else {
+                    isCreatingNewSource = false
+                    editingSource = source
+                }
+            } label: {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(source.bookSourceName)
+                            .font(.body)
+                            .foregroundStyle(source.enabled ? ReadingTheme.ink : ReadingTheme.secondaryInk)
+                            .lineLimit(1)
+                        if let grp = source.bookSourceGroup, !grp.isEmpty {
+                            Text(grp)
+                                .font(.caption2)
+                                .foregroundStyle(ReadingTheme.secondaryInk)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(ReadingTheme.accentSoft, in: Capsule())
+                                .lineLimit(1)
+                        }
+                        if let status = checkResults[source.bookSourceUrl] {
+                            Text(status)
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(status.hasPrefix("✓") ? .green : .orange)
+                        }
+                    }
+                    Text(source.bookSourceUrl)
+                        .font(.caption2)
+                        .foregroundStyle(ReadingTheme.secondaryInk)
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if !isSelecting {
+                Toggle("", isOn: Binding(
+                    get: { source.enabled },
+                    set: { _ in Task { await container.toggleSourceEnabled(source) } }
+                ))
+                .labelsHidden()
+            }
+        }
+        .padding(.vertical, 2)
+        .contextMenu {
+            Button {
+                isCreatingNewSource = false
+                editingSource = source
+            } label: {
+                Label("编辑完整规则", systemImage: "pencil")
+            }
+            Button {
+                debuggingSource = source
+            } label: {
+                Label("4 步端到端调试", systemImage: "ladybug")
+            }
+            Button {
+                loginSource = source
+            } label: {
+                Label("网页登录 / 捕获 Cookie", systemImage: "person.badge.key")
+            }
+            Button {
+                exportSourcesToClipboard([source])
+            } label: {
+                Label("复制书源 JSON", systemImage: "doc.on.doc")
+            }
+            Divider()
+            Button(role: .destructive) {
+                pendingDeleteSource = source
+            } label: {
+                Label("删除", systemImage: "trash")
+            }
+        }
+        .swipeActions(edge: .trailing) {
+            Button(role: .destructive) {
+                pendingDeleteSource = source
+            } label: {
+                Label("删除", systemImage: "trash")
+            }
+            Button {
+                debuggingSource = source
+            } label: {
+                Label("调试", systemImage: "ladybug")
+            }
+            .tint(.indigo)
+        }
     }
 
     private var searchAndFilterHeader: some View {
@@ -234,33 +462,210 @@ struct PureReadSourcesView: View {
             .background(ReadingTheme.groupedCanvas, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
             .padding(.horizontal, 16)
 
-            HStack(spacing: 8) {
-                ForEach(StatusFilter.allCases) { f in
-                    let selected = statusFilter == f
-                    let num: Int = {
-                        switch f {
-                        case .all: return container.sources.count
-                        case .enabled: return container.sources.filter(\.enabled).count
-                        case .disabled: return container.sources.filter { !$0.enabled }.count
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(StatusFilter.allCases) { f in
+                        let selected = statusFilter == f
+                        let num: Int = {
+                            switch f {
+                            case .all: return container.sources.count
+                            case .enabled: return container.sources.filter(\.enabled).count
+                            case .disabled: return container.sources.filter { !$0.enabled }.count
+                            }
+                        }()
+                        Button {
+                            statusFilter = f
+                        } label: {
+                            Text("\(f.rawValue) \(num)")
+                                .font(.caption.weight(selected ? .semibold : .regular))
+                                .foregroundStyle(selected ? ReadingTheme.onAccent : ReadingTheme.ink)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(selected ? ReadingTheme.accentFill : ReadingTheme.accentSoft, in: Capsule())
                         }
-                    }()
-                    Button {
-                        statusFilter = f
-                    } label: {
-                        Text("\(f.rawValue) \(num)")
-                            .font(.caption.weight(selected ? .semibold : .regular))
-                            .foregroundStyle(selected ? ReadingTheme.onAccent : ReadingTheme.ink)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(selected ? ReadingTheme.accentFill : ReadingTheme.accentSoft, in: Capsule())
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
+
+                    if availableGroups.count > 1 {
+                        Divider().frame(height: 18)
+                        ForEach(availableGroups.dropFirst(), id: \.self) { grp in
+                            let active = selectedGroup == grp
+                            Button {
+                                selectedGroup = active ? "全部" : grp
+                            } label: {
+                                Text("#\(grp)")
+                                    .font(.caption.weight(active ? .semibold : .regular))
+                                    .foregroundStyle(active ? ReadingTheme.onAccent : ReadingTheme.secondaryInk)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(active ? ReadingTheme.accentFill : ReadingTheme.flatCard, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
                 }
-                Spacer()
+                .padding(.horizontal, 16)
             }
-            .padding(.horizontal, 16)
         }
         .padding(.vertical, 10)
+    }
+
+    private var batchActionBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 14) {
+                Button("全选") {
+                    selectedURLs = Set(filteredSources.map(\.bookSourceUrl))
+                }
+                .font(.subheadline)
+
+                Button("启用") {
+                    Task { await batchSetEnabled(true) }
+                }
+                .font(.subheadline)
+                .disabled(selectedURLs.isEmpty)
+
+                Button("停用") {
+                    Task { await batchSetEnabled(false) }
+                }
+                .font(.subheadline)
+                .disabled(selectedURLs.isEmpty)
+
+                Button("改分组") {
+                    batchGroupName = ""
+                    showBatchGroupSheet = true
+                }
+                .font(.subheadline)
+                .disabled(selectedURLs.isEmpty)
+
+                Button("检测") {
+                    Task { await batchCheckSelected() }
+                }
+                .font(.subheadline)
+                .disabled(selectedURLs.isEmpty || isBatchChecking)
+
+                Button("导出") {
+                    let picked = container.sources.filter { selectedURLs.contains($0.bookSourceUrl) }
+                    exportSourcesToClipboard(picked)
+                }
+                .font(.subheadline)
+                .disabled(selectedURLs.isEmpty)
+
+                Button("删除", role: .destructive) {
+                    let targets = container.sources.filter { selectedURLs.contains($0.bookSourceUrl) }
+                    Task {
+                        for s in targets { await container.deleteSource(s) }
+                        isSelecting = false
+                        selectedURLs.removeAll()
+                        Toast.show("已删除 \(targets.count) 条书源")
+                    }
+                }
+                .font(.subheadline)
+                .disabled(selectedURLs.isEmpty)
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
+        }
+        .background(.ultraThinMaterial)
+        .overlay(alignment: .top) {
+            Rectangle().fill(ReadingTheme.separator).frame(height: 0.5)
+        }
+    }
+
+    private var batchGroupSheet: some View {
+        ReadingNavigationStack {
+            Form {
+                Section("目标分组名称（留空则清空分组）") {
+                    TextField("例如：精品 / 历史 / 备用", text: $batchGroupName)
+                }
+            }
+            .navigationTitle("批量修改分组")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { showBatchGroupSheet = false }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("应用") {
+                        let grp = batchGroupName.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let targets = container.sources.filter { selectedURLs.contains($0.bookSourceUrl) }.map { src -> PureReadBookSource in
+                            var copy = src
+                            copy.bookSourceGroup = grp.isEmpty ? nil : grp
+                            return copy
+                        }
+                        Task {
+                            try? await container.libraryStore.upsertSources(targets)
+                            await container.reloadAll()
+                            showBatchGroupSheet = false
+                            isSelecting = false
+                            selectedURLs.removeAll()
+                            Toast.show("已更新 \(targets.count) 条书源分组")
+                        }
+                    }
+                }
+            }
+        }
+        .readingScrollableHalfSheet(fraction: 0.36)
+    }
+
+    private func batchSetEnabled(_ enabled: Bool) async {
+        let targets = container.sources.filter { selectedURLs.contains($0.bookSourceUrl) }.map { src -> PureReadBookSource in
+            var copy = src
+            copy.enabled = enabled
+            return copy
+        }
+        try? await container.libraryStore.upsertSources(targets)
+        await container.reloadAll()
+        Toast.show(enabled ? "已批量启用 \(targets.count) 条书源" : "已批量停用 \(targets.count) 条书源")
+    }
+
+    private func batchCheckSelected() async {
+        let targets = container.sources.filter { selectedURLs.contains($0.bookSourceUrl) }
+        guard !targets.isEmpty else { return }
+        isBatchChecking = true
+        defer { isBatchChecking = false }
+        var okCount = 0
+        for src in targets.prefix(20) {
+            let start = Date()
+            if let hits = try? await container.sourceService.search(keyword: "汉", source: src), !hits.isEmpty {
+                let ms = Int(Date().timeIntervalSince(start) * 1000)
+                checkResults[src.bookSourceUrl] = "✓ \(ms)ms"
+                okCount += 1
+            } else {
+                checkResults[src.bookSourceUrl] = "× 无命中"
+            }
+        }
+        Toast.show("校验完成：\(okCount) / \(min(targets.count, 20)) 条书源搜索可用")
+    }
+
+    private func exportSourcesToClipboard(_ list: [PureReadBookSource]) {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let data = try? encoder.encode(list), let str = String(data: data, encoding: .utf8) {
+            UIPasteboard.general.string = str
+            Toast.show("已复制 \(list.count) 条书源 JSON 到剪贴板")
+        }
+    }
+
+    private func decodeQRImageAndImport(url: URL) async {
+        guard let data = try? PureReadLocalBookStore.readCoordinatedData(from: url),
+              let ciImage = CIImage(data: data),
+              let detector = CIDetector(ofType: CIDetectorTypeQRCode, context: nil, options: [CIDetectorAccuracy: CIDetectorAccuracyHigh]),
+              let features = detector.features(in: ciImage) as? [CIQRCodeFeature],
+              let payload = features.compactMap(\.messageString).first(where: { !$0.isEmpty }) else {
+            Toast.show("未在图片中识别到有效二维码", kind: .warning)
+            return
+        }
+        var extracted = payload.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let comps = URLComponents(string: extracted),
+           let srcParam = comps.queryItems?.first(where: { $0.name == "src" })?.value, !srcParam.isEmpty {
+            extracted = srcParam
+        }
+        if extracted.lowercased().hasPrefix("http://") || extracted.lowercased().hasPrefix("https://") {
+            importURLText = extracted
+            await fetchURLForReview()
+        } else {
+            prepareImportReview(rawText: extracted)
+        }
     }
 
     private var urlImportSheet: some View {
@@ -300,19 +705,17 @@ struct PureReadSourcesView: View {
 
     private var jsonImportSheet: some View {
         ReadingNavigationStack {
-            VStack(spacing: 12) {
-                TextEditor(text: $importJSONText)
-                    .font(.system(.caption, design: .monospaced))
-                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(ReadingTheme.separator))
-                    .padding()
-                if let importError {
-                    Text(importError)
-                        .font(.footnote)
-                        .foregroundStyle(.red)
-                        .padding(.horizontal)
+            Form {
+                Section("粘贴书源 JSON（支持单条对象或数组）") {
+                    TextEditor(text: $importJSONText)
+                        .font(.system(.caption, design: .monospaced))
+                        .frame(minHeight: 220)
+                    if let importError {
+                        Text(importError).font(.caption).foregroundStyle(.red)
+                    }
                 }
             }
-            .navigationTitle("粘贴书源 JSON")
+            .navigationTitle("粘贴 JSON 导入")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -320,7 +723,7 @@ struct PureReadSourcesView: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("解析预览") {
-                        prepareReview(fromRawJSON: importJSONText, dismissSheet: { showJSONImportSheet = false })
+                        prepareImportReview(rawText: importJSONText)
                     }
                     .disabled(importJSONText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
@@ -331,53 +734,60 @@ struct PureReadSourcesView: View {
     private var importReviewSheet: some View {
         let existingMap = Dictionary(uniqueKeysWithValues: container.sources.map { ($0.bookSourceUrl, $0) })
         let newCount = reviewCandidates.filter { existingMap[$0.bookSourceUrl] == nil }.count
-        let updateCount = reviewCandidates.count - newCount
+        let updateCount = reviewCandidates.filter { cand in
+            guard let old = existingMap[cand.bookSourceUrl] else { return false }
+            return old != cand
+        }.count
+        let sameCount = max(0, reviewCandidates.count - newCount - updateCount)
 
         return ReadingNavigationStack {
             List {
                 Section {
-                    HStack {
-                        Text("共解析 \(reviewCandidates.count) 条")
-                        Spacer()
-                        Text("新增 \(newCount) · 更新/已有 \(updateCount)")
-                            .font(.caption)
-                            .foregroundStyle(ReadingTheme.secondaryInk)
+                    HStack(spacing: 12) {
+                        Label("新增 \(newCount)", systemImage: "plus.circle.fill").foregroundStyle(.green)
+                        Label("更新 \(updateCount)", systemImage: "arrow.triangle.2.circlepath.circle.fill").foregroundStyle(.orange)
+                        Label("已有 \(sameCount)", systemImage: "checkmark.circle").foregroundStyle(.secondary)
                     }
+                    .font(.caption.weight(.medium))
+                } header: {
+                    Text("导入预览（已选 \(selectedCandidateURLs.count) / \(reviewCandidates.count)）").textCase(nil)
                 }
-                Section("选择要导入的书源（已选 \(selectedCandidateURLs.count)）") {
-                    ForEach(reviewCandidates) { src in
-                        let isNew = existingMap[src.bookSourceUrl] == nil
-                        let picked = selectedCandidateURLs.contains(src.bookSourceUrl)
+
+                Section {
+                    ForEach(reviewCandidates) { cand in
+                        let status: (String, Color) = {
+                            guard let old = existingMap[cand.bookSourceUrl] else { return ("新增", .green) }
+                            return old == cand ? ("已有", .secondary) : ("更新", .orange)
+                        }()
+                        let checked = selectedCandidateURLs.contains(cand.bookSourceUrl)
                         Button {
-                            if picked { selectedCandidateURLs.remove(src.bookSourceUrl) }
-                            else { selectedCandidateURLs.insert(src.bookSourceUrl) }
+                            if checked {
+                                selectedCandidateURLs.remove(cand.bookSourceUrl)
+                            } else {
+                                selectedCandidateURLs.insert(cand.bookSourceUrl)
+                            }
                         } label: {
                             HStack(spacing: 10) {
-                                Image(systemName: picked ? "checkmark.circle.fill" : "circle")
-                                    .foregroundStyle(ReadingTheme.accent)
+                                Image(systemName: checked ? "checkmark.circle.fill" : "circle")
+                                    .foregroundStyle(checked ? ReadingTheme.accent : ReadingTheme.secondaryInk)
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(src.bookSourceName)
-                                        .font(.subheadline)
-                                        .foregroundStyle(ReadingTheme.ink)
-                                    Text(src.bookSourceUrl)
-                                        .font(.caption2)
-                                        .foregroundStyle(ReadingTheme.secondaryInk)
-                                        .lineLimit(1)
+                                    Text(cand.bookSourceName).font(.subheadline.weight(.medium)).foregroundStyle(ReadingTheme.ink)
+                                    Text(cand.bookSourceUrl).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                                 }
                                 Spacer()
-                                Text(isNew ? "新增" : "更新")
-                                    .font(.caption2.weight(.medium))
-                                    .foregroundStyle(isNew ? ReadingTheme.onAccent : ReadingTheme.secondaryInk)
+                                Text(status.0)
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(status.1)
                                     .padding(.horizontal, 7)
                                     .padding(.vertical, 2)
-                                    .background(isNew ? ReadingTheme.accentFill : ReadingTheme.accentSoft, in: Capsule())
+                                    .background(status.1.opacity(0.14), in: Capsule())
                             }
                         }
                         .buttonStyle(.plain)
                     }
                 }
             }
-            .navigationTitle("导入确认")
+            .navigationTitle("确认导入书源")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -390,7 +800,9 @@ struct PureReadSourcesView: View {
                             try? await container.libraryStore.upsertSources(chosen)
                             await container.reloadAll()
                             showImportReview = false
-                            Toast.show("已导入 \(chosen.count) 条书源")
+                            showURLImportSheet = false
+                            showJSONImportSheet = false
+                            Toast.show("已成功导入 \(chosen.count) 条书源")
                         }
                     }
                     .disabled(selectedCandidateURLs.isEmpty)
@@ -399,101 +811,57 @@ struct PureReadSourcesView: View {
         }
     }
 
-    private var manualCreateSheet: some View {
-        ReadingNavigationStack {
-            Form {
-                Section("基础信息") {
-                    TextField("书源名称", text: $manualName)
-                    TextField(text: $manualURL, prompt: Text(verbatim: "书源主域名（https://example.com）")) {
-                        Text("主域名")
-                    }
-                    .keyboardType(.URL)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    TextField("分组（可选）", text: $manualGroup)
-                }
-            }
-            .navigationTitle("新建书源")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { showManualCreateSheet = false }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("保存") {
-                        let name = manualName.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let url = manualURL.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !name.isEmpty, !url.isEmpty else { return }
-                        let src = PureReadBookSource(
-                            bookSourceUrl: url,
-                            bookSourceName: name,
-                            bookSourceGroup: manualGroup.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : manualGroup
-                        )
-                        Task {
-                            try? await container.libraryStore.upsertSources([src])
-                            await container.reloadAll()
-                            showManualCreateSheet = false
-                            Toast.show("已保存书源「\(name)」")
-                        }
-                    }
-                    .disabled(manualName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || manualURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-            }
-        }
-    }
-
     private var debuggerSheet: some View {
         ReadingNavigationStack {
             Form {
-                Section("样本输入（HTML / JSON）") {
+                Section("输入片段（HTML / JSON / 文本）") {
                     TextEditor(text: $debugSampleInput)
                         .font(.system(.caption, design: .monospaced))
-                        .frame(minHeight: 80)
+                        .frame(minHeight: 110)
                 }
-                Section("规则表达式（CSS / XPath / JSONPath / Regex / @js:）") {
-                    TextField("规则", text: $debugRuleExpr)
-                        .font(.system(.caption, design: .monospaced))
-                    Button("执行调试") {
+                Section("规则表达式") {
+                    TextField("例如：class.book@tag.a@text", text: $debugRuleExpr)
+                        .font(.system(.footnote, design: .monospaced))
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    Button("运行规则") {
                         Task {
                             do {
-                                let items = try await container.ruleEngine.evaluateList(
+                                let res = try await container.ruleEngine.evaluateString(
                                     rule: debugRuleExpr,
-                                    input: debugSampleInput
+                                    input: debugSampleInput,
+                                    context: PureReadJSContext(baseUrl: "https://example.com")
                                 )
-                                debugOutput = items.isEmpty ? "(空结果)" : items.joined(separator: "\n")
+                                debugOutput = res.isEmpty ? "（空结果）" : res
                             } catch {
-                                debugOutput = "错误：\(error.localizedDescription)"
+                                debugOutput = "解析失败：\(error.localizedDescription)"
                             }
                         }
                     }
                 }
                 Section("输出结果") {
-                    Text(debugOutput.isEmpty ? "尚未执行" : debugOutput)
+                    Text(debugOutput.isEmpty ? "点击「运行规则」查看解析结果" : debugOutput)
                         .font(.system(.caption, design: .monospaced))
-                        .textSelection(.enabled)
-                }
-                Section("引擎遥测") {
-                    let planMetrics = PureReadRulePlanCache.shared.metrics
-                    let vmMetrics = PureReadJSVMPool.shared.metrics
-                    PureReadLabeledRow("AST 计划缓存", value: "\(planMetrics.count) 条（命中 \(planMetrics.hits)）")
-                    PureReadLabeledRow("JS VM 池", value: "\(vmMetrics.vmAllocations) 实例 / \(vmMetrics.totalCheckouts) 次复用")
+                        .foregroundStyle(debugOutput.isEmpty ? .secondary : .primary)
                 }
             }
-            .navigationTitle("规则调试台")
+            .navigationTitle("表达式规则调试台")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { showDebuggerSheet = false }
+                    Button("完成") { showExpressionDebuggerSheet = false }
                 }
             }
         }
     }
 
     private func fetchURLForReview() async {
-        let raw = importURLText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let normalized = raw.contains("://") ? raw : "https://\(raw)"
-        guard let url = URL(string: normalized) else {
-            importError = "链接格式无效"
+        var rawURL = importURLText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !rawURL.lowercased().hasPrefix("http://") && !rawURL.lowercased().hasPrefix("https://") {
+            rawURL = "https://" + rawURL
+        }
+        guard let url = URL(string: rawURL) else {
+            importError = "请输入有效的 URL 地址"
             return
         }
         isFetchingURL = true
@@ -502,53 +870,540 @@ struct PureReadSourcesView: View {
         do {
             let (data, response) = try await URLSession.shared.data(from: url)
             if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                importError = "服务器返回 HTTP \(http.statusCode)"
+                importError = "远程服务器返回 HTTP \(http.statusCode)"
                 return
             }
             let text = PureReadTextDecoder.decode(data: data)
-            prepareReview(fromRawJSON: text, dismissSheet: { showURLImportSheet = false })
+            prepareImportReview(rawText: text)
         } catch {
-            importError = "拉取失败：\(error.localizedDescription)"
+            importError = "获取链接失败：\(error.localizedDescription)"
         }
     }
 
     private func parseAndReviewFile(url: URL) async {
         do {
             let data = try PureReadLocalBookStore.readCoordinatedData(from: url)
-            let text = PureReadTextDecoder.decode(data: data)
-            prepareReview(fromRawJSON: text, dismissSheet: {})
+            let ext = url.pathExtension.lowercased()
+            if ext == "zip", let archive = try? PureReadZipArchive(data: data) {
+                var merged: [PureReadBookSource] = []
+                for entry in archive.entries where !entry.isDirectory && !entry.path.contains("__MACOSX") && (entry.path as NSString).pathExtension.lowercased() == "json" {
+                    if let d = try? archive.extract(entry),
+                       let parsed = try? decodeSourcesLenient(from: d) {
+                        merged.append(contentsOf: parsed)
+                    }
+                }
+                if !merged.isEmpty {
+                    presentReview(candidates: merged)
+                    return
+                }
+            }
+            let parsed = try decodeSourcesLenient(from: data)
+            presentReview(candidates: parsed)
         } catch {
-            Toast.show("读取文件失败：\(error.localizedDescription)", kind: .warning)
+            Toast.show("解析书源文件失败：\(error.localizedDescription)", kind: .warning)
         }
     }
 
-    private func prepareReview(fromRawJSON raw: String, dismissSheet: () -> Void) {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    private func prepareImportReview(rawText: String) {
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let data = trimmed.data(using: .utf8), !data.isEmpty else {
             importError = "内容为空"
             return
         }
         do {
-            let decoder = JSONDecoder()
-            let decoded: [PureReadBookSource]
-            if trimmed.hasPrefix("[") {
-                decoded = try decoder.decode([PureReadBookSource].self, from: data)
-            } else {
-                decoded = [try decoder.decode(PureReadBookSource.self, from: data)]
-            }
-            guard !decoded.isEmpty else {
-                importError = "未解析到任何有效书源"
-                return
-            }
-            reviewCandidates = decoded
-            selectedCandidateURLs = Set(decoded.map(\.bookSourceUrl))
-            importError = nil
-            dismissSheet()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                showImportReview = true
-            }
+            let decoded = try decodeSourcesLenient(from: data)
+            presentReview(candidates: decoded)
         } catch {
-            importError = "JSON 解析失败：\(error.localizedDescription)"
+            importError = "书源 JSON 解析失败：\(error.localizedDescription)"
         }
     }
+
+    private func decodeSourcesLenient(from data: Data) throws -> [PureReadBookSource] {
+        let decoder = JSONDecoder()
+        if let arr = try? decoder.decode([PureReadBookSource].self, from: data), !arr.isEmpty {
+            return arr
+        }
+        if let one = try? decoder.decode(PureReadBookSource.self, from: data) {
+            return [one]
+        }
+        if let rawArr = try? JSONSerialization.jsonObject(with: data) as? [Any] {
+            var out: [PureReadBookSource] = []
+            for el in rawArr {
+                if JSONSerialization.isValidJSONObject(el),
+                   let d = try? JSONSerialization.data(withJSONObject: el),
+                   let s = try? decoder.decode(PureReadBookSource.self, from: d) {
+                    out.append(s)
+                }
+            }
+            if !out.isEmpty { return out }
+        }
+        throw PureReadRuleError.invalidJSON("无法识别为有效书源 JSON")
+    }
+
+    private func presentReview(candidates: [PureReadBookSource]) {
+        guard !candidates.isEmpty else {
+            importError = "未发现有效书源条目"
+            return
+        }
+        let existingMap = Dictionary(uniqueKeysWithValues: container.sources.map { ($0.bookSourceUrl, $0) })
+        reviewCandidates = candidates
+        selectedCandidateURLs = Set(candidates.compactMap { cand in
+            guard let old = existingMap[cand.bookSourceUrl] else { return cand.bookSourceUrl }
+            return old == cand ? nil : cand.bookSourceUrl
+        })
+        if selectedCandidateURLs.isEmpty {
+            selectedCandidateURLs = Set(candidates.map(\.bookSourceUrl))
+        }
+        showImportReview = true
+    }
+}
+
+// MARK: - 完整书源规则编辑器（基本信息 / 搜索 / 详情 / 目录 / 正文 / 原始 JSON）
+
+struct PureReadSourceEditorSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let source: PureReadBookSource
+    let isNew: Bool
+    let onSave: (PureReadBookSource) -> Void
+    let onDebug: (PureReadBookSource) -> Void
+    let onLogin: (PureReadBookSource) -> Void
+
+    @State private var name: String
+    @State private var url: String
+    @State private var group: String
+    @State private var weight: Int
+    @State private var enabled: Bool
+    @State private var header: String
+    @State private var loginUrl: String
+    @State private var searchUrl: String
+    @State private var exploreUrl: String
+
+    @State private var sBookList: String
+    @State private var sName: String
+    @State private var sAuthor: String
+    @State private var sBookUrl: String
+    @State private var sCoverUrl: String
+    @State private var sIntro: String
+    @State private var sLastChapter: String
+
+    @State private var iInit: String
+    @State private var iName: String
+    @State private var iAuthor: String
+    @State private var iIntro: String
+    @State private var iCoverUrl: String
+    @State private var iTocUrl: String
+
+    @State private var tChapterList: String
+    @State private var tChapterName: String
+    @State private var tChapterUrl: String
+    @State private var tIsVolume: String
+    @State private var tNextTocUrl: String
+
+    @State private var cContent: String
+    @State private var cTitle: String
+    @State private var cNextContentUrl: String
+    @State private var cReplaceRegex: String
+
+    @State private var showRawJSON = false
+    @State private var rawJSONText = ""
+
+    init(
+        source: PureReadBookSource,
+        isNew: Bool,
+        onSave: @escaping (PureReadBookSource) -> Void,
+        onDebug: @escaping (PureReadBookSource) -> Void,
+        onLogin: @escaping (PureReadBookSource) -> Void
+    ) {
+        self.source = source
+        self.isNew = isNew
+        self.onSave = onSave
+        self.onDebug = onDebug
+        self.onLogin = onLogin
+        _name = State(initialValue: source.bookSourceName)
+        _url = State(initialValue: source.bookSourceUrl)
+        _group = State(initialValue: source.bookSourceGroup ?? "")
+        _weight = State(initialValue: source.weight)
+        _enabled = State(initialValue: source.enabled)
+        _header = State(initialValue: source.header ?? "")
+        _loginUrl = State(initialValue: source.loginUrl ?? "")
+        _searchUrl = State(initialValue: source.searchUrl ?? "")
+        _exploreUrl = State(initialValue: source.exploreUrl ?? "")
+
+        _sBookList = State(initialValue: source.ruleSearch?.bookList ?? "")
+        _sName = State(initialValue: source.ruleSearch?.name ?? "")
+        _sAuthor = State(initialValue: source.ruleSearch?.author ?? "")
+        _sBookUrl = State(initialValue: source.ruleSearch?.bookUrl ?? "")
+        _sCoverUrl = State(initialValue: source.ruleSearch?.coverUrl ?? "")
+        _sIntro = State(initialValue: source.ruleSearch?.intro ?? "")
+        _sLastChapter = State(initialValue: source.ruleSearch?.lastChapter ?? "")
+
+        _iInit = State(initialValue: source.ruleBookInfo?.initializeRule ?? "")
+        _iName = State(initialValue: source.ruleBookInfo?.name ?? "")
+        _iAuthor = State(initialValue: source.ruleBookInfo?.author ?? "")
+        _iIntro = State(initialValue: source.ruleBookInfo?.intro ?? "")
+        _iCoverUrl = State(initialValue: source.ruleBookInfo?.coverUrl ?? "")
+        _iTocUrl = State(initialValue: source.ruleBookInfo?.tocUrl ?? "")
+
+        _tChapterList = State(initialValue: source.ruleToc?.chapterList ?? "")
+        _tChapterName = State(initialValue: source.ruleToc?.chapterName ?? "")
+        _tChapterUrl = State(initialValue: source.ruleToc?.chapterUrl ?? "")
+        _tIsVolume = State(initialValue: source.ruleToc?.isVolume ?? "")
+        _tNextTocUrl = State(initialValue: source.ruleToc?.nextTocUrl ?? "")
+
+        _cContent = State(initialValue: source.ruleContent?.content ?? "")
+        _cTitle = State(initialValue: source.ruleContent?.title ?? "")
+        _cNextContentUrl = State(initialValue: source.ruleContent?.nextContentUrl ?? "")
+        _cReplaceRegex = State(initialValue: source.ruleContent?.replaceRegex ?? "")
+    }
+
+    var body: some View {
+        ReadingNavigationStack {
+            Form {
+                if !isNew {
+                    Section {
+                        HStack(spacing: 12) {
+                            Button {
+                                onDebug(buildSource())
+                            } label: {
+                                Label("4 步端到端调试", systemImage: "ladybug")
+                                    .font(.subheadline.weight(.medium))
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .readingSecondaryButtonStyle()
+
+                            Button {
+                                onLogin(buildSource())
+                            } label: {
+                                Label("登录取 Cookie", systemImage: "person.badge.key")
+                                    .font(.subheadline.weight(.medium))
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .readingSecondaryButtonStyle()
+                        }
+                    }
+                }
+
+                Section("基本信息") {
+                    TextField("书源名称", text: $name)
+                    TextField("书源域名 / 唯一 URL", text: $url)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    TextField("分组（可选）", text: $group)
+                    Stepper("排序权重：\(weight)", value: $weight, in: -100...9999)
+                    Toggle("启用该书源", isOn: $enabled).tint(ReadingTheme.toggleTint)
+                    TextField("搜索地址模板（searchUrl）", text: $searchUrl)
+                        .font(.system(.caption, design: .monospaced))
+                        .textInputAutocapitalization(.never)
+                    TextField("发现地址（exploreUrl）", text: $exploreUrl)
+                        .font(.system(.caption, design: .monospaced))
+                        .textInputAutocapitalization(.never)
+                    TextField("登录/验证地址（loginUrl）", text: $loginUrl)
+                        .font(.system(.caption, design: .monospaced))
+                        .textInputAutocapitalization(.never)
+                    TextField("请求头 JSON（header）", text: $header)
+                        .font(.system(.caption, design: .monospaced))
+                        .textInputAutocapitalization(.never)
+                }
+
+                Section("搜索规则（ruleSearch）") {
+                    ruleField("书籍列表 (bookList)", text: $sBookList)
+                    ruleField("书名 (name)", text: $sName)
+                    ruleField("作者 (author)", text: $sAuthor)
+                    ruleField("详情链接 (bookUrl)", text: $sBookUrl)
+                    ruleField("封面 (coverUrl)", text: $sCoverUrl)
+                    ruleField("简介 (intro)", text: $sIntro)
+                    ruleField("最新章节 (lastChapter)", text: $sLastChapter)
+                }
+
+                Section("详情规则（ruleBookInfo）") {
+                    ruleField("预处理 (init)", text: $iInit)
+                    ruleField("书名 (name)", text: $iName)
+                    ruleField("作者 (author)", text: $iAuthor)
+                    ruleField("简介 (intro)", text: $iIntro)
+                    ruleField("封面 (coverUrl)", text: $iCoverUrl)
+                    ruleField("目录链接 (tocUrl)", text: $iTocUrl)
+                }
+
+                Section("目录规则（ruleToc）") {
+                    ruleField("章节列表 (chapterList)", text: $tChapterList)
+                    ruleField("章节名 (chapterName)", text: $tChapterName)
+                    ruleField("章节链接 (chapterUrl)", text: $tChapterUrl)
+                    ruleField("卷标题判断 (isVolume)", text: $tIsVolume)
+                    ruleField("下一页目录 (nextTocUrl)", text: $tNextTocUrl)
+                }
+
+                Section("正文规则（ruleContent）") {
+                    ruleField("正文内容 (content)", text: $cContent)
+                    ruleField("章节标题 (title)", text: $cTitle)
+                    ruleField("正文下一页 (nextContentUrl)", text: $cNextContentUrl)
+                    ruleField("正文替换正则 (replaceRegex)", text: $cReplaceRegex)
+                }
+
+                Section("高级 JSON") {
+                    Button("查看 / 复制完整书源 JSON") {
+                        let enc = JSONEncoder()
+                        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+                        if let d = try? enc.encode(buildSource()), let s = String(data: d, encoding: .utf8) {
+                            rawJSONText = s
+                            showRawJSON = true
+                        }
+                    }
+                }
+            }
+            .navigationTitle(isNew ? "新建书源" : "编辑书源规则")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") {
+                        onSave(buildSource())
+                        dismiss()
+                    }
+                    .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .sheet(isPresented: $showRawJSON) {
+                ReadingNavigationStack {
+                    TextEditor(text: $rawJSONText)
+                        .font(.system(.caption, design: .monospaced))
+                        .padding(12)
+                        .navigationTitle("原始书源 JSON")
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar {
+                            ToolbarItem(placement: .topBarLeading) {
+                                Button("复制") {
+                                    UIPasteboard.general.string = rawJSONText
+                                    Toast.show("已复制 JSON")
+                                }
+                            }
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("关闭") { showRawJSON = false }
+                            }
+                        }
+                }
+            }
+        }
+    }
+
+    private func ruleField(_ label: String, text: Binding<String>) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label)
+                .font(.caption2)
+                .foregroundStyle(ReadingTheme.secondaryInk)
+            TextField(label, text: text)
+                .font(.system(.caption, design: .monospaced))
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+        }
+    }
+
+    private func nonEmpty(_ s: String) -> String? {
+        let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.isEmpty ? nil : t
+    }
+
+    private func buildSource() -> PureReadBookSource {
+        var copy = source
+        copy.bookSourceName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        copy.bookSourceUrl = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        copy.bookSourceGroup = nonEmpty(group)
+        copy.weight = weight
+        copy.enabled = enabled
+        copy.header = nonEmpty(header)
+        copy.loginUrl = nonEmpty(loginUrl)
+        copy.searchUrl = nonEmpty(searchUrl)
+        copy.exploreUrl = nonEmpty(exploreUrl)
+
+        var rs = copy.ruleSearch ?? PureReadSearchRule()
+        rs.bookList = nonEmpty(sBookList)
+        rs.name = nonEmpty(sName)
+        rs.author = nonEmpty(sAuthor)
+        rs.bookUrl = nonEmpty(sBookUrl)
+        rs.coverUrl = nonEmpty(sCoverUrl)
+        rs.intro = nonEmpty(sIntro)
+        rs.lastChapter = nonEmpty(sLastChapter)
+        copy.ruleSearch = rs
+
+        var ri = copy.ruleBookInfo ?? PureReadBookInfoRule()
+        ri.initializeRule = nonEmpty(iInit)
+        ri.name = nonEmpty(iName)
+        ri.author = nonEmpty(iAuthor)
+        ri.intro = nonEmpty(iIntro)
+        ri.coverUrl = nonEmpty(iCoverUrl)
+        ri.tocUrl = nonEmpty(iTocUrl)
+        copy.ruleBookInfo = ri
+
+        var rt = copy.ruleToc ?? PureReadTocRule()
+        rt.chapterList = nonEmpty(tChapterList)
+        rt.chapterName = nonEmpty(tChapterName)
+        rt.chapterUrl = nonEmpty(tChapterUrl)
+        rt.isVolume = nonEmpty(tIsVolume)
+        rt.nextTocUrl = nonEmpty(tNextTocUrl)
+        copy.ruleToc = rt
+
+        var rc = copy.ruleContent ?? PureReadContentRule()
+        rc.content = nonEmpty(cContent)
+        rc.title = nonEmpty(cTitle)
+        rc.nextContentUrl = nonEmpty(cNextContentUrl)
+        rc.replaceRegex = nonEmpty(cReplaceRegex)
+        copy.ruleContent = rc
+
+        return copy
+    }
+}
+
+// MARK: - 4 步端到端书源联调器（搜索 -> 详情 -> 目录 -> 首章正文）
+
+struct PureReadSourceDebugSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var container: PureReadAppContainer
+    let source: PureReadBookSource
+
+    @State private var keyword = "家父汉高祖"
+    @State private var isRunning = false
+    @State private var logs: [String] = []
+
+    var body: some View {
+        ReadingNavigationStack {
+            Form {
+                Section("端到端联调参数") {
+                    TextField("搜索测试关键词", text: $keyword)
+                    Button {
+                        Task { await runPipeline() }
+                    } label: {
+                        HStack {
+                            Text(isRunning ? "正在联调…" : "开始 4 步端到端测试")
+                            Spacer()
+                            if isRunning { ProgressView().controlSize(.small) }
+                        }
+                    }
+                    .disabled(isRunning || keyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+
+                Section("执行日志（\(logs.count)）") {
+                    if logs.isEmpty {
+                        Text("将依次测试：1. 搜索列表 → 2. 书籍详情 → 3. 章节目录 → 4. 首章正文提取。")
+                            .font(.caption)
+                            .foregroundStyle(ReadingTheme.secondaryInk)
+                    } else {
+                        ForEach(Array(logs.enumerated()), id: \.offset) { _, line in
+                            Text(line)
+                                .font(.system(.caption, design: .monospaced))
+                                .textSelection(.enabled)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("书源调试 · \(source.bookSourceName)")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func runPipeline() async {
+        isRunning = true
+        logs = []
+        defer { isRunning = false }
+        let q = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            let t0 = Date()
+            logs.append("[1/4] 搜索「\(q)」…")
+            let hits = try await container.sourceService.search(keyword: q, source: source)
+            logs.append("✓ 搜索命中 \(hits.count) 条（\(Int(Date().timeIntervalSince(t0) * 1000))ms）")
+            guard let first = hits.first else {
+                logs.append("× 未命中任何书籍，流程终止。")
+                return
+            }
+            logs.append("  首条：《\(first.title)》- \(first.author)\n  URL: \(first.bookUrl)")
+
+            let t1 = Date()
+            logs.append("[2/4] 拉取书籍详情…")
+            let detail = try await container.sourceService.fetchBookDetail(book: first.toBook(), source: source)
+            logs.append("✓ 详情解析完成（\(Int(Date().timeIntervalSince(t1) * 1000))ms），tocUrl: \(detail.tocUrl)")
+
+            let t2 = Date()
+            logs.append("[3/4] 拉取章节目录…")
+            let chapters = try await container.sourceService.fetchChapters(book: detail, source: source)
+            logs.append("✓ 目录解析完成（\(Int(Date().timeIntervalSince(t2) * 1000))ms），共 \(chapters.count) 章")
+            guard let ch = chapters.first(where: { !$0.isVolume }) ?? chapters.first else {
+                logs.append("× 目录为空，流程终止。")
+                return
+            }
+            logs.append("  首章：\(ch.title)")
+
+            let t3 = Date()
+            logs.append("[4/4] 提取首章正文…")
+            let body = try await container.sourceService.fetchChapterContent(chapter: ch, book: detail, source: source)
+            logs.append("✓ 正文提取完成（\(Int(Date().timeIntervalSince(t3) * 1000))ms），共 \(body.count) 字")
+            logs.append("  节选：\(String(body.prefix(160)))…")
+        } catch {
+            logs.append("× 失败：\(error.localizedDescription)")
+        }
+    }
+}
+
+// MARK: - WebView 登录 / 过盾 Cookie 捕获页
+
+struct PureReadSourceLoginSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let source: PureReadBookSource
+    let onCaptureCookies: (String) -> Void
+
+    @State private var webViewRef: WKWebView? = nil
+
+    private var targetURL: URL {
+        let raw = (source.loginUrl?.isEmpty == false ? source.loginUrl! : source.bookSourceUrl)
+        return URL(string: raw) ?? URL(string: "https://example.com")!
+    }
+
+    var body: some View {
+        ReadingNavigationStack {
+            PureReadLoginWebView(url: targetURL, webViewRef: $webViewRef)
+                .navigationTitle("登录 / 验证 · \(source.bookSourceName)")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("取消") { dismiss() }
+                    }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("保存 Cookie") {
+                            webViewRef?.configuration.websiteDataStore.httpCookieStore.getAllCookies { cookies in
+                                let host = targetURL.host?.lowercased() ?? ""
+                                let matched = cookies.filter { host.isEmpty || host.hasSuffix($0.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()) }
+                                let list = matched.isEmpty ? cookies : matched
+                                for c in list {
+                                    HTTPCookieStorage.shared.setCookie(c)
+                                }
+                                let header = list.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+                                DispatchQueue.main.async {
+                                    onCaptureCookies(header)
+                                    dismiss()
+                                }
+                            }
+                        }
+                    }
+                }
+        }
+    }
+}
+
+private struct PureReadLoginWebView: UIViewRepresentable {
+    let url: URL
+    @Binding var webViewRef: WKWebView?
+
+    func makeUIView(context: Context) -> WKWebView {
+        let wv = WKWebView(frame: .zero)
+        wv.load(URLRequest(url: url))
+        DispatchQueue.main.async { webViewRef = wv }
+        return wv
+    }
+
+    func updateUIView(_ uiView: WKWebView, context: Context) {}
 }

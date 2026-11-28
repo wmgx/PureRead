@@ -232,11 +232,31 @@ final class PureReadE2EUITests: XCTestCase {
         saveScreenshot(named: "08b-statistics-heatmap")
         app.navigationBars.buttons.element(boundBy: 0).tap()
 
-        // 4. 笔记与摘录（校验 4 统计条 + 4 分栏 + 颜色圆点）
+        // 4. 笔记与摘录（校验 4 统计条 + 4 分栏 + 真实书签页）
         app.staticTexts["笔记与摘录"].firstMatch.tap()
         XCTAssertTrue(app.navigationBars["笔记与摘录"].waitForExistence(timeout: 5), "笔记与摘录导航标题异常")
         XCTAssertTrue(app.buttons["每日回顾"].waitForExistence(timeout: 5), "笔记与摘录缺少「每日回顾」分栏")
         saveScreenshot(named: "09-knowledge-hub")
+        app.buttons["书签"].firstMatch.tap()
+        sleep(1)
+        saveScreenshot(named: "09b-knowledge-bookmarks")
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+
+        // 4b. AI 设置（校验按功能 5 子项 + 用量与预算）
+        app.staticTexts["AI"].firstMatch.tap()
+        XCTAssertTrue(app.navigationBars["AI"].waitForExistence(timeout: 5), "AI 设置导航标题异常")
+        if !app.staticTexts["前情提要"].exists { app.swipeUp() }
+        XCTAssertTrue(app.staticTexts["前情提要"].waitForExistence(timeout: 5), "AI 设置缺少「前情提要」按功能子项")
+        XCTAssertTrue(app.staticTexts["AI 问书"].waitForExistence(timeout: 4), "AI 设置缺少「AI 问书」按功能子项")
+        saveScreenshot(named: "09c-ai-settings")
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+
+        // 4c. 朗读设置（校验声音 / 对话配音 / 语速 / 试听 / 播放设置）
+        app.staticTexts["朗读设置"].firstMatch.tap()
+        XCTAssertTrue(app.navigationBars["朗读设置"].waitForExistence(timeout: 5), "朗读设置导航标题异常")
+        XCTAssertTrue(app.staticTexts["默认声音"].waitForExistence(timeout: 5), "朗读设置缺少「默认声音」")
+        XCTAssertTrue(app.staticTexts["管理朗读服务"].waitForExistence(timeout: 4), "朗读设置缺少「管理朗读服务」")
+        saveScreenshot(named: "09d-tts-settings")
         app.navigationBars.buttons.element(boundBy: 0).tap()
 
         // 5. 同步与备份（校验常用预设 + ZIP 备份恢复）
@@ -248,7 +268,7 @@ final class PureReadE2EUITests: XCTestCase {
         saveScreenshot(named: "10a-sync-webdav")
 
         let restoreBtn = app.buttons["sync.importZipButton"]
-        if !restoreBtn.waitForExistence(timeout: 3) {
+        for _ in 0..<3 where !restoreBtn.exists {
             app.swipeUp()
         }
         XCTAssertTrue(restoreBtn.waitForExistence(timeout: 6), "未找到从本地 .zip 备份恢复按钮")

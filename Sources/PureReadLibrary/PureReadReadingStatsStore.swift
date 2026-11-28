@@ -1,7 +1,7 @@
 import Foundation
 import PureReadStorage
 
-/// 单次真实阅读会话记录。
+/// 单次真实阅读 / 听书会话记录。
 public struct PureReadReadingSession: Identifiable, Codable, Hashable, Sendable {
     public let id: UUID
     public let bookUrl: String
@@ -9,6 +9,7 @@ public struct PureReadReadingSession: Identifiable, Codable, Hashable, Sendable 
     public let startedAt: Date
     public let durationSeconds: Int
     public let wordsRead: Int
+    public let isListening: Bool
 
     public init(
         id: UUID = UUID(),
@@ -16,7 +17,8 @@ public struct PureReadReadingSession: Identifiable, Codable, Hashable, Sendable 
         bookTitle: String,
         startedAt: Date = Date(),
         durationSeconds: Int,
-        wordsRead: Int = 0
+        wordsRead: Int = 0,
+        isListening: Bool = false
     ) {
         self.id = id
         self.bookUrl = bookUrl
@@ -24,6 +26,22 @@ public struct PureReadReadingSession: Identifiable, Codable, Hashable, Sendable 
         self.startedAt = startedAt
         self.durationSeconds = max(0, durationSeconds)
         self.wordsRead = max(0, wordsRead)
+        self.isListening = isListening
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, bookUrl, bookTitle, startedAt, durationSeconds, wordsRead, isListening
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        bookUrl = try c.decode(String.self, forKey: .bookUrl)
+        bookTitle = try c.decode(String.self, forKey: .bookTitle)
+        startedAt = try c.decode(Date.self, forKey: .startedAt)
+        durationSeconds = max(0, try c.decode(Int.self, forKey: .durationSeconds))
+        wordsRead = max(0, (try? c.decodeIfPresent(Int.self, forKey: .wordsRead)) ?? 0)
+        isListening = (try? c.decodeIfPresent(Bool.self, forKey: .isListening)) ?? false
     }
 }
 
@@ -51,12 +69,22 @@ public struct PureReadBookStatEntry: Identifiable, Hashable, Sendable {
     public let totalSeconds: Int
     public let totalWords: Int
     public let sessionCount: Int
+
+    public init(bookUrl: String, bookTitle: String, totalSeconds: Int, totalWords: Int, sessionCount: Int) {
+        self.bookUrl = bookUrl
+        self.bookTitle = bookTitle
+        self.totalSeconds = totalSeconds
+        self.totalWords = totalWords
+        self.sessionCount = sessionCount
+    }
 }
 
 /// 阅读统计 2.5 汇总快照。
 public struct PureReadReadingStatsSnapshot: Sendable, Hashable {
     public let totalSeconds: Int
     public let todaySeconds: Int
+    public let totalListeningSeconds: Int
+    public let todayListeningSeconds: Int
     public let totalWords: Int
     public let currentStreakDays: Int
     public let longestStreakDays: Int
@@ -93,6 +121,19 @@ public actor PureReadReadingStatsStore {
             list = Array(list.suffix(5000))
         }
         if let data = try? encoder.encode(list) {
+            try? await kvStore.writeValue(data, forKey: "sessions", namespace: namespace)
+        }
+    }
+
+    public func deleteSessions(forBookUrl bookUrl: String) async {
+        let filtered = (await loadSessions()).filter { $0.bookUrl != bookUrl }
+        if let data = try? encoder.encode(filtered) {
+            try? await kvStore.writeValue(data, forKey: "sessions", namespace: namespace)
+        }
+    }
+
+    public func clearAllSessions() async {
+        if let data = try? encoder.encode([PureReadReadingSession]()) {
             try? await kvStore.writeValue(data, forKey: "sessions", namespace: namespace)
         }
     }
@@ -139,8 +180,10 @@ public actor PureReadReadingStatsStore {
         formatter.dateFormat = "yyyy-MM-dd"
 
         var dailySeconds: [String: Int] = [:]
+        var dailyListeningSeconds: [String: Int] = [:]
         var bookMap: [String: (title: String, seconds: Int, words: Int, count: Int)] = [:]
         var totalSeconds = 0
+        var totalListeningSeconds = 0
         var totalWords = 0
 
         for s in sessions {
@@ -148,6 +191,10 @@ public actor PureReadReadingStatsStore {
             totalWords += s.wordsRead
             let key = formatter.string(from: s.startedAt)
             dailySeconds[key, default: 0] += s.durationSeconds
+            if s.isListening {
+                totalListeningSeconds += s.durationSeconds
+                dailyListeningSeconds[key, default: 0] += s.durationSeconds
+            }
 
             var entry = bookMap[s.bookUrl] ?? (s.bookTitle, 0, 0, 0)
             entry.seconds += s.durationSeconds
@@ -159,6 +206,7 @@ public actor PureReadReadingStatsStore {
         let todayStart = calendar.startOfDay(for: now)
         let todayKey = formatter.string(from: todayStart)
         let todaySec = dailySeconds[todayKey, default: 0]
+        let todayListenSec = dailyListeningSeconds[todayKey, default: 0]
 
         // 12 周（84 天）热力图
         var heatmap: [PureReadHeatmapDay] = []
@@ -225,6 +273,8 @@ public actor PureReadReadingStatsStore {
         return PureReadReadingStatsSnapshot(
             totalSeconds: totalSeconds,
             todaySeconds: todaySec,
+            totalListeningSeconds: totalListeningSeconds,
+            todayListeningSeconds: todayListenSec,
             totalWords: totalWords,
             currentStreakDays: currentStreak,
             longestStreakDays: longestStreak,

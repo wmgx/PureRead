@@ -12,6 +12,13 @@ struct PureReadSyncAndBackupView: View {
     @State private var webdavSubDir = "pureread"
     @AppStorage("pureread.webdavAllowSelfSigned") private var allowSelfSigned = false
     @AppStorage("pureread.backupIncludeLocalBooks") private var includeLocalBooks = true
+    @AppStorage("pureread.backupIncludeSecrets") private var includeSecrets = false
+    @AppStorage("pureread.backupKeepRecent10") private var keepRecent10 = true
+    @AppStorage("pureread.backupAutoWebDAV") private var autoBackupWebDAV = false
+    @AppStorage("pureread.restoreOverwriteExisting") private var restoreOverwrite = false
+    @AppStorage("pureread.icloudSyncEnabled") private var iCloudSyncEnabled = true
+    @AppStorage("pureread.icloudWifiOnly") private var iCloudWifiOnly = true
+    @AppStorage("pureread.icloudLastSyncText") private var lastICloudSyncText = "尚未同步"
 
     @State private var remoteBackups: [WebDAVEntry] = []
     @State private var isBusy = false
@@ -183,10 +190,20 @@ struct PureReadSyncAndBackupView: View {
 
     private var iCloudSection: some View {
         Section {
-            Button("立即同步阅读进度到 iCloud") {
-                Task { await syncICloudNow() }
+            Toggle("启用 iCloud 阅读进度同步", isOn: $iCloudSyncEnabled).tint(ReadingTheme.toggleTint)
+            if iCloudSyncEnabled {
+                Toggle("仅在 Wi-Fi 下同步大文件", isOn: $iCloudWifiOnly).tint(ReadingTheme.toggleTint)
+                PureReadLabeledRow("上次同步", value: lastICloudSyncText)
+                Button("立即同步阅读进度到 iCloud") {
+                    Task {
+                        await syncICloudNow()
+                        let df = DateFormatter()
+                        df.dateFormat = "MM-dd HH:mm"
+                        lastICloudSyncText = df.string(from: Date())
+                    }
+                }
+                .disabled(isBusy)
             }
-            .disabled(isBusy)
         } header: {
             Text("iCloud 跨设备进度同步")
                 .textCase(nil)
@@ -197,6 +214,12 @@ struct PureReadSyncAndBackupView: View {
 
     private var localBackupSection: some View {
         Section {
+            Toggle("备份包含本地书籍清单", isOn: $includeLocalBooks).tint(ReadingTheme.toggleTint)
+            Toggle("导出包含服务凭据（默认脱敏）", isOn: $includeSecrets).tint(ReadingTheme.toggleTint)
+            Toggle("云端仅保留最近 10 份备份", isOn: $keepRecent10).tint(ReadingTheme.toggleTint)
+            Toggle("开启 WebDAV 自动增量备份", isOn: $autoBackupWebDAV).tint(ReadingTheme.toggleTint)
+            Toggle("恢复时覆盖同名配置（关闭则智能合并）", isOn: $restoreOverwrite).tint(ReadingTheme.toggleTint)
+
             Button("导出本地完整备份（.zip）") {
                 Task {
                     do {

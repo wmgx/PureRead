@@ -2,15 +2,79 @@ import CoreText
 import SwiftUI
 import UIKit
 
-/// 阅读翻页模式：覆盖、平滑、连续滚动、Metal 3D 仿真翻页。
+/// 阅读翻页模式：覆盖、平滑、滚动、仿真 3D、无动画。
 enum PureReadPageMode: String, CaseIterable, Identifiable, Sendable {
     case cover = "覆盖"
     case slide = "平滑"
     case scroll = "滚动"
     case curl3D = "仿真 3D"
+    case none = "无动画"
 
     var id: String { rawValue }
     var isPaginated: Bool { self != .scroll }
+}
+
+/// 阅读器可选字体族。
+enum PureReadReaderFont: String, CaseIterable, Identifiable, Sendable {
+    case system = ""
+    case pingFang = "PingFangSC-Regular"
+    case songti = "Songti SC"
+    case kaiti = "Kaiti SC"
+    case heiti = "Heiti SC"
+    case yuanti = "Yuanti SC"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .system: return "系统默认"
+        case .pingFang: return "苹方"
+        case .songti: return "宋体"
+        case .kaiti: return "楷体"
+        case .heiti: return "黑体"
+        case .yuanti: return "圆体"
+        }
+    }
+
+    func uiFont(size: CGFloat, bold: Bool = false) -> UIFont {
+        if self == .system {
+            return bold ? UIFont.boldSystemFont(ofSize: size) : UIFont.systemFont(ofSize: size)
+        }
+        if let custom = UIFont(name: rawValue, size: size) {
+            if bold, let desc = custom.fontDescriptor.withSymbolicTraits(.traitBold) {
+                return UIFont(descriptor: desc, size: size)
+            }
+            return custom
+        }
+        return bold ? UIFont.boldSystemFont(ofSize: size) : UIFont.systemFont(ofSize: size)
+    }
+
+    static func resolve(_ raw: String) -> PureReadReaderFont {
+        PureReadReaderFont(rawValue: raw) ?? .system
+    }
+}
+
+/// 简繁转换模式。
+enum PureReadChineseConvertMode: String, CaseIterable, Identifiable, Sendable {
+    case original = "原文"
+    case simplified = "转简体"
+    case traditional = "转繁体"
+
+    var id: String { rawValue }
+
+    func convert(_ text: String) -> String {
+        switch self {
+        case .original: return text
+        case .simplified:
+            let mutable = NSMutableString(string: text)
+            CFStringTransform(mutable, nil, "Traditional-Simplified" as CFString, false)
+            return mutable as String
+        case .traditional:
+            let mutable = NSMutableString(string: text)
+            CFStringTransform(mutable, nil, "Simplified-Traditional" as CFString, false)
+            return mutable as String
+        }
+    }
 }
 
 /// 单个分页片段。
@@ -29,7 +93,10 @@ enum PureReadPaginator {
         fontSize: CGFloat,
         lineSpacing: CGFloat,
         paragraphSpacing: CGFloat,
-        contentSize: CGSize
+        contentSize: CGSize,
+        fontName: String = "",
+        letterSpacing: CGFloat = 0,
+        justified: Bool = true
     ) -> [PureReadPageSlice] {
         let trimmed = body.trimmingCharacters(in: .newlines)
         guard !trimmed.isEmpty, contentSize.width > 40, contentSize.height > 40 else {
@@ -40,20 +107,22 @@ enum PureReadPaginator {
         let paragraphStyle = NSMutableParagraphStyle()
         paragraphStyle.lineSpacing = lineSpacing
         paragraphStyle.paragraphSpacing = paragraphSpacing
-        paragraphStyle.alignment = .justified
+        paragraphStyle.alignment = justified ? .justified : .left
         paragraphStyle.lineBreakMode = .byWordWrapping
 
-        let font = UIFont.systemFont(ofSize: fontSize)
-        let attr = NSMutableAttributedString(
-            string: fullText,
-            attributes: [
-                .font: font,
-                .paragraphStyle: paragraphStyle
-            ]
-        )
+        let fontKind = PureReadReaderFont.resolve(fontName)
+        let font = fontKind.uiFont(size: fontSize, bold: false)
+        var attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .paragraphStyle: paragraphStyle
+        ]
+        if abs(letterSpacing) > 0.05 {
+            attrs[.kern] = letterSpacing
+        }
+        let attr = NSMutableAttributedString(string: fullText, attributes: attrs)
         if !title.isEmpty {
             let titleRange = NSRange(location: 0, length: (title as NSString).length)
-            attr.addAttribute(.font, value: UIFont.boldSystemFont(ofSize: fontSize + 4), range: titleRange)
+            attr.addAttribute(.font, value: fontKind.uiFont(size: fontSize + 4, bold: true), range: titleRange)
         }
 
         let framesetter = CTFramesetterCreateWithAttributedString(attr)
@@ -183,18 +252,28 @@ struct PureReadMetalCurlCanvasView: UIViewRepresentable {
     }
 }
 
-/// 点击区域九宫格动作。
+/// 点击区域九宫格动作（覆盖翻页、切章、目录、搜索、书签、朗读、编辑正文与净化开关）。
 enum PureReadTapAction: String, CaseIterable, Identifiable, Codable, Sendable {
     case prevPage = "上一页"
     case nextPage = "下一页"
     case toggleMenu = "呼出菜单"
+    case prevChapter = "上一章"
+    case nextChapter = "下一章"
+    case openTOC = "打开目录"
+    case openSearch = "书内搜索"
+    case toggleBookmark = "添加书签"
+    case toggleSpeech = "朗读开关"
+    case editContent = "编辑正文"
+    case toggleReplaceRules = "开关净化"
     case none = "无动作"
 
     var id: String { rawValue }
 }
 
-/// 九宫格分界线比例与各格动作配置。
+/// 九宫格分界线比例与各格动作配置（持久化于 UserDefaults）。
 struct PureReadTapZoneConfig: Codable, Equatable, Sendable {
+    static let storageKey = "pureread.tapZoneConfigJSON"
+
     var leftSplit: Double = 0.30
     var rightSplit: Double = 0.70
     var topSplit: Double = 0.30
@@ -205,6 +284,23 @@ struct PureReadTapZoneConfig: Codable, Equatable, Sendable {
         .prevPage, .toggleMenu, .nextPage,
         .prevPage, .nextPage, .nextPage
     ]
+
+    static func load(from defaults: UserDefaults = .standard) -> PureReadTapZoneConfig {
+        guard let raw = defaults.string(forKey: storageKey),
+              let data = raw.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode(PureReadTapZoneConfig.self, from: data),
+              decoded.actions.count == 9 else {
+            return PureReadTapZoneConfig()
+        }
+        return decoded
+    }
+
+    func save(to defaults: UserDefaults = .standard) {
+        if let data = try? JSONEncoder().encode(self),
+           let raw = String(data: data, encoding: .utf8) {
+            defaults.set(raw, forKey: Self.storageKey)
+        }
+    }
 
     func action(at normalizedPoint: CGPoint) -> PureReadTapAction {
         let col: Int
@@ -343,10 +439,12 @@ struct PureReadTapZoneOverlayView: View {
 
     private func colorForAction(_ action: PureReadTapAction) -> Color {
         switch action {
-        case .prevPage: return Color(white: 0.28)
-        case .nextPage: return Color(white: 0.16)
+        case .prevPage, .prevChapter: return Color(white: 0.28)
+        case .nextPage, .nextChapter: return Color(white: 0.16)
         case .toggleMenu: return Color(white: 0.42)
         case .none: return Color(white: 0.56)
+        case .openTOC, .openSearch, .toggleBookmark, .toggleSpeech, .editContent, .toggleReplaceRules:
+            return Color.indigo.opacity(0.65)
         }
     }
 }

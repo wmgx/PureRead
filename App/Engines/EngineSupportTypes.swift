@@ -466,3 +466,24 @@ enum DialogueAIStore {
         }
     }
 }
+
+/// 朗读节奏与段间停顿配置。
+enum SpeechPacingSettings {
+    static let paragraphPauseKey = "pureread.speechParagraphPause"
+    static let defaultParagraphPause: Double = 0.25
+
+    struct Snapshot: Sendable {
+        let paragraphPause: Double
+    }
+
+    static var current: Snapshot {
+        Snapshot(paragraphPause: paragraphPauseSeconds())
+    }
+
+    static func paragraphPauseSeconds(from defaults: UserDefaults = .standard) -> Double {
+        guard defaults.object(forKey: paragraphPauseKey) != nil else {
+            return defaultParagraphPause
+        }
+        return min(max(defaults.double(forKey: paragraphPauseKey), 0.0), 1.2)
+    }
+}

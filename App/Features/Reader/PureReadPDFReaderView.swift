@@ -3,8 +3,16 @@ import PureReadModels
 import SwiftUI
 import UIKit
 
-/// 原生 PDFKit 阅读器 + Apple Vision 端侧扫描页实时 OCR。
+/// 原生 PDFKit 阅读器：支持原色/护眼/反色/深色外观、PDF 大纲目录、站内搜索、加密 PDF 解锁、文本重排预览与端侧 Vision OCR。
 struct PureReadPDFReaderView: View {
+    enum PDFAppearance: String, CaseIterable, Identifiable {
+        case original = "原色"
+        case eyeCare = "护眼"
+        case inverted = "反色"
+        case dark = "深色"
+        var id: String { rawValue }
+    }
+
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var container: PureReadAppContainer
 
@@ -13,16 +21,34 @@ struct PureReadPDFReaderView: View {
     @State private var document: PDFDocument?
     @State private var currentPageIndex: Int = 0
     @State private var pageCount: Int = 1
+    @State private var appearance: PDFAppearance = .original
     @State private var isOCRRunning = false
     @State private var ocrText: String? = nil
     @State private var showOCRSheet = false
+    @State private var showOutlineSheet = false
+    @State private var showSearchSheet = false
+    @State private var showReflowSheet = false
+    @State private var searchQuery = ""
+    @State private var searchHits: [(pageIndex: Int, snippet: String)] = []
+    @State private var showPasswordAlert = false
+    @State private var pdfPassword = ""
     @State private var showChrome = true
 
     var body: some View {
         ZStack {
             if let document {
                 PureReadPDFKitRepresentable(document: document, pageIndex: $currentPageIndex)
+                    .colorInvertIf(appearance == .inverted || appearance == .dark)
+                    .opacity(appearance == .dark ? 0.88 : 1.0)
                     .ignoresSafeArea()
+                    .overlay {
+                        if appearance == .eyeCare {
+                            Color(red: 0.98, green: 0.86, blue: 0.62)
+                                .opacity(0.24)
+                                .ignoresSafeArea()
+                                .allowsHitTesting(false)
+                        }
+                    }
                     .onTapGesture {
                         withAnimation(.easeInOut(duration: 0.18)) { showChrome.toggle() }
                     }
@@ -40,7 +66,7 @@ struct PureReadPDFReaderView: View {
 
             if showChrome {
                 VStack {
-                    HStack(spacing: 14) {
+                    HStack(spacing: 12) {
                         Button { dismiss() } label: {
                             Image(systemName: "chevron.left").font(.title3.weight(.semibold))
                         }
@@ -52,18 +78,38 @@ struct PureReadPDFReaderView: View {
                                 .monospacedDigit()
                         }
                         Spacer()
-                        Button {
-                            Task { await runOCRForCurrentPage() }
-                        } label: {
-                            if isOCRRunning {
-                                ProgressView().controlSize(.small)
-                            } else {
-                                Label("OCR 识字", systemImage: "text.viewfinder")
-                                    .font(.caption.weight(.semibold))
-                            }
+
+                        Button { showOutlineSheet = true } label: {
+                            Image(systemName: "list.bullet")
                         }
-                        .buttonStyle(.bordered)
-                        .disabled(isOCRRunning || document == nil)
+                        .disabled(document == nil)
+
+                        Button { showSearchSheet = true } label: {
+                            Image(systemName: "magnifyingglass")
+                        }
+                        .disabled(document == nil)
+
+                        Menu {
+                            Picker("阅读外观", selection: $appearance) {
+                                ForEach(PDFAppearance.allCases) { mode in
+                                    Text(mode.rawValue).tag(mode)
+                                }
+                            }
+                            Divider()
+                            Button {
+                                showReflowSheet = true
+                            } label: {
+                                Label("文本重排视图", systemImage: "doc.plaintext")
+                            }
+                            Button {
+                                Task { await runOCRForCurrentPage() }
+                            } label: {
+                                Label(isOCRRunning ? "OCR 识别中…" : "当前页 Vision OCR", systemImage: "text.viewfinder")
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis.circle")
+                        }
+                        .disabled(document == nil)
                     }
                     .padding()
                     .background(.ultraThinMaterial)
@@ -105,9 +151,26 @@ struct PureReadPDFReaderView: View {
             let url = await container.localBookStore.binaryFileURL(bookUrl: book.bookUrl, ext: "pdf")
             if let doc = PDFDocument(url: url) {
                 document = doc
-                pageCount = max(1, doc.pageCount)
-                currentPageIndex = min(max(0, book.currentChapterIndex), pageCount - 1)
+                if doc.isLocked {
+                    showPasswordAlert = true
+                } else {
+                    pageCount = max(1, doc.pageCount)
+                    currentPageIndex = min(max(0, book.currentChapterIndex), pageCount - 1)
+                }
             }
+        }
+        .alert("PDF 已加密", isPresented: $showPasswordAlert) {
+            SecureField("输入文档密码", text: $pdfPassword)
+            Button("解锁") {
+                if let doc = document, doc.unlock(withPassword: pdfPassword) {
+                    pageCount = max(1, doc.pageCount)
+                    currentPageIndex = min(max(0, book.currentChapterIndex), pageCount - 1)
+                    Toast.show("PDF 解锁成功")
+                } else {
+                    Toast.show("密码不正确", kind: .warning)
+                }
+            }
+            Button("取消", role: .cancel) {}
         }
         .onChange(of: currentPageIndex) { newIdx in
             Task {
@@ -119,6 +182,9 @@ struct PureReadPDFReaderView: View {
                 )
             }
         }
+        .sheet(isPresented: $showOutlineSheet) { outlineSheet }
+        .sheet(isPresented: $showSearchSheet) { searchSheet }
+        .sheet(isPresented: $showReflowSheet) { reflowSheet }
         .sheet(isPresented: $showOCRSheet) {
             ReadingNavigationStack {
                 ScrollView {
@@ -145,6 +211,116 @@ struct PureReadPDFReaderView: View {
         }
     }
 
+    private var outlineSheet: some View {
+        let items = flattenOutline()
+        return ReadingNavigationStack {
+            List {
+                if items.isEmpty {
+                    Text("此 PDF 未内嵌大纲目录").font(.caption).foregroundStyle(.secondary)
+                } else {
+                    ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                        Button {
+                            currentPageIndex = item.pageIndex
+                            showOutlineSheet = false
+                        } label: {
+                            HStack {
+                                Text(item.title).font(.subheadline)
+                                Spacer()
+                                Text("P.\(item.pageIndex + 1)").font(.caption2).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("PDF 目录大纲")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("关闭") { showOutlineSheet = false }
+                }
+            }
+        }
+    }
+
+    private var searchSheet: some View {
+        ReadingNavigationStack {
+            List {
+                ForEach(Array(searchHits.enumerated()), id: \.offset) { _, hit in
+                    Button {
+                        currentPageIndex = hit.pageIndex
+                        showSearchSheet = false
+                    } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("第 \(hit.pageIndex + 1) 页").font(.caption.weight(.semibold))
+                            Text(hit.snippet).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                        }
+                    }
+                }
+            }
+            .searchable(text: $searchQuery, prompt: "在 PDF 全文内搜索")
+            .onSubmit(of: .search) { runPDFSearch() }
+            .navigationTitle("PDF 内搜索")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("关闭") { showSearchSheet = false }
+                }
+            }
+        }
+    }
+
+    private var reflowSheet: some View {
+        let pageText = document?.page(at: currentPageIndex)?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return ReadingNavigationStack {
+            ScrollView {
+                Text(pageText.isEmpty ? "当前页无内嵌可提取文本（建议使用 Vision OCR 识别扫描页）" : pageText)
+                    .font(.system(size: 18))
+                    .lineSpacing(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(20)
+            }
+            .navigationTitle("第 \(currentPageIndex + 1) 页文本重排")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { showReflowSheet = false }
+                }
+            }
+        }
+    }
+
+    private func flattenOutline() -> [(title: String, pageIndex: Int)] {
+        guard let doc = document, let root = doc.outlineRoot else { return [] }
+        var out: [(String, Int)] = []
+        func walk(_ node: PDFOutline, depth: Int) {
+            for idx in 0..<node.numberOfChildren {
+                guard let child = node.child(at: idx) else { continue }
+                let label = String(repeating: "  ", count: depth) + (child.label ?? "章节")
+                if let page = child.destination?.page {
+                    let pageIdx = doc.index(for: page)
+                    if pageIdx != NSNotFound {
+                        out.append((label, pageIdx))
+                    }
+                }
+                walk(child, depth: depth + 1)
+            }
+        }
+        walk(root, depth: 0)
+        return out
+    }
+
+    private func runPDFSearch() {
+        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let doc = document, !q.isEmpty else { searchHits = []; return }
+        let selections = doc.findString(q, withOptions: .caseInsensitive)
+        searchHits = selections.prefix(80).compactMap { sel in
+            guard let page = sel.pages.first else { return nil }
+            let idx = doc.index(for: page)
+            guard idx != NSNotFound else { return nil }
+            return (idx, sel.string ?? q)
+        }
+    }
+
     private func runOCRForCurrentPage() async {
         guard let page = document?.page(at: currentPageIndex),
               let cgImage = PDFVisionOCRService.renderPageToCGImage(page: page, maxDimension: 1800) else { return }
@@ -155,6 +331,17 @@ struct PureReadPDFReaderView: View {
             showOCRSheet = true
         } else {
             Toast.show("OCR 识别失败，请稍后重试", kind: .warning)
+        }
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func colorInvertIf(_ condition: Bool) -> some View {
+        if condition {
+            self.colorInvert()
+        } else {
+            self
         }
     }
 }

@@ -15,6 +15,9 @@ struct PureReadComicReaderView: View {
     @State private var isRTL: Bool = true
     @State private var preset: ComicEnhancementPreset = .original
     @State private var guidedMode: Bool = false
+    @State private var cropWhiteBorders: Bool = false
+    @State private var dimOpacity: Double = 0.0
+    @State private var zoomScale: CGFloat = 1.0
     @State private var currentPanels: [CGRect] = []
     @State private var currentPanelIndex: Int = 0
     @State private var showChrome: Bool = true
@@ -54,8 +57,18 @@ struct PureReadComicReaderView: View {
                         Image(uiImage: displayed)
                             .resizable()
                             .scaledToFit()
+                            .scaleEffect(zoomScale)
                             .frame(width: geo.size.width, height: geo.size.height)
                             .contentShape(Rectangle())
+                            .gesture(
+                                MagnificationGesture()
+                                    .onChanged { val in zoomScale = min(max(1.0, val), 3.5) }
+                            )
+                            .onTapGesture(count: 2) {
+                                withAnimation(.spring(response: 0.25)) {
+                                    zoomScale = zoomScale > 1.1 ? 1.0 : 2.0
+                                }
+                            }
                             .onTapGesture {
                                 if guidedMode {
                                     advanceGuidedPanel()
@@ -65,6 +78,12 @@ struct PureReadComicReaderView: View {
                             }
                     }
                 }
+            }
+
+            if dimOpacity > 0.02 {
+                Color.black.opacity(dimOpacity)
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
             }
 
             if showChrome {
@@ -102,7 +121,7 @@ struct PureReadComicReaderView: View {
                     Spacer()
 
                     VStack(spacing: 10) {
-                        HStack(spacing: 10) {
+                        HStack(spacing: 8) {
                             Toggle("条漫连滚", isOn: $isVerticalWebtoon)
                                 .toggleStyle(.button)
                                 .font(.caption)
@@ -110,9 +129,17 @@ struct PureReadComicReaderView: View {
                             Toggle("智能分格", isOn: $guidedMode)
                                 .toggleStyle(.button)
                                 .font(.caption)
-                            Toggle(isRTL ? "日漫 RTL" : "国漫 LTR", isOn: $isRTL)
+                            Toggle("去白边", isOn: $cropWhiteBorders)
                                 .toggleStyle(.button)
                                 .font(.caption)
+                            Toggle(isRTL ? "RTL" : "LTR", isOn: $isRTL)
+                                .toggleStyle(.button)
+                                .font(.caption)
+                        }
+                        HStack(spacing: 8) {
+                            Image(systemName: "sun.min").font(.caption2).foregroundStyle(.secondary)
+                            Slider(value: $dimOpacity, in: 0...0.6)
+                            Text("暗化 \(Int(dimOpacity * 100))%").font(.caption2).foregroundStyle(.secondary)
                         }
                         HStack {
                             Button("上一页") {
@@ -161,7 +188,15 @@ struct PureReadComicReaderView: View {
     }
 
     private func loadEnhancedImage(at url: URL) -> UIImage? {
-        guard let data = try? Data(contentsOf: url), let img = UIImage(data: data) else { return nil }
+        guard let data = try? Data(contentsOf: url), var img = UIImage(data: data) else { return nil }
+        if cropWhiteBorders, let cg = img.cgImage {
+            let insetX = CGFloat(cg.width) * 0.04
+            let insetY = CGFloat(cg.height) * 0.03
+            let rect = CGRect(x: insetX, y: insetY, width: CGFloat(cg.width) - insetX * 2, height: CGFloat(cg.height) - insetY * 2)
+            if let cropped = cg.cropping(to: rect) {
+                img = UIImage(cgImage: cropped, scale: img.scale, orientation: img.imageOrientation)
+            }
+        }
         return ComicImageEnhancer.enhance(img, preset: preset)
     }
 

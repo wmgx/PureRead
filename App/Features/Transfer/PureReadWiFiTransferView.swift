@@ -29,7 +29,7 @@ struct PureReadWiFiTransferView: View {
             }
 
             if case .running(let host, let port) = serverState {
-                Section("在同局域网浏览器中打开") {
+                Section("在同局域网浏览器中打开或扫码") {
                     let urlStr = "http://\(host):\(port)"
                     HStack {
                         Text(urlStr)
@@ -42,6 +42,20 @@ struct PureReadWiFiTransferView: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
+                    }
+                    if let qr = generateQRCode(for: urlStr) {
+                        HStack {
+                            Spacer()
+                            Image(uiImage: qr)
+                                .interpolation(.none)
+                                .resizable()
+                                .scaledToFit()
+                                .frame(width: 150, height: 150)
+                                .padding(8)
+                                .background(Color.white, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            Spacer()
+                        }
+                        .padding(.vertical, 6)
                     }
                     Text("支持拖拽上传 TXT / EPUB / PDF / CBZ 漫画 / MOBI / DOCX 以及书源 JSON 文件。")
                         .font(.caption)
@@ -114,5 +128,16 @@ struct PureReadWiFiTransferView: View {
         server?.stop()
         server = nil
         serverState = .stopped
+    }
+
+    private func generateQRCode(for string: String) -> UIImage? {
+        guard let filter = CIFilter(name: "CIQRCodeGenerator") else { return nil }
+        filter.setValue(Data(string.utf8), forKey: "inputMessage")
+        filter.setValue("M", forKey: "inputCorrectionLevel")
+        guard let output = filter.outputImage else { return nil }
+        let scaled = output.transformed(by: CGAffineTransform(scaleX: 8, y: 8))
+        let ctx = CIContext()
+        guard let cg = ctx.createCGImage(scaled, from: scaled.extent) else { return nil }
+        return UIImage(cgImage: cg)
     }
 }

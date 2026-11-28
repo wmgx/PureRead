@@ -159,6 +159,9 @@ final class PureReadAppContainer: ObservableObject {
     private var cancellables: Set<AnyCancellable> = []
 
     @Published var books: [PureReadBook] = []
+    @Published var privateBooks: [PureReadBook] = []
+    @Published var bookGroups: [PureReadBookGroup] = []
+    @Published var isCheckingUpdates: Bool = false
     @Published var sources: [PureReadBookSource] = []
     @Published var replaceRules: [PureReadReplaceRule] = []
     @Published var ttsEngines: [PureReadTTSEngineConfig] = []
@@ -250,6 +253,19 @@ final class PureReadAppContainer: ObservableObject {
             }
             .store(in: &cancellables)
 
+        self.audioController.onRecordListeningSession = { [weak self] bookUrl, bookTitle, startedAt, duration in
+            guard let stats = self?.statsStore else { return }
+            let session = PureReadReadingSession(
+                bookUrl: bookUrl,
+                bookTitle: bookTitle,
+                startedAt: startedAt,
+                durationSeconds: duration,
+                wordsRead: 0,
+                isListening: true
+            )
+            Task { await stats.recordSession(session) }
+        }
+
         Task { [weak self] in
             guard let self else { return }
             await downloads.addListener { [weak self] snapshot in
@@ -272,14 +288,147 @@ final class PureReadAppContainer: ObservableObject {
     }
 
     func reloadAll() async {
-        async let loadedBooks = try? libraryStore.loadBooks(includePrivate: false)
+        async let loadedAllBooks = try? libraryStore.loadBooks(includePrivate: true)
         async let loadedSources = try? libraryStore.loadSources(enabledOnly: false)
         async let loadedRules = try? libraryStore.loadReplaceRules(enabledOnly: false)
         async let loadedTTS = ttsConfigStore.loadEngines()
-        self.books = (await loadedBooks) ?? []
+        let all = (await loadedAllBooks) ?? []
+        self.books = all.filter { !$0.isPrivate }
+        self.privateBooks = all.filter(\.isPrivate)
+        self.bookGroups = Self.loadStoredBookGroups()
         self.sources = (await loadedSources) ?? []
         self.replaceRules = (await loadedRules) ?? []
         self.ttsEngines = await loadedTTS
+    }
+
+    private static let bookGroupsStorageKey = "pureread.bookGroupsJSON"
+
+    private static func loadStoredBookGroups() -> [PureReadBookGroup] {
+        guard let raw = UserDefaults.standard.string(forKey: bookGroupsStorageKey),
+              let data = raw.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode([PureReadBookGroup].self, from: data) else {
+            return []
+        }
+        return decoded.sorted { $0.sortOrder < $1.sortOrder }
+    }
+
+    func saveBookGroup(_ group: PureReadBookGroup) {
+        var list = bookGroups
+        if let idx = list.firstIndex(where: { $0.id == group.id }) {
+            list[idx] = group
+        } else {
+            list.append(group)
+        }
+        list.sort { $0.sortOrder < $1.sortOrder }
+        bookGroups = list
+        if let data = try? JSONEncoder().encode(list),
+           let raw = String(data: data, encoding: .utf8) {
+            UserDefaults.standard.set(raw, forKey: Self.bookGroupsStorageKey)
+        }
+    }
+
+    func deleteBookGroup(id: Int64) {
+        bookGroups.removeAll { $0.id == id }
+        if let data = try? JSONEncoder().encode(bookGroups),
+           let raw = String(data: data, encoding: .utf8) {
+            UserDefaults.standard.set(raw, forKey: Self.bookGroupsStorageKey)
+        }
+    }
+
+    func togglePrivate(_ book: PureReadBook) async {
+        var updated = book
+        updated.isPrivate.toggle()
+        try? await libraryStore.upsertBook(updated)
+        await reloadAll()
+    }
+
+    func setBookStatus(_ book: PureReadBook, status: PureReadReadingStatus) async {
+        var updated = book
+        updated.status = status
+        try? await libraryStore.upsertBook(updated)
+        await reloadAll()
+    }
+
+    func assignBookGroup(_ book: PureReadBook, groupMask: Int64) async {
+        var updated = book
+        updated.groupMask = groupMask
+        try? await libraryStore.upsertBook(updated)
+        await reloadAll()
+    }
+
+    @discardableResult
+    func checkBookUpdates(for targets: [PureReadBook]? = nil) async -> Int {
+        guard !isCheckingUpdates else { return 0 }
+        isCheckingUpdates = true
+        defer { isCheckingUpdates = false }
+        let list = (targets ?? books).filter { !$0.isLocal }
+        var updatedBooksCount = 0
+        for book in list {
+            guard let source = sources.first(where: { $0.bookSourceUrl == book.origin }) else { continue }
+            do {
+                let fetched = try await sourceService.fetchChapters(book: book, source: source)
+                guard !fetched.isEmpty else { continue }
+                let oldCount = max(book.totalChapters, (try? await libraryStore.loadChapters(bookUrl: book.bookUrl).count) ?? 0)
+                let delta = max(0, fetched.count - oldCount)
+                try await libraryStore.replaceChapters(fetched, forBookUrl: book.bookUrl)
+                var mutable = book
+                mutable.totalChapters = fetched.count
+                mutable.latestChapterTitle = fetched.last(where: { !$0.isVolume })?.title ?? fetched.last?.title
+                mutable.latestCheckedAt = Date()
+                if delta > 0 {
+                    mutable.unreadUpdateCount += delta
+                    updatedBooksCount += 1
+                }
+                try await libraryStore.upsertBook(mutable)
+            } catch {
+                PureReadDiagnostics.shared.record(.warning, category: "update", message: "更新《\(book.name)》目录失败：\(error.localizedDescription)")
+            }
+        }
+        await reloadAll()
+        return updatedBooksCount
+    }
+
+    func handleIncomingURL(_ url: URL) async {
+        if let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+           let srcParam = components.queryItems?.first(where: { $0.name == "src" })?.value,
+           !srcParam.isEmpty {
+            let lowerPath = url.absoluteString.lowercased()
+            if lowerPath.contains("httptts") {
+                if let remoteURL = URL(string: srcParam),
+                   let (data, _) = try? await URLSession.shared.data(from: remoteURL),
+                   let obj = try? JSONSerialization.jsonObject(with: data) {
+                    let rawList: [[String: Any]] = (obj as? [[String: Any]]) ?? ((obj as? [String: Any]).map { [$0] } ?? [])
+                    let engines: [PureReadTTSEngineConfig] = rawList.enumerated().compactMap { idx, item in
+                        guard let name = item["name"] as? String, !name.isEmpty,
+                              let rawURL = (item["url"] as? String) ?? (item["urlTemplate"] as? String), !rawURL.isEmpty else {
+                            return nil
+                        }
+                        let id = (item["id"] as? Int64) ?? Int64(Date().timeIntervalSince1970 * 1000) + Int64(idx)
+                        return PureReadTTSEngineConfig(
+                            id: id,
+                            name: name,
+                            urlTemplate: PureReadHttpTTSService.normalizeEndpoint(rawURL),
+                            headerJSON: (item["header"] as? String) ?? (item["headerJSON"] as? String),
+                            contentType: item["contentType"] as? String
+                        )
+                    }
+                    for engine in engines {
+                        try? await ttsConfigStore.saveEngine(engine, setAsDefault: ttsEngines.isEmpty)
+                    }
+                    await reloadAll()
+                    Toast.show("已通过链接导入 \(engines.count) 个在线朗读引擎")
+                    return
+                }
+            } else if lowerPath.contains("booksource") {
+                if let remoteURL = URL(string: srcParam),
+                   let (data, _) = try? await URLSession.shared.data(from: remoteURL),
+                   let count = try? await importSourcesJSON(PureReadTextDecoder.decode(data: data)) {
+                    Toast.show("已通过链接导入 \(count) 条书源")
+                    return
+                }
+            }
+        }
+        await importLocalFile(at: url)
     }
 
     func saveTTSEngine(_ engine: PureReadTTSEngineConfig, apiKey: String, setAsDefault: Bool) async {
@@ -391,10 +540,14 @@ final class PureReadAppContainer: ObservableObject {
             if let v = s.pageMode { defaults.set(v, forKey: "pureread.pageMode") }
             if let v = s.volumeKeyEnabled { defaults.set(v, forKey: ReaderVolumeKeyController.enabledStorageKey) }
 
-            if s.aiBaseURL != nil || s.aiModel != nil {
+            if s.aiBaseURL != nil || s.aiModel != nil || s.aiReasoningEffort != nil || s.aiFeatureOverrides != nil {
                 var aiCfg = await aiService.loadConfig()
                 if let url = s.aiBaseURL { aiCfg.baseURL = url }
                 if let model = s.aiModel { aiCfg.model = model }
+                if let effort = s.aiReasoningEffort { aiCfg.reasoningEffort = effort }
+                if let overrides = s.aiFeatureOverrides {
+                    for (k, v) in overrides { aiCfg.featureOverrides[k] = v }
+                }
                 try? await aiService.saveConfig(aiCfg)
             }
         }
@@ -620,7 +773,7 @@ struct PureReadApp: App {
                 .environmentObject(container)
                 .preferredColorScheme(container.preferredColorScheme)
                 .onOpenURL { url in
-                    Task { await container.importLocalFile(at: url) }
+                    Task { await container.handleIncomingURL(url) }
                 }
         }
     }

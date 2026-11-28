@@ -341,6 +341,12 @@ public final class PureReadLibraryStore: Sendable {
         }
     }
 
+    public func deleteBookmark(id: UUID) async throws {
+        try await pool.write { conn in
+            try conn.run("DELETE FROM pr_bookmarks WHERE id = ?", bindings: [.text(id.uuidString)])
+        }
+    }
+
     public func loadReplaceRules(enabledOnly: Bool = false) async throws -> [PureReadReplaceRule] {
         let sql = enabledOnly
             ? "SELECT payload FROM pr_replace_rules WHERE is_enabled = 1 ORDER BY sort_order ASC, id ASC"

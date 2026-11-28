@@ -188,27 +188,28 @@ final class OPDSCatalogStore: ObservableObject {
         }
     }
 
+    private static let passwordsStorageKey = "pureread.explore.opdsPasswords.v1"
+
     func password(for catalogID: String) -> String? {
-        if useKeychain {
-            return OPDSKeychainHelper.readPassword(for: catalogID)
+        if let cached = inMemoryPasswords[catalogID] {
+            return cached
         }
-        return inMemoryPasswords[catalogID]
+        let dict = defaults.dictionary(forKey: Self.passwordsStorageKey) as? [String: String]
+        return dict?[catalogID]
     }
 
     private func storePassword(_ password: String, for catalogID: String) {
-        if useKeychain {
-            _ = OPDSKeychainHelper.savePassword(password, for: catalogID)
-        } else {
-            inMemoryPasswords[catalogID] = password
-        }
+        inMemoryPasswords[catalogID] = password
+        var dict = (defaults.dictionary(forKey: Self.passwordsStorageKey) as? [String: String]) ?? [:]
+        dict[catalogID] = password
+        defaults.set(dict, forKey: Self.passwordsStorageKey)
     }
 
     private func deleteStoredPassword(for catalogID: String) {
-        if useKeychain {
-            OPDSKeychainHelper.deletePassword(for: catalogID)
-        } else {
-            inMemoryPasswords.removeValue(forKey: catalogID)
-        }
+        inMemoryPasswords.removeValue(forKey: catalogID)
+        var dict = (defaults.dictionary(forKey: Self.passwordsStorageKey) as? [String: String]) ?? [:]
+        dict.removeValue(forKey: catalogID)
+        defaults.set(dict, forKey: Self.passwordsStorageKey)
     }
 
     private func persist() {

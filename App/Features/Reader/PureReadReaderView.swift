@@ -14,6 +14,7 @@ enum PureReadTheme: String, CaseIterable, Identifiable {
     case sage = "护眼绿"
     case slate = "深灰"
     case oled = "OLED 纯黑"
+    case eink = "墨水屏"
 
     var id: String { rawValue }
 
@@ -34,6 +35,7 @@ enum PureReadTheme: String, CaseIterable, Identifiable {
         case .sage: return UIColor(red: 0.88, green: 0.93, blue: 0.88, alpha: 1)
         case .slate: return UIColor(red: 0.12, green: 0.13, blue: 0.14, alpha: 1)
         case .oled: return .black
+        case .eink: return .white
         }
     }
 
@@ -51,6 +53,7 @@ enum PureReadTheme: String, CaseIterable, Identifiable {
         case .paper, .cream, .sage: return UIColor(red: 0.14, green: 0.14, blue: 0.14, alpha: 1)
         case .slate: return UIColor(red: 0.84, green: 0.85, blue: 0.86, alpha: 1)
         case .oled: return UIColor(red: 0.78, green: 0.78, blue: 0.78, alpha: 1)
+        case .eink: return .black
         }
     }
 }
@@ -222,6 +225,8 @@ struct PureReadReaderView: View {
     // 目录搜索、排序、独立阅读/离线状态筛选与抽屉跟手位移
     @State private var tocActiveTab: TOCDrawerTab = .catalog
     @State private var tocHighlights: [ReadingHighlight] = []
+    @State private var tocBookmarks: [PureReadBookmark] = []
+    @State private var collapsedVolumeIndices: Set<Int> = []
     @State private var tocSearch = ""
     @State private var tocReversed = false
     @State private var tocReadFilter: TOCReadFilter = .all
@@ -230,6 +235,15 @@ struct PureReadReaderView: View {
     @State private var scrubCurrentChapterMode = false
     @State private var readIndices: Set<Int> = []
     @State private var downloadedIndices: Set<Int> = []
+
+    // 回到刚才 / 自动阅读 / 编辑正文 / 实时滑杆预览
+    @State private var returnPoint: (chapterIndex: Int, title: String, pageIndex: Int)? = nil
+    @State private var showEditContentSheet = false
+    @State private var editContentDraft = ""
+    @State private var isAutoReading = false
+    @State private var autoReadPaused = false
+    @State private var autoReadTask: Task<Void, Never>? = nil
+    @State private var activeSliderBadge: String? = nil
 
     // 章节内搜索
     @State private var ftsQuery = ""
@@ -241,6 +255,8 @@ struct PureReadReaderView: View {
     @State private var replaceDraftName = ""
     @State private var replaceDraftPattern = ""
     @State private var replaceDraftReplacement = ""
+    @State private var replaceDraftIsRegex = true
+    @State private var replaceDraftCurrentBookOnly = false
     @State private var showHighlightSheet = false
     @State private var highlightDraftNote = ""
     @State private var highlightDraftColor: HighlightColor = .amber
@@ -248,22 +264,34 @@ struct PureReadReaderView: View {
 
     // 排版、外观、翻页持久化设置
     @AppStorage("pureread.fontSize") private var fontSize: Double = 19
+    @AppStorage("pureread.readerFontName") private var readerFontName: String = ""
     @AppStorage("pureread.lineSpacing") private var lineSpacing: Double = 10
     @AppStorage("pureread.paragraphSpacing") private var paragraphSpacing: Double = 12
+    @AppStorage("pureread.letterSpacing") private var letterSpacing: Double = 0
     @AppStorage("pureread.horizontalPadding") private var horizontalPadding: Double = 22
+    @AppStorage("pureread.verticalPadding") private var verticalPadding: Double = 10
+    @AppStorage("pureread.paragraphIndent") private var paragraphIndent: Bool = true
+    @AppStorage("pureread.justifiedText") private var justifiedText: Bool = true
+    @AppStorage("pureread.zhConvertMode") private var zhConvertModeRaw: String = PureReadChineseConvertMode.original.rawValue
     @AppStorage("pureread.showHeader") private var showHeader: Bool = true
     @AppStorage("pureread.showFooter") private var showFooter: Bool = true
     @AppStorage("pureread.theme") private var themeRaw: String = PureReadTheme.system.rawValue
     @AppStorage("pureread.paperTexture") private var paperTextureRaw: String = PureReadPaperTexture.none.rawValue
+    @AppStorage("pureread.eyeCareEnabled") private var eyeCareEnabled: Bool = false
+    @AppStorage("pureread.eyeCareWarmth") private var eyeCareWarmth: Double = 0.22
     @AppStorage("pureread.pageMode") private var pageModeRaw: String = PureReadPageMode.cover.rawValue
     @AppStorage("pureread.returnToChapterStart") private var returnToChapterStart: Bool = false
     @AppStorage("pureread.useSystemBrightness") private var useSystemBrightness: Bool = true
     @AppStorage("pureread.manualBrightness") private var manualBrightness: Double = 0.6
+    @AppStorage("pureread.keepScreenOn") private var keepScreenOn: Bool = false
+    @AppStorage("pureread.hideStatusBar") private var hideStatusBar: Bool = true
+    @AppStorage("pureread.enableReplaceRules") private var enableReplaceRules: Bool = true
+    @AppStorage("pureread.autoReadInterval") private var autoReadInterval: Double = 6.0
     @AppStorage(ReaderVolumeKeyController.enabledStorageKey) private var volumeKeyEnabled: Bool = false
     @AppStorage(ReaderVolumeKeyController.invertStorageKey) private var volumeKeyInvert: Bool = false
 
     @State private var savedSystemBrightness: CGFloat? = nil
-    @State private var tapZoneConfig = PureReadTapZoneConfig()
+    @State private var tapZoneConfig = PureReadTapZoneConfig.load()
     @StateObject private var speechHelper = PureReadSpeechHelper()
     @StateObject private var volumeKeyController = ReaderVolumeKeyController()
 
@@ -332,11 +360,21 @@ struct PureReadReaderView: View {
     }
 
     private var isCurrentChapterBookmarked: Bool {
-        tocHighlights.contains {
-            $0.bookUrl == activeBook.bookUrl
-                && $0.chapterIndex == currentIndex
-                && $0.note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        tocBookmarks.contains {
+            $0.bookUrl == activeBook.bookUrl && $0.chapterIndex == currentIndex
         }
+    }
+
+    private var currentChapterHighlights: [ReadingHighlight] {
+        tocHighlights.filter { $0.bookUrl == activeBook.bookUrl && $0.chapterIndex == currentIndex }
+    }
+
+    private var isDarkReadingCanvas: Bool {
+        theme == .slate || theme == .oled || (theme == .system && colorScheme == .dark)
+    }
+
+    private var zhConvertMode: PureReadChineseConvertMode {
+        PureReadChineseConvertMode(rawValue: zhConvertModeRaw) ?? .original
     }
 
     private var hasAudioOverlayForThisBook: Bool {
@@ -350,16 +388,20 @@ struct PureReadReaderView: View {
         attachSecondarySheets(
             to: attachPrimarySheets(
                 to: readerMainStage
-                    .statusBar(hidden: !showChrome && !showTOCDrawer)
+                    .statusBar(hidden: hideStatusBar && !showChrome && !showTOCDrawer)
                     .task {
                         sessionStartedAt = Date()
                         savedSystemBrightness = UIScreen.main.brightness
                         applyBrightnessIfNeeded()
+                        UIApplication.shared.isIdleTimerDisabled = keepScreenOn
                         volumeKeyController.onTurnPage = { delta in
                             turnPage(delta: delta)
                         }
                         syncVolumeKeyState()
                         await bootstrap()
+                    }
+                    .onChange(of: keepScreenOn) { enabled in
+                        UIApplication.shared.isIdleTimerDisabled = enabled
                     }
                     .onChange(of: volumeKeyEnabled) { _ in syncVolumeKeyState() }
                     .onChange(of: volumeKeyInvert) { _ in syncVolumeKeyState() }
@@ -369,9 +411,18 @@ struct PureReadReaderView: View {
                     .onChange(of: useSystemBrightness) { _ in applyBrightnessIfNeeded() }
                     .onChange(of: manualBrightness) { _ in applyBrightnessIfNeeded() }
                     .onChange(of: fontSize) { _ in repaginate() }
+                    .onChange(of: readerFontName) { _ in repaginate() }
                     .onChange(of: lineSpacing) { _ in repaginate() }
                     .onChange(of: paragraphSpacing) { _ in repaginate() }
+                    .onChange(of: letterSpacing) { _ in repaginate() }
                     .onChange(of: horizontalPadding) { _ in repaginate() }
+                    .onChange(of: verticalPadding) { _ in repaginate() }
+                    .onChange(of: paragraphIndent) { _ in repaginate() }
+                    .onChange(of: justifiedText) { _ in repaginate() }
+                    .onChange(of: zhConvertModeRaw) { _ in repaginate() }
+                    .onChange(of: enableReplaceRules) { _ in
+                        Task { await loadChapter(at: currentIndex) }
+                    }
                     .onChange(of: currentIndex) { _ in clearSelection() }
                     .onChange(of: currentPageIndex) { _ in clearSelection() }
                     .onChange(of: showTOCDrawer) { opened in
@@ -385,6 +436,8 @@ struct PureReadReaderView: View {
     }
 
     private func handleReaderDisappear() {
+        stopAutoRead()
+        UIApplication.shared.isIdleTimerDisabled = false
         let elapsed = Int(Date().timeIntervalSince(sessionStartedAt))
         if elapsed >= 5 {
             let session = PureReadReadingSession(
@@ -407,9 +460,15 @@ struct PureReadReaderView: View {
     private var readerMainStage: some View {
         ZStack {
             theme.backgroundColor.ignoresSafeArea()
-            if paperTexture != .none && theme != .slate && theme != .oled {
+            if paperTexture != .none && theme != .slate && theme != .oled && theme != .eink {
                 paperTexture.tintColor
                     .opacity(paperTexture.overlayOpacity)
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+            }
+            if eyeCareEnabled && theme != .eink {
+                Color(red: 1.0, green: 0.72, blue: 0.32)
+                    .opacity(min(max(eyeCareWarmth, 0.04), 0.45))
                     .ignoresSafeArea()
                     .allowsHitTesting(false)
             }
@@ -462,6 +521,98 @@ struct PureReadReaderView: View {
                 )
             }
 
+            // 回到刚才定位胶囊（从目录/搜索/书签跳转后展示）
+            if let rp = returnPoint, !showChrome, !showTOCDrawer, !isAutoReading {
+                VStack {
+                    Spacer()
+                    HStack(spacing: 8) {
+                        Button {
+                            let target = rp
+                            returnPoint = nil
+                            Task {
+                                await loadChapter(at: target.chapterIndex)
+                                if pageMode.isPaginated, pages.indices.contains(target.pageIndex) {
+                                    currentPageIndex = target.pageIndex
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "arrow.uturn.backward")
+                                    .font(.caption.weight(.semibold))
+                                Text("回到刚才 · \(rp.title)")
+                                    .font(.caption.weight(.medium))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(ReadingTheme.onAccent)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(ReadingTheme.accentFill, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            returnPoint = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(ReadingTheme.secondaryInk)
+                                .frame(width: 26, height: 26)
+                                .background(.ultraThinMaterial, in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.bottom, showFooter ? 42 : 20)
+                }
+            }
+
+            // 自动阅读浮窗控制条
+            if isAutoReading && !showTOCDrawer {
+                VStack {
+                    Spacer()
+                    HStack(spacing: 12) {
+                        Button {
+                            autoReadInterval = min(20.0, autoReadInterval + 1.0)
+                        } label: {
+                            Image(systemName: "tortoise")
+                                .font(.subheadline)
+                                .frame(width: 30, height: 30)
+                        }
+                        Button {
+                            autoReadPaused.toggle()
+                        } label: {
+                            Image(systemName: autoReadPaused ? "play.fill" : "pause.fill")
+                                .font(.subheadline.weight(.semibold))
+                                .frame(width: 34, height: 34)
+                                .background(ReadingTheme.accentFill, in: Circle())
+                                .foregroundStyle(ReadingTheme.onAccent)
+                        }
+                        Button {
+                            autoReadInterval = max(1.5, autoReadInterval - 1.0)
+                        } label: {
+                            Image(systemName: "hare")
+                                .font(.subheadline)
+                                .frame(width: 30, height: 30)
+                        }
+                        Text(String(format: "%.1fs/页", autoReadInterval))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(ReadingTheme.secondaryInk)
+                        Button("停止") {
+                            stopAutoRead()
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.red)
+                    }
+                    .foregroundStyle(ReadingTheme.ink)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .overlay(Capsule().strokeBorder(ReadingTheme.separator, lineWidth: 0.6))
+                    .shadow(color: .black.opacity(0.14), radius: 8, y: 4)
+                    .padding(.bottom, showChrome ? 186 : 44)
+                }
+            }
+
             if showChrome {
                 chromeOverlay
             }
@@ -472,6 +623,7 @@ struct PureReadReaderView: View {
 
             if showTapZoneEditor {
                 PureReadTapZoneOverlayView(config: $tapZoneConfig) {
+                    tapZoneConfig.save()
                     showTapZoneEditor = false
                     Toast.show("点击区域设置已保存")
                 }
@@ -597,6 +749,9 @@ struct PureReadReaderView: View {
                         quote: quote
                     )
                 }
+            }
+            .sheet(isPresented: $showEditContentSheet) {
+                editContentSheet
             }
             .sheet(isPresented: $showKnowledgeHub) {
                 ReadingNavigationStack {
@@ -816,6 +971,11 @@ struct PureReadReaderView: View {
                             lineSpacing: lineSpacing,
                             paragraphSpacing: paragraphSpacing,
                             textColor: theme.uiTextColor,
+                            fontName: readerFontName,
+                            letterSpacing: letterSpacing,
+                            justified: justifiedText,
+                            highlights: currentChapterHighlights,
+                            isDark: isDarkReadingCanvas,
                             selectedText: $activeSelectedText,
                             selectedRect: $activeSelectedRect,
                             clearSelectionToken: clearSelectionToken,
@@ -827,7 +987,7 @@ struct PureReadReaderView: View {
                                 }
                                 let mapped = CGPoint(
                                     x: localPoint.x + horizontalPadding,
-                                    y: localPoint.y + 10
+                                    y: localPoint.y + verticalPadding
                                 )
                                 handleTap(location: mapped, in: size)
                             }
@@ -835,7 +995,7 @@ struct PureReadReaderView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     }
                     .padding(.horizontal, horizontalPadding)
-                    .padding(.vertical, 10)
+                    .padding(.vertical, verticalPadding)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     .id("\(currentIndex)-\(currentPageIndex)")
                     .transition(pageTransition)
@@ -961,6 +1121,9 @@ struct PureReadReaderView: View {
     }
 
     private var pageTransition: AnyTransition {
+        if theme == .eink || pageMode == .none {
+            return .identity
+        }
         switch pageMode {
         case .cover:
             return .move(edge: .trailing)
@@ -968,6 +1131,8 @@ struct PureReadReaderView: View {
             return .asymmetric(insertion: .move(edge: .trailing), removal: .move(edge: .leading))
         case .curl3D, .scroll:
             return .opacity
+        case .none:
+            return .identity
         }
     }
 
@@ -1116,12 +1281,10 @@ struct PureReadReaderView: View {
     }
 
     private func toggleCurrentChapterBookmark() async {
-        if let existing = tocHighlights.first(where: {
-            $0.bookUrl == activeBook.bookUrl
-                && $0.chapterIndex == currentIndex
-                && $0.note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if let existing = tocBookmarks.first(where: {
+            $0.bookUrl == activeBook.bookUrl && $0.chapterIndex == currentIndex
         }) {
-            try? await container.highlightStore.delete(id: existing.id, bookUrl: existing.bookUrl)
+            try? await container.libraryStore.deleteBookmark(id: existing.id)
             await reloadTOCHighlights()
             Toast.show("已移除本章书签", minimumBarHeight: showChrome ? 176 : 0)
         } else {
@@ -1131,21 +1294,17 @@ struct PureReadReaderView: View {
             } else {
                 excerpt = String(chapterBody.trimmingCharacters(in: .whitespacesAndNewlines).prefix(90))
             }
-            let hl = ReadingHighlight(
+            let bm = PureReadBookmark(
                 bookUrl: activeBook.bookUrl,
                 bookName: activeBook.name,
                 bookAuthor: activeBook.author,
                 chapterIndex: currentIndex,
+                chapterPosition: currentPageIndex,
                 chapterTitle: currentChapter?.title ?? "第 \(currentIndex + 1) 章",
-                startOffset: 0,
-                length: excerpt.count,
-                quote: excerpt.isEmpty ? (currentChapter?.title ?? "书签") : excerpt,
-                note: "",
-                tags: ["书签"],
-                color: .amber,
-                style: .marker
+                excerpt: excerpt.isEmpty ? (currentChapter?.title ?? "书签") : excerpt,
+                note: ""
             )
-            try? await container.highlightStore.upsert(hl)
+            try? await container.libraryStore.upsertBookmark(bm)
             await reloadTOCHighlights()
             Toast.show("已添加书签", minimumBarHeight: showChrome ? 176 : 0)
         }
@@ -1292,6 +1451,24 @@ struct PureReadReaderView: View {
                 Button { showChangeSourceSheet = true } label: {
                     Label("切换书源", systemImage: "arrow.triangle.2.circlepath")
                 }
+            }
+            Button {
+                toggleAutoRead()
+            } label: {
+                Label(isAutoReading ? "停止自动阅读" : "自动阅读", systemImage: isAutoReading ? "pause.circle" : "play.circle")
+            }
+            Button {
+                editContentDraft = chapterBody
+                showChrome = false
+                showEditContentSheet = true
+            } label: {
+                Label("编辑本章正文", systemImage: "square.and.pencil")
+            }
+            Button {
+                enableReplaceRules.toggle()
+                Toast.show(enableReplaceRules ? "已开启正文净化" : "已暂停正文净化")
+            } label: {
+                Label(enableReplaceRules ? "暂停正文净化" : "启用正文净化", systemImage: "wand.and.stars")
             }
             Button { showDownloadSheet = true } label: {
                 Label("离线下载管理", systemImage: "arrow.down.circle")
@@ -1669,6 +1846,20 @@ struct PureReadReaderView: View {
                                 }
                                 .buttonStyle(.plain)
 
+                                if let latestIdx = chapters.lastIndex(where: { !$0.isVolume }) {
+                                    Button {
+                                        proxy.scrollTo(latestIdx, anchor: .bottom)
+                                    } label: {
+                                        Text("最新")
+                                            .font(.caption.weight(.medium))
+                                            .foregroundStyle(ReadingTheme.ink)
+                                            .padding(.horizontal, 9)
+                                            .padding(.vertical, 6)
+                                            .background(ReadingTheme.flatCard, in: Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+
                                 Menu {
                                     Section("阅读状态") {
                                         ForEach(TOCReadFilter.allCases) { f in
@@ -1746,19 +1937,38 @@ struct PureReadReaderView: View {
                                 let isCurrent = chapter.index == currentIndex
                                 let isRead = readIndices.contains(chapter.index)
                                 let isDownloaded = downloadedIndices.contains(chapter.index)
+                                let isCollapsed = collapsedVolumeIndices.contains(chapter.index)
                                 Button {
-                                    withAnimation(.easeInOut(duration: 0.2)) { showTOCDrawer = false }
-                                    Task { await loadChapter(at: chapter.index) }
+                                    if chapter.isVolume {
+                                        withAnimation(.easeInOut(duration: 0.18)) {
+                                            if isCollapsed {
+                                                collapsedVolumeIndices.remove(chapter.index)
+                                            } else {
+                                                collapsedVolumeIndices.insert(chapter.index)
+                                            }
+                                        }
+                                    } else {
+                                        recordReturnPointIfNeeded(targetChapterIndex: chapter.index)
+                                        withAnimation(.easeInOut(duration: 0.2)) { showTOCDrawer = false }
+                                        Task { await loadChapter(at: chapter.index) }
+                                    }
                                 } label: {
                                     HStack(spacing: 10) {
+                                        if chapter.isVolume {
+                                            Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
+                                                .font(.caption2.weight(.semibold))
+                                                .foregroundStyle(ReadingTheme.secondaryInk)
+                                        }
                                         VStack(alignment: .leading, spacing: 3) {
                                             Text(chapter.title)
                                                 .font(chapter.isVolume ? .caption.weight(.bold) : (isCurrent ? .subheadline.weight(.semibold) : .subheadline))
-                                                .foregroundStyle(isCurrent ? ReadingTheme.accent : (isRead ? ReadingTheme.secondaryInk : ReadingTheme.ink))
+                                                .foregroundStyle(chapter.isVolume ? ReadingTheme.secondaryInk : (isCurrent ? ReadingTheme.accent : (isRead ? ReadingTheme.secondaryInk : ReadingTheme.ink)))
                                                 .lineLimit(1)
-                                            Text(readBadgeLabel(for: chapter.index))
-                                                .font(.caption2)
-                                                .foregroundStyle(isCurrent ? ReadingTheme.accent : ReadingTheme.tertiaryInk)
+                                            if !chapter.isVolume {
+                                                Text(readBadgeLabel(for: chapter.index))
+                                                    .font(.caption2)
+                                                    .foregroundStyle(isCurrent ? ReadingTheme.accent : ReadingTheme.tertiaryInk)
+                                            }
                                         }
                                         Spacer(minLength: 8)
                                         if !chapter.isVolume {
@@ -1775,7 +1985,7 @@ struct PureReadReaderView: View {
                                     }
                                     .padding(.vertical, 3)
                                 }
-                                .listRowBackground(isCurrent ? ReadingTheme.flatCard : Color.clear)
+                                .listRowBackground(chapter.isVolume ? ReadingTheme.flatCard.opacity(0.6) : (isCurrent ? ReadingTheme.flatCard : Color.clear))
                                 .id(chapter.index)
                             }
                             .listStyle(.plain)
@@ -1784,8 +1994,7 @@ struct PureReadReaderView: View {
                             }
                         } else if tocActiveTab == .bookmarks {
                             Rectangle().fill(ReadingTheme.separator).frame(height: 0.5)
-                            let bookmarked = tocHighlights.filter { $0.note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-                            if bookmarked.isEmpty {
+                            if tocBookmarks.isEmpty {
                                 VStack(spacing: 10) {
                                     Spacer()
                                     Image(systemName: "bookmark")
@@ -1794,7 +2003,7 @@ struct PureReadReaderView: View {
                                     Text("暂无书签")
                                         .font(.subheadline)
                                         .foregroundStyle(ReadingTheme.secondaryInk)
-                                    Text("在正文中选中文字并点击「划线」即可快速收藏位置")
+                                    Text("点击阅读顶栏右上角书签图标即可收藏当前章节位置")
                                         .font(.caption)
                                         .foregroundStyle(ReadingTheme.tertiaryInk)
                                         .multilineTextAlignment(.center)
@@ -1802,21 +2011,34 @@ struct PureReadReaderView: View {
                                     Spacer()
                                 }
                             } else {
-                                List(bookmarked) { item in
-                                    Button {
-                                        withAnimation(.easeInOut(duration: 0.2)) { showTOCDrawer = false }
-                                        Task { await loadChapter(at: item.chapterIndex) }
-                                    } label: {
-                                        VStack(alignment: .leading, spacing: 4) {
-                                            Text(item.chapterTitle)
-                                                .font(.caption.weight(.medium))
-                                                .foregroundStyle(ReadingTheme.secondaryInk)
-                                            Text(item.quote)
-                                                .font(.subheadline)
-                                                .foregroundStyle(ReadingTheme.ink)
-                                                .lineLimit(2)
+                                List {
+                                    ForEach(tocBookmarks) { item in
+                                        Button {
+                                            recordReturnPointIfNeeded(targetChapterIndex: item.chapterIndex)
+                                            withAnimation(.easeInOut(duration: 0.2)) { showTOCDrawer = false }
+                                            Task { await loadChapter(at: item.chapterIndex) }
+                                        } label: {
+                                            VStack(alignment: .leading, spacing: 4) {
+                                                Text(item.chapterTitle)
+                                                    .font(.caption.weight(.medium))
+                                                    .foregroundStyle(ReadingTheme.secondaryInk)
+                                                Text(item.excerpt.isEmpty ? item.chapterTitle : item.excerpt)
+                                                    .font(.subheadline)
+                                                    .foregroundStyle(ReadingTheme.ink)
+                                                    .lineLimit(2)
+                                            }
+                                            .padding(.vertical, 3)
                                         }
-                                        .padding(.vertical, 3)
+                                        .swipeActions(edge: .trailing) {
+                                            Button(role: .destructive) {
+                                                Task {
+                                                    try? await container.libraryStore.deleteBookmark(id: item.id)
+                                                    await reloadTOCHighlights()
+                                                }
+                                            } label: {
+                                                Label("删除", systemImage: "trash")
+                                            }
+                                        }
                                     }
                                 }
                                 .listStyle(.plain)
@@ -1910,7 +2132,17 @@ struct PureReadReaderView: View {
 
     private func reloadTOCHighlights() async {
         let all = (try? await container.highlightStore.allHighlights()) ?? []
-        tocHighlights = all.filter { $0.bookUrl == book.bookUrl }
+        tocHighlights = all.filter { $0.bookUrl == activeBook.bookUrl }
+        tocBookmarks = (try? await container.libraryStore.loadBookmarks(bookUrl: activeBook.bookUrl)) ?? []
+    }
+
+    private func recordReturnPointIfNeeded(targetChapterIndex: Int) {
+        guard targetChapterIndex != currentIndex else { return }
+        returnPoint = (
+            chapterIndex: currentIndex,
+            title: currentChapter?.title ?? "第 \(currentIndex + 1) 章",
+            pageIndex: currentPageIndex
+        )
     }
 
     private func readBadgeLabel(for index: Int) -> String {
@@ -1920,8 +2152,22 @@ struct PureReadReaderView: View {
     }
 
     private var filteredTOCChapters: [PureReadChapter] {
-        var list = tocReversed ? Array(chapters.reversed()) : chapters
         let q = tocSearch.trimmingCharacters(in: .whitespacesAndNewlines)
+        var visible: [PureReadChapter] = []
+        var activeVolumeCollapsed = false
+        for ch in chapters {
+            if ch.isVolume {
+                activeVolumeCollapsed = collapsedVolumeIndices.contains(ch.index)
+                if q.isEmpty || ch.title.localizedCaseInsensitiveContains(q) {
+                    visible.append(ch)
+                }
+                continue
+            }
+            if activeVolumeCollapsed && q.isEmpty { continue }
+            visible.append(ch)
+        }
+
+        var list = tocReversed ? Array(visible.reversed()) : visible
         if !q.isEmpty {
             list = list.filter { $0.title.localizedCaseInsensitiveContains(q) }
         }
@@ -2229,9 +2475,30 @@ struct PureReadReaderView: View {
 
             ScrollView(showsIndicators: false) {
                 VStack(spacing: 12) {
+                    if let badge = activeSliderBadge {
+                        Text(badge)
+                            .font(.caption.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(ReadingTheme.onAccent)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 5)
+                            .background(ReadingTheme.accentFill, in: Capsule())
+                    }
                     switch settingsTab {
                     case .text:
                         VStack(spacing: 14) {
+                            HStack(spacing: 10) {
+                                Text("字体")
+                                    .font(.subheadline)
+                                    .frame(width: 56, alignment: .leading)
+                                Spacer()
+                                Picker("字体", selection: $readerFontName) {
+                                    ForEach(PureReadReaderFont.allCases) { f in
+                                        Text(f.displayName).tag(f.rawValue)
+                                    }
+                                }
+                                .pickerStyle(.menu)
+                            }
+                            Divider()
                             HStack(spacing: 10) {
                                 Text("字号")
                                     .font(.subheadline)
@@ -2259,14 +2526,46 @@ struct PureReadReaderView: View {
                             Divider()
                             HStack {
                                 Text("行间距").font(.subheadline).frame(width: 56, alignment: .leading)
-                                Slider(value: $lineSpacing, in: 4...24, step: 1).tint(ReadingTheme.accent)
+                                Slider(value: $lineSpacing, in: 4...24, step: 1) { editing in
+                                    activeSliderBadge = editing ? "行间距 \(Int(lineSpacing)) pt" : nil
+                                }.tint(ReadingTheme.accent)
                                 Text("\(Int(lineSpacing))").font(.caption.monospacedDigit()).foregroundStyle(ReadingTheme.secondaryInk).frame(width: 28, alignment: .trailing)
                             }
                             Divider()
                             HStack {
                                 Text("段间距").font(.subheadline).frame(width: 56, alignment: .leading)
-                                Slider(value: $paragraphSpacing, in: 4...28, step: 2).tint(ReadingTheme.accent)
+                                Slider(value: $paragraphSpacing, in: 4...28, step: 2) { editing in
+                                    activeSliderBadge = editing ? "段间距 \(Int(paragraphSpacing)) pt" : nil
+                                }.tint(ReadingTheme.accent)
                                 Text("\(Int(paragraphSpacing))").font(.caption.monospacedDigit()).foregroundStyle(ReadingTheme.secondaryInk).frame(width: 28, alignment: .trailing)
+                            }
+                            Divider()
+                            HStack {
+                                Text("字间距").font(.subheadline).frame(width: 56, alignment: .leading)
+                                Slider(value: $letterSpacing, in: -1.0...4.0, step: 0.5) { editing in
+                                    activeSliderBadge = editing ? String(format: "字间距 %.1f", letterSpacing) : nil
+                                }.tint(ReadingTheme.accent)
+                                Text(String(format: "%.1f", letterSpacing)).font(.caption.monospacedDigit()).foregroundStyle(ReadingTheme.secondaryInk).frame(width: 32, alignment: .trailing)
+                            }
+                            Divider()
+                            Toggle("首行缩进（两字符）", isOn: $paragraphIndent)
+                                .font(.subheadline)
+                                .tint(ReadingTheme.toggleTint)
+                            Divider()
+                            Toggle("正文两端对齐", isOn: $justifiedText)
+                                .font(.subheadline)
+                                .tint(ReadingTheme.toggleTint)
+                            Divider()
+                            HStack {
+                                Text("简繁转换").font(.subheadline)
+                                Spacer()
+                                Picker("简繁转换", selection: $zhConvertModeRaw) {
+                                    ForEach(PureReadChineseConvertMode.allCases) { m in
+                                        Text(m.rawValue).tag(m.rawValue)
+                                    }
+                                }
+                                .pickerStyle(.segmented)
+                                .frame(maxWidth: 210)
                             }
                         }
                         .padding(14)
@@ -2276,8 +2575,18 @@ struct PureReadReaderView: View {
                         VStack(spacing: 14) {
                             HStack {
                                 Text("左右边距").font(.subheadline).frame(width: 68, alignment: .leading)
-                                Slider(value: $horizontalPadding, in: 10...44, step: 2).tint(ReadingTheme.accent)
+                                Slider(value: $horizontalPadding, in: 10...44, step: 2) { editing in
+                                    activeSliderBadge = editing ? "左右边距 \(Int(horizontalPadding)) pt" : nil
+                                }.tint(ReadingTheme.accent)
                                 Text("\(Int(horizontalPadding))").font(.caption.monospacedDigit()).foregroundStyle(ReadingTheme.secondaryInk).frame(width: 28, alignment: .trailing)
+                            }
+                            Divider()
+                            HStack {
+                                Text("上下边距").font(.subheadline).frame(width: 68, alignment: .leading)
+                                Slider(value: $verticalPadding, in: 4...32, step: 2) { editing in
+                                    activeSliderBadge = editing ? "上下边距 \(Int(verticalPadding)) pt" : nil
+                                }.tint(ReadingTheme.accent)
+                                Text("\(Int(verticalPadding))").font(.caption.monospacedDigit()).foregroundStyle(ReadingTheme.secondaryInk).frame(width: 28, alignment: .trailing)
                             }
                             Divider()
                             Toggle("显示页眉（章节名）", isOn: $showHeader)
@@ -2285,6 +2594,10 @@ struct PureReadReaderView: View {
                                 .tint(ReadingTheme.toggleTint)
                             Divider()
                             Toggle("显示页脚（页码与时钟电量）", isOn: $showFooter)
+                                .font(.subheadline)
+                                .tint(ReadingTheme.toggleTint)
+                            Divider()
+                            Toggle("沉浸阅读隐藏状态栏", isOn: $hideStatusBar)
                                 .font(.subheadline)
                                 .tint(ReadingTheme.toggleTint)
                         }
@@ -2312,6 +2625,22 @@ struct PureReadReaderView: View {
                             Toggle("使用系统亮度", isOn: $useSystemBrightness)
                                 .font(.subheadline)
                                 .tint(ReadingTheme.toggleTint)
+                            Divider()
+                            Toggle("护眼暖光滤镜", isOn: $eyeCareEnabled)
+                                .font(.subheadline)
+                                .tint(ReadingTheme.toggleTint)
+                            if eyeCareEnabled {
+                                HStack {
+                                    Text("暖光浓度").font(.subheadline).frame(width: 68, alignment: .leading)
+                                    Slider(value: $eyeCareWarmth, in: 0.06...0.40, step: 0.02)
+                                        .tint(ReadingTheme.coral)
+                                    Text("\(Int(eyeCareWarmth * 100))%").font(.caption.monospacedDigit()).foregroundStyle(ReadingTheme.secondaryInk).frame(width: 34, alignment: .trailing)
+                                }
+                            }
+                            Divider()
+                            Toggle("阅读时保持屏幕常亮", isOn: $keepScreenOn)
+                                .font(.subheadline)
+                                .tint(ReadingTheme.toggleTint)
                         }
                         .padding(14)
                         .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -2330,6 +2659,29 @@ struct PureReadReaderView: View {
                                 }
                             }
                             .pickerStyle(.segmented)
+                            Divider()
+                            HStack {
+                                Text("自动阅读翻页间隔").font(.subheadline)
+                                Spacer()
+                                Text(String(format: "%.1f 秒", autoReadInterval))
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(ReadingTheme.secondaryInk)
+                            }
+                            Slider(value: $autoReadInterval, in: 1.5...20.0, step: 0.5)
+                                .tint(ReadingTheme.accent)
+                            Button {
+                                showSettingsSheet = false
+                                showChrome = false
+                                toggleAutoRead()
+                            } label: {
+                                HStack {
+                                    Label(isAutoReading ? "停止自动阅读" : "立即开启自动阅读", systemImage: isAutoReading ? "stop.circle" : "play.circle")
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(ReadingTheme.ink)
+                                    Spacer()
+                                }
+                            }
+                            .buttonStyle(.plain)
                             Divider()
                             Toggle("顶部返回章首按钮", isOn: $returnToChapterStart)
                                 .font(.subheadline)
@@ -2369,6 +2721,7 @@ struct PureReadReaderView: View {
                 .padding(.horizontal, 16)
                 .padding(.bottom, 18)
             }
+            .opacity(activeSliderBadge == nil ? 1.0 : 0.72)
         }
     }
 
@@ -2500,9 +2853,15 @@ struct PureReadReaderView: View {
             Form {
                 Section("净化规则（已按字面预填选中文字）") {
                     TextField("规则名称", text: $replaceDraftName)
-                    TextField("匹配正则", text: $replaceDraftPattern)
+                    TextField(replaceDraftIsRegex ? "匹配正则" : "匹配文本", text: $replaceDraftPattern)
                         .font(.system(.caption, design: .monospaced))
                     TextField("替换为（留空即删除）", text: $replaceDraftReplacement)
+                }
+                Section("匹配方式与作用域") {
+                    Toggle("使用正则表达式", isOn: $replaceDraftIsRegex)
+                        .tint(ReadingTheme.toggleTint)
+                    Toggle("仅对本书生效（\(activeBook.name)）", isOn: $replaceDraftCurrentBookOnly)
+                        .tint(ReadingTheme.toggleTint)
                 }
             }
             .navigationTitle("添加净化规则")
@@ -2516,7 +2875,9 @@ struct PureReadReaderView: View {
                         let rule = PureReadReplaceRule(
                             name: replaceDraftName.isEmpty ? "正文净化" : replaceDraftName,
                             pattern: replaceDraftPattern,
-                            replacement: replaceDraftReplacement
+                            replacement: replaceDraftReplacement,
+                            isRegex: replaceDraftIsRegex,
+                            scope: replaceDraftCurrentBookOnly ? activeBook.name : nil
                         )
                         Task {
                             await container.saveReplaceRule(rule)
@@ -2526,6 +2887,39 @@ struct PureReadReaderView: View {
                         }
                     }
                     .disabled(replaceDraftPattern.isEmpty)
+                }
+            }
+        }
+    }
+
+    private var editContentSheet: some View {
+        ReadingNavigationStack {
+            VStack(spacing: 0) {
+                TextEditor(text: $editContentDraft)
+                    .font(.system(size: 16))
+                    .padding(12)
+            }
+            .navigationTitle("编辑本章正文")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { showEditContentSheet = false }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") {
+                        let cleaned = editContentDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                        Task {
+                            try? await container.chapterCacheStore.saveTemporaryCache(
+                                bookUrl: activeBook.bookUrl,
+                                chapterIndex: currentIndex,
+                                content: cleaned
+                            )
+                            chapterBody = cleaned.isEmpty ? "（本章暂无正文内容）" : cleaned
+                            repaginate()
+                            showEditContentSheet = false
+                            Toast.show("本章正文已更新")
+                        }
+                    }
                 }
             }
         }
@@ -2621,6 +3015,37 @@ struct PureReadReaderView: View {
         .readingScrollableHalfSheet(fraction: 0.64)
     }
 
+    // MARK: - 自动阅读与九宫格交互
+
+    private func toggleAutoRead() {
+        if isAutoReading {
+            stopAutoRead()
+            Toast.show("已停止自动阅读")
+        } else {
+            isAutoReading = true
+            autoReadPaused = false
+            autoReadTask?.cancel()
+            autoReadTask = Task { @MainActor in
+                while !Task.isCancelled && isAutoReading {
+                    let waitNs = UInt64(max(1.0, autoReadInterval) * 1_000_000_000)
+                    try? await Task.sleep(nanoseconds: waitNs)
+                    guard !Task.isCancelled, isAutoReading else { break }
+                    if !autoReadPaused && !showChrome && !showTOCDrawer && !showSettingsSheet {
+                        turnPage(delta: 1)
+                    }
+                }
+            }
+            Toast.show("已开启自动阅读")
+        }
+    }
+
+    private func stopAutoRead() {
+        isAutoReading = false
+        autoReadPaused = false
+        autoReadTask?.cancel()
+        autoReadTask = nil
+    }
+
     // MARK: - 交互、翻页与章节加载
 
     private func handleTap(location: CGPoint, in size: CGSize) {
@@ -2640,6 +3065,29 @@ struct PureReadReaderView: View {
             else { withAnimation(.easeInOut(duration: 0.18)) { showChrome = true } }
         case .toggleMenu:
             withAnimation(.easeInOut(duration: 0.18)) { showChrome.toggle() }
+        case .prevChapter:
+            if currentIndex > 0 { Task { await goChapter(currentIndex - 1) } }
+        case .nextChapter:
+            if currentIndex + 1 < chapters.count { Task { await goChapter(currentIndex + 1) } }
+        case .openTOC:
+            tocActiveTab = .catalog
+            withAnimation(.easeInOut(duration: 0.22)) { showTOCDrawer = true }
+        case .openSearch:
+            showSearchSheet = true
+        case .toggleBookmark:
+            Task { await toggleCurrentChapterBookmark() }
+        case .toggleSpeech:
+            if container.audioController.isPlaying {
+                container.audioController.pause()
+            } else {
+                startSpeakingCurrentChapter(fromExcerpt: nil)
+            }
+        case .editContent:
+            editContentDraft = chapterBody
+            showEditContentSheet = true
+        case .toggleReplaceRules:
+            enableReplaceRules.toggle()
+            Toast.show(enableReplaceRules ? "已开启正文净化" : "已暂停正文净化")
         case .none:
             break
         }
@@ -2653,8 +3101,12 @@ struct PureReadReaderView: View {
         }
         let target = currentPageIndex + delta
         if pages.indices.contains(target) {
-            withAnimation(.easeInOut(duration: 0.22)) {
+            if theme == .eink || pageMode == .none {
                 currentPageIndex = target
+            } else {
+                withAnimation(.easeInOut(duration: 0.22)) {
+                    currentPageIndex = target
+                }
             }
         } else if delta > 0, currentIndex + 1 < chapters.count {
             Task { await goChapter(currentIndex + 1) }
@@ -2683,21 +3135,29 @@ struct PureReadReaderView: View {
         guard viewportSize.width > 40, viewportSize.height > 40 else { return }
         let contentSize = CGSize(
             width: max(60, viewportSize.width - horizontalPadding * 2),
-            height: max(80, viewportSize.height - 24)
+            height: max(80, viewportSize.height - verticalPadding * 2 - 4)
         )
-        let indentedBody = chapterBody
+        let convertedBody = zhConvertMode.convert(chapterBody)
+        let convertedTitle = zhConvertMode.convert(currentChapter?.title ?? "")
+        let formattedBody = convertedBody
             .components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
-            .map { $0.hasPrefix("\u{3000}") ? $0 : "\u{3000}\u{3000}\($0)" }
+            .map { line -> String in
+                guard paragraphIndent else { return line }
+                return line.hasPrefix("\u{3000}") ? line : "\u{3000}\u{3000}\(line)"
+            }
             .joined(separator: "\n")
         pages = PureReadPaginator.paginate(
-            title: currentChapter?.title ?? "",
-            body: indentedBody.isEmpty ? chapterBody : indentedBody,
+            title: convertedTitle,
+            body: formattedBody.isEmpty ? convertedBody : formattedBody,
             fontSize: fontSize,
             lineSpacing: lineSpacing,
             paragraphSpacing: paragraphSpacing,
-            contentSize: contentSize
+            contentSize: contentSize,
+            fontName: readerFontName,
+            letterSpacing: letterSpacing,
+            justified: justifiedText
         )
         if landOnLastPage {
             currentPageIndex = max(0, pages.count - 1)
@@ -2806,6 +3266,7 @@ struct PureReadReaderView: View {
     }
 
     private func applyReplaceRules(_ text: String) -> String {
+        guard enableReplaceRules else { return text }
         var result = text
         for rule in container.replaceRules where rule.isEnabled && rule.scopeContent {
             guard rule.matchesScope(bookName: activeBook.name, sourceUrl: activeBook.origin) else { continue }

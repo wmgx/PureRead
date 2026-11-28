@@ -300,13 +300,13 @@ struct PureReadImmersiveAudioSheet: View {
             .disabled(audio.currentSegmentIndex <= 0)
 
             Button {
-                audio.previousSegment()
+                audio.seekBySeconds(-15)
             } label: {
                 Image(systemName: "gobackward.15")
                     .font(.system(size: 22))
                     .frame(width: 44, height: 44)
             }
-            .disabled(audio.currentSegmentIndex <= 0)
+            .disabled(audio.segments.isEmpty)
 
             Button {
                 handlePlayPauseTap()
@@ -328,7 +328,7 @@ struct PureReadImmersiveAudioSheet: View {
             .accessibilityIdentifier("audio.playPauseButton")
 
             Button {
-                audio.nextSegment()
+                audio.seekBySeconds(15)
             } label: {
                 Image(systemName: "goforward.15")
                     .font(.system(size: 22))
