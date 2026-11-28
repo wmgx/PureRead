@@ -143,6 +143,8 @@ let package = Package(
                 "PureReadLibrary",
                 "PureReadLocalBook",
                 "PureReadAI",
+                "PureReadNetwork",
+                "PureReadRuleEngine",
                 "PureReadSync"
             ]
         ),

@@ -41,6 +41,7 @@ public final class PureReadBookSourceService: Sendable {
             key: keyword,
             page: page
         )
+        Self.applySourceHeaders(source.header, to: &request.urlRequest)
         request.urlRequest.timeoutInterval = 8
         request.maxRetries = 0
         let response = try await transport.send(request)
@@ -121,99 +122,281 @@ public final class PureReadBookSourceService: Sendable {
 
     /// 拉取并解析书籍详情。
     public func fetchBookDetail(book: PureReadBook, source: PureReadBookSource) async throws -> PureReadBook {
-        let request = try PureReadURLTemplateEngine.buildRequest(
+        var request = try PureReadURLTemplateEngine.buildRequest(
             template: book.bookUrl,
             baseUrl: source.bookSourceUrl,
             scopeID: source.bookSourceUrl
         )
+        Self.applySourceHeaders(source.header, to: &request.urlRequest)
         let response = try await transport.send(request)
         let baseUrl = response.finalURL.absoluteString
         let ctx = PureReadJSContext(baseUrl: baseUrl, source: source, book: book)
 
         var updated = book
         guard let rule = source.ruleBookInfo else { return updated }
-        if let name = try await evaluateOptional(rule.name, input: response.decodedText, context: ctx), !name.isEmpty {
+        var detailInput = response.decodedText
+        if let initRule = rule.initializeRule?.trimmingCharacters(in: .whitespacesAndNewlines), !initRule.isEmpty {
+            if let firstInit = try? await ruleEngine.evaluateList(rule: initRule, input: detailInput, context: ctx).first,
+               !firstInit.isEmpty {
+                detailInput = firstInit
+            }
+        }
+        if let name = try await evaluateOptional(rule.name, input: detailInput, context: ctx), !name.isEmpty {
             updated.name = name
         }
-        if let author = try await evaluateOptional(rule.author, input: response.decodedText, context: ctx), !author.isEmpty {
+        if let author = try await evaluateOptional(rule.author, input: detailInput, context: ctx), !author.isEmpty {
             updated.author = author
         }
-        if let intro = try await evaluateOptional(rule.intro, input: response.decodedText, context: ctx), !intro.isEmpty {
-            updated.intro = intro
+        if let intro = try await evaluateOptional(rule.intro, input: detailInput, context: ctx), !intro.isEmpty {
+            updated.intro = Self.cleanHTMLContentIfNeeded(intro)
         }
-        if let cover = try await evaluateOptional(rule.coverUrl, input: response.decodedText, context: ctx), !cover.isEmpty {
+        if let cover = try await evaluateOptional(rule.coverUrl, input: detailInput, context: ctx), !cover.isEmpty {
             updated.coverUrl = PureReadURLTemplateEngine.resolveURL(cover, relativeTo: baseUrl)
         }
-        if let tocUrl = try await evaluateOptional(rule.tocUrl, input: response.decodedText, context: ctx), !tocUrl.isEmpty {
+        if let tocUrl = try await evaluateOptional(rule.tocUrl, input: detailInput, context: ctx), !tocUrl.isEmpty {
             updated.tocUrl = PureReadURLTemplateEngine.resolveURL(tocUrl, relativeTo: baseUrl)
         }
         return updated
     }
 
-    /// 拉取并解析目录列表。
+    /// 拉取并解析目录列表（支持多页目录 `nextTocUrl`、卷标题 `isVolume`、去重与稳定重排索引）。
     public func fetchChapters(book: PureReadBook, source: PureReadBookSource) async throws -> [PureReadChapter] {
-        guard let rule = source.ruleToc, let listRule = rule.chapterList, !listRule.isEmpty else {
+        guard let rule = source.ruleToc, let rawListRule = rule.chapterList, !rawListRule.isEmpty else {
             return []
         }
-        let targetUrl = book.tocUrl.isEmpty ? book.bookUrl : book.tocUrl
-        let request = try PureReadURLTemplateEngine.buildRequest(
-            template: targetUrl,
-            baseUrl: source.bookSourceUrl,
-            scopeID: source.bookSourceUrl
-        )
-        let response = try await transport.send(request)
-        let baseUrl = response.finalURL.absoluteString
-        let ctx = PureReadJSContext(baseUrl: baseUrl, source: source, book: book)
+        let trimmedRule = rawListRule.trimmingCharacters(in: .whitespacesAndNewlines)
+        let reverseChapters = trimmedRule.hasPrefix("-") && !trimmedRule.hasPrefix("--")
+        let listRule = (reverseChapters || trimmedRule.hasPrefix("+"))
+            ? String(trimmedRule.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+            : trimmedRule
 
-        let rawItems = try await ruleEngine.evaluateList(rule: listRule, input: response.decodedText, context: ctx)
+        let startURL = book.tocUrl.isEmpty ? book.bookUrl : book.tocUrl
+        var queue: [String] = [startURL]
+        var requested: Set<String> = [startURL]
+        var visited: Set<String> = []
         var chapters: [PureReadChapter] = []
-        chapters.reserveCapacity(rawItems.count)
+        var seenChapterURLs: Set<String> = []
+        let maxPages = 20
+        var pageCount = 0
 
-        for (index, itemHTML) in rawItems.enumerated() {
-            let title = try await evaluateOptional(rule.chapterName, input: itemHTML, context: ctx) ?? ""
-            let rawUrl = try await evaluateOptional(rule.chapterUrl, input: itemHTML, context: ctx) ?? ""
-            guard !title.isEmpty else { continue }
-            let resolvedUrl = rawUrl.isEmpty ? "\(targetUrl)#\(index)" : PureReadURLTemplateEngine.resolveURL(rawUrl, relativeTo: baseUrl)
-            chapters.append(PureReadChapter(
-                bookUrl: book.bookUrl,
-                url: resolvedUrl,
-                title: title,
-                index: index,
-                isVolume: rawUrl.isEmpty
-            ))
+        while !queue.isEmpty && pageCount < maxPages {
+            let currentURL = queue.removeFirst()
+            pageCount += 1
+
+            var request = try PureReadURLTemplateEngine.buildRequest(
+                template: currentURL,
+                baseUrl: source.bookSourceUrl,
+                scopeID: source.bookSourceUrl
+            )
+            Self.applySourceHeaders(source.header, to: &request.urlRequest)
+            let response = try await transport.send(request)
+            let finalURL = response.finalURL.absoluteString
+            guard visited.insert(finalURL).inserted else { continue }
+
+            let ctx = PureReadJSContext(baseUrl: finalURL, source: source, book: book)
+            let rawItems = try await ruleEngine.evaluateList(rule: listRule, input: response.decodedText, context: ctx)
+
+            for itemHTML in rawItems {
+                let title = try await evaluateOptional(rule.chapterName, input: itemHTML, context: ctx) ?? ""
+                guard !title.isEmpty else { continue }
+                let rawUrl = try await evaluateOptional(rule.chapterUrl, input: itemHTML, context: ctx) ?? ""
+                let isVolumeFlag: Bool
+                if let volRule = rule.isVolume, !volRule.isEmpty,
+                   let volVal = try await evaluateOptional(volRule, input: itemHTML, context: ctx)?.lowercased() {
+                    isVolumeFlag = !["", "0", "false", "no", "否"].contains(volVal)
+                } else {
+                    isVolumeFlag = rawUrl.isEmpty
+                }
+                let resolvedUrl: String
+                if rawUrl.isEmpty || rawUrl.lowercased().hasPrefix("javascript:") {
+                    resolvedUrl = "\(finalURL)#vol-\(chapters.count)"
+                } else {
+                    resolvedUrl = PureReadURLTemplateEngine.resolveURL(rawUrl, relativeTo: finalURL)
+                }
+                guard seenChapterURLs.insert(resolvedUrl).inserted else { continue }
+                chapters.append(PureReadChapter(
+                    bookUrl: book.bookUrl,
+                    url: resolvedUrl,
+                    title: title,
+                    index: chapters.count,
+                    isVolume: isVolumeFlag
+                ))
+            }
+
+            if let nextRule = rule.nextTocUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !nextRule.isEmpty {
+                let nextRaw = (try? await ruleEngine.evaluateList(rule: nextRule, input: response.decodedText, context: ctx)) ?? []
+                for candidate in nextRaw {
+                    let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty, !trimmed.lowercased().hasPrefix("javascript:") else { continue }
+                    let resolved = PureReadURLTemplateEngine.resolveURL(trimmed, relativeTo: finalURL)
+                    if !resolved.isEmpty && !requested.contains(resolved) && !visited.contains(resolved) {
+                        requested.insert(resolved)
+                        queue.append(resolved)
+                    }
+                }
+            }
         }
-        return chapters
+
+        if reverseChapters {
+            chapters.reverse()
+        }
+        return chapters.enumerated().map { idx, ch in
+            PureReadChapter(
+                bookUrl: ch.bookUrl,
+                url: ch.url,
+                title: ch.title,
+                index: idx,
+                isVolume: ch.isVolume
+            )
+        }
     }
 
-    /// 拉取并解析章节正文（支持净化替换规则链）。
+    /// 拉取并解析章节正文（支持 `nextContentUrl` 多页章节续页拼接 + 净化替换规则链）。
     public func fetchChapterContent(
         chapter: PureReadChapter,
         book: PureReadBook,
         source: PureReadBookSource,
-        replaceRules: [PureReadReplaceRule] = []
+        replaceRules: [PureReadReplaceRule] = [],
+        nextChapterUrl: String? = nil
     ) async throws -> String {
         guard let rule = source.ruleContent, let contentRule = rule.content, !contentRule.isEmpty else {
             return ""
         }
-        let request = try PureReadURLTemplateEngine.buildRequest(
-            template: chapter.url,
-            baseUrl: source.bookSourceUrl,
-            scopeID: source.bookSourceUrl
-        )
-        let response = try await transport.send(request)
-        let ctx = PureReadJSContext(
-            baseUrl: response.finalURL.absoluteString,
-            source: source,
-            book: book,
-            chapter: chapter
-        )
-        var text = try await ruleEngine.evaluateString(rule: contentRule, input: response.decodedText, context: ctx)
+
+        let stopURL = nextChapterUrl.map { PureReadURLTemplateEngine.resolveURL($0, relativeTo: chapter.url) }
+        var queue: [String] = [chapter.url]
+        var visited: Set<String> = []
+        var pageTexts: [String] = []
+        let maxPages = 10
+        var pageCount = 0
+
+        while !queue.isEmpty && pageCount < maxPages {
+            let pageURL = queue.removeFirst()
+            if let stopURL, !stopURL.isEmpty, pageURL == stopURL { break }
+            guard visited.insert(pageURL).inserted else { continue }
+            pageCount += 1
+
+            var request = try PureReadURLTemplateEngine.buildRequest(
+                template: pageURL,
+                baseUrl: source.bookSourceUrl,
+                scopeID: source.bookSourceUrl
+            )
+            Self.applySourceHeaders(source.header, to: &request.urlRequest)
+            let response = try await transport.send(request)
+            let finalURL = response.finalURL.absoluteString
+            if finalURL != pageURL {
+                if let stopURL, !stopURL.isEmpty, finalURL == stopURL { break }
+                visited.insert(finalURL)
+            }
+
+            let ctx = PureReadJSContext(
+                baseUrl: finalURL,
+                source: source,
+                book: book,
+                chapter: chapter
+            )
+            let rawPage = try await ruleEngine.evaluateString(rule: contentRule, input: response.decodedText, context: ctx)
+            let cleanedPage = Self.cleanHTMLContentIfNeeded(rawPage)
+            if !cleanedPage.isEmpty {
+                pageTexts.append(cleanedPage)
+            }
+
+            if let nextRule = rule.nextContentUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !nextRule.isEmpty {
+                let nextRaw = (try? await ruleEngine.evaluateList(rule: nextRule, input: response.decodedText, context: ctx)) ?? []
+                for candidate in nextRaw {
+                    let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty, !trimmed.lowercased().hasPrefix("javascript:") else { continue }
+                    let resolved = PureReadURLTemplateEngine.resolveURL(trimmed, relativeTo: finalURL)
+                    guard !resolved.isEmpty, !visited.contains(resolved) else { continue }
+                    if let stopURL, !stopURL.isEmpty, resolved == stopURL { continue }
+                    // 仅当下一页 URL 与当前章属同章节分页（含 `_2` / `-2` / `page=` 或同一路径前缀），避免误跨入下一章或目录页
+                    if Self.isLikelySameChapterNextPage(current: finalURL, next: resolved) {
+                        queue.append(resolved)
+                        break
+                    }
+                }
+            }
+        }
+
+        var text = pageTexts.joined(separator: "\n")
+        if let regexRule = rule.replaceRegex, !regexRule.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            text = Self.applyContentReplaceRegex(regexRule, to: text)
+        }
         for replaceRule in replaceRules where replaceRule.isEnabled && replaceRule.scopeContent {
             if replaceRule.matchesScope(bookName: book.name, sourceUrl: source.bookSourceUrl) {
                 text = replaceRule.apply(to: text)
             }
         }
         return text
+    }
+
+    private static func isLikelySameChapterNextPage(current: String, next: String) -> Bool {
+        guard let curURL = URL(string: current), let nextURL = URL(string: next) else { return false }
+        guard curURL.host?.lowercased() == nextURL.host?.lowercased() else { return false }
+        let curStem = curURL.deletingPathExtension().lastPathComponent
+        let nextStem = nextURL.deletingPathExtension().lastPathComponent
+        if nextStem.hasPrefix(curStem + "_") || nextStem.hasPrefix(curStem + "-") {
+            return true
+        }
+        if let q = nextURL.query?.lowercased(), q.contains("page=") || q.contains("p=") {
+            return curURL.path == nextURL.path
+        }
+        return false
+    }
+
+    private static func applySourceHeaders(_ rawHeader: String?, to request: inout URLRequest) {
+        guard let rawHeader else { return }
+        let trimmed = rawHeader.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.lowercased().hasPrefix("@js:") else { return }
+        let normalized = trimmed.replacingOccurrences(of: "'", with: "\"")
+        if let data = normalized.data(using: .utf8),
+           let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            for (k, v) in dict {
+                if let str = v as? String, !str.isEmpty {
+                    request.setValue(str, forHTTPHeaderField: k)
+                }
+            }
+        }
+    }
+
+    /// 将 `@html` 提取的正文自动转换为干净的自然段纯文本（保留段落换行，剥离脚本与冗余标签，解码常见 HTML 实体）。
+    public static func cleanHTMLContentIfNeeded(_ raw: String) -> String {
+        guard raw.contains("<") || raw.contains("&") else {
+            return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        var s = raw
+        s = s.replacingOccurrences(of: #"(?is)<(script|style)[^>]*>.*?</\1>"#, with: "", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"(?i)<br\s*/?>"#, with: "\n", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"(?i)</(p|div|li|h[1-6]|tr)>"#, with: "\n", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"(?i)<(p|div)(\s+[^>]*)?>"#, with: "\n", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
+        s = s.replacingOccurrences(of: "&nbsp;", with: " ")
+        s = s.replacingOccurrences(of: "&emsp;", with: "\u{3000}")
+        s = s.replacingOccurrences(of: "&ensp;", with: " ")
+        s = s.replacingOccurrences(of: "&quot;", with: "\"")
+        s = s.replacingOccurrences(of: "&apos;", with: "'")
+        s = s.replacingOccurrences(of: "&lt;", with: "<")
+        s = s.replacingOccurrences(of: "&gt;", with: ">")
+        s = s.replacingOccurrences(of: "&amp;", with: "&")
+
+        let lines = s
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return lines.joined(separator: "\n")
+    }
+
+    private static func applyContentReplaceRegex(_ rule: String, to text: String) -> String {
+        let trimmed = rule.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("##") else { return text }
+        let parts = trimmed.dropFirst(2).components(separatedBy: "##")
+        guard let pattern = parts.first, !pattern.isEmpty,
+              let regex = try? NSRegularExpression(pattern: pattern, options: []) else {
+            return text
+        }
+        let replacement = parts.count > 1 ? parts[1] : ""
+        let range = NSRange(text.startIndex..., in: text)
+        return regex.stringByReplacingMatches(in: text, range: range, withTemplate: replacement)
     }
 
     private func evaluateOptional(

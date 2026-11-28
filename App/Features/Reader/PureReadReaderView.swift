@@ -2766,7 +2766,13 @@ struct PureReadReaderView: View {
             } else if activeBook.isLocal {
                 rawText = await container.localBookStore.loadChapterContent(bookUrl: activeBook.bookUrl, chapterIndex: index) ?? ""
             } else if let source = container.sources.first(where: { $0.bookSourceUrl == activeBook.origin }) {
-                let fetched = try await container.sourceService.fetchChapterContent(chapter: chapter, book: activeBook, source: source)
+                let nextUrl = chapters.indices.contains(index + 1) ? chapters[index + 1].url : nil
+                let fetched = try await container.sourceService.fetchChapterContent(
+                    chapter: chapter,
+                    book: activeBook,
+                    source: source,
+                    nextChapterUrl: nextUrl
+                )
                 try? await container.chapterCacheStore.saveTemporaryCache(bookUrl: activeBook.bookUrl, chapterIndex: index, content: fetched)
                 rawText = fetched
             } else {

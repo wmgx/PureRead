@@ -5,6 +5,8 @@ import XCTest
 @testable import PureReadLibrary
 @testable import PureReadLocalBook
 @testable import PureReadModels
+@testable import PureReadNetwork
+@testable import PureReadRuleEngine
 @testable import PureReadStorage
 @testable import PureReadSync
 
@@ -396,7 +398,7 @@ final class PureReadSyncTests: XCTestCase {
         XCTAssertEqual(loaded.reduce(0) { $0 + $1.durationSeconds }, 7200)
     }
 
-    func testOptionalExternalBackupZIPFromEnv() throws {
+    func testOptionalExternalBackupZIPFromEnv() async throws {
         guard let zipPath = ProcessInfo.processInfo.environment["PUREREAD_VERIFY_BACKUP_ZIP"],
               !zipPath.isEmpty else {
             return
@@ -407,9 +409,30 @@ final class PureReadSyncTests: XCTestCase {
         XCTAssertGreaterThan(payload.books.count, 0)
         XCTAssertGreaterThan(payload.sources.count, 0)
         XCTAssertGreaterThan(payload.replaceRules.count, 0)
-        print("REAL_BACKUP_VERIFY books=\(payload.books.count) sources=\(payload.sources.count) rules=\(payload.replaceRules.count) uniqueRuleIDs=\(Set(payload.replaceRules.map(\.id)).count) highlights=\(payload.highlights.count) sessions=\(payload.readingSessions.count) totalSec=\(payload.readingSessions.reduce(0) { $0 + $1.durationSeconds }) tts=\(payload.ttsEngines.count) ttsURL=\(payload.ttsEngines.first?.urlTemplate ?? "nil") ttsVoice=\(payload.ttsEngines.first?.voiceID ?? "nil") ttsHasSecret=\(!payload.ttsSecrets.isEmpty) ttsDefault=\(payload.ttsEngines.first?.isDefault ?? false) wikis=\(payload.bookWikis.count) chars=\(payload.bookWikis.reduce(0) { $0 + $1.characters.count }) digests=\(payload.bookWikis.reduce(0) { $0 + $1.digests.count }) fontSize=\(payload.restoredSettings?.fontSize ?? -1) theme=\(payload.restoredSettings?.readerTheme ?? "nil") aiURL=\(payload.restoredSettings?.aiBaseURL ?? "nil") aiModel=\(payload.restoredSettings?.aiModel ?? "nil")")
-        for b in payload.books {
-            print("  BOOK: \(b.name) | status=\(b.status.rawValue) | ch=\(b.currentChapterIndex)/\(b.totalChapters) | lastRead=\(b.lastReadAt != nil) | origin=\(b.origin)")
+        print("REAL_BACKUP_VERIFY books=\(payload.books.count) sources=\(payload.sources.count) rules=\(payload.replaceRules.count)")
+
+        if ProcessInfo.processInfo.environment["PUREREAD_LIVE_FETCH"] == "1" {
+            let net = PureReadNetworkStack()
+            let service = PureReadBookSourceService(transport: net.pipeline)
+            for b in payload.books {
+                guard let src = payload.sources.first(where: { $0.bookSourceUrl == b.origin }) else {
+                    XCTFail("未匹配到书源：\(b.name) -> \(b.origin)")
+                    continue
+                }
+                let chapters = try await service.fetchChapters(book: b, source: src)
+                print("  LIVE_TOC \(b.name) [\(src.bookSourceName)]: count=\(chapters.count) first=\(chapters.first?.title ?? "nil")")
+                XCTAssertGreaterThan(chapters.count, 100, "\(b.name) 目录章节数异常")
+                let targetIdx = min(max(0, b.currentChapterIndex), chapters.count - 1)
+                let body = try await service.fetchChapterContent(
+                    chapter: chapters[targetIdx],
+                    book: b,
+                    source: src,
+                    replaceRules: payload.replaceRules
+                )
+                print("  LIVE_BODY \(b.name) ch[\(targetIdx)]=\(chapters[targetIdx].title) len=\(body.count) preview=\(body.prefix(80).replacingOccurrences(of: "\n", with: " "))")
+                XCTAssertGreaterThan(body.count, 200, "\(b.name) 正文过短或拉取失败")
+                XCTAssertFalse(body.contains("<br"), "正文残留原始 HTML 标签")
+            }
         }
     }
 }

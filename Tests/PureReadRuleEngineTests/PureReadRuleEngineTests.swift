@@ -211,6 +211,54 @@ final class PureReadRuleEngineTests: XCTestCase {
         XCTAssertEqual(decoded[0].ruleSearch?.bookList, ".item")
     }
 
+    func testStandardBookSourceSyntaxCompatibilityAndNestedDOMDeduplication() async throws {
+        let engine = PureReadRuleEngine()
+
+        // 1. `!0:1:2` 下标排除（模拟真实书源跳过最新章节占位项）
+        let tocHTML = """
+        <div id="list"><dl>
+          <dd><a href="/new1">最新1</a></dd>
+          <dd><a href="/new2">最新2</a></dd>
+          <dd><a href="/ch1">第一章 风起</a></dd>
+          <dd><a href="/ch2">第二章 沛县</a></dd>
+        </dl></div>
+        """
+        let ddItems = try await engine.evaluateList(rule: "id.list@tag.dl@tag.dd!0:1", input: tocHTML)
+        XCTAssertEqual(ddItems.count, 2)
+        let firstTitle = try await engine.evaluateString(rule: "tag.a@text", input: ddItems[0])
+        let firstHref = try await engine.evaluateString(rule: "tag.a@href", input: ddItems[0])
+        XCTAssertEqual(firstTitle, "第一章 风起")
+        XCTAssertEqual(firstHref, "/ch1")
+
+        // 2. 多层嵌套 div 的 `id.all-chapter@div@a` 不得产生重复章节，且裸属性 `text`/`href` 可直接提取
+        let nestedHTML = """
+        <div id="all-chapter">
+          <div class="outer"><div class="inner">
+            <a href="/c1">正文卷 第一章</a>
+            <a href="/c2">第二章</a>
+          </div></div>
+        </div>
+        """
+        let links = try await engine.evaluateList(rule: "id.all-chapter@div@a", input: nestedHTML)
+        XCTAssertEqual(links.count, 2)
+        let bareText = try await engine.evaluateString(rule: "text##正文卷\\s*", input: links[0])
+        let bareHref = try await engine.evaluateString(rule: "href", input: links[0])
+        XCTAssertEqual(bareText, "第一章")
+        XCTAssertEqual(bareHref, "/c1")
+
+        // 3. 普通选择器带下标 `a.1`、方括号切片 `[0:1]`、`<tr>` 表格片段与 HTML 清洗
+        let infoHTML = "<div class='media-body'><a href='/x'>书名</a><a href='/author'>历史系之狼</a></div>"
+        let author = try await engine.evaluateString(rule: ".media-body@a.1@text", input: infoHTML)
+        XCTAssertEqual(author, "历史系之狼")
+
+        let trFragment = "<tr><td>书名A</td><td>作者A</td></tr>"
+        let tdAuthor = try await engine.evaluateString(rule: "tag.td.1@text", input: trFragment)
+        XCTAssertEqual(tdAuthor, "作者A")
+
+        let cleaned = PureReadBookSourceService.cleanHTMLContentIfNeeded("<p>第一段&nbsp;测试</p><script>bad()</script><br/>第二段&quot;引文&quot;")
+        XCTAssertEqual(cleaned, "第一段 测试\n第二段\"引文\"")
+    }
+
     /// 端到端真实书源联调测试（仅在 `PUREREAD_LIVE_TEST=1` 时执行）。
     func testLiveRealBookSourceSearchDetailTocAndContent() async throws {
         guard ProcessInfo.processInfo.environment["PUREREAD_LIVE_TEST"] == "1" else {

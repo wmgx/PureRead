@@ -25,7 +25,9 @@ public final class PureReadRuleEngine: Sendable {
         input: String,
         context: PureReadJSContext = .init()
     ) async throws -> [String] {
-        let plan = planCache.compile(rawRule)
+        // 先处理 `@get:{key}` 变量替换与简单 `{{...}}` 内联模板
+        let resolvedRule = expandInlineVariables(in: rawRule, context: context)
+        let plan = planCache.compile(resolvedRule)
         guard !plan.branches.isEmpty else { return [] }
 
         var branchOutputs: [[String]] = []
@@ -81,6 +83,26 @@ public final class PureReadRuleEngine: Sendable {
         return items.joined(separator: separator).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private func expandInlineVariables(in rule: String, context: PureReadJSContext) -> String {
+        guard rule.contains("@get:{") || rule.contains("@GET:{") else { return rule }
+        guard let regex = try? NSRegularExpression(pattern: #"(?i)@get:\{([^}]+)\}"#) else { return rule }
+        var out = rule
+        let matches = regex.matches(in: out, range: NSRange(out.startIndex..., in: out)).reversed()
+        for m in matches {
+            guard let fullRange = Range(m.range, in: out),
+                  let keyRange = Range(m.range(at: 1), in: out) else { continue }
+            let key = String(out[keyRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let value: String
+            switch key {
+            case "bookName": value = context.book?.name ?? context.variables[key] ?? ""
+            case "title": value = context.chapter?.title ?? context.variables[key] ?? ""
+            default: value = context.variables[key] ?? ""
+            }
+            out.replaceSubrange(fullRange, with: value)
+        }
+        return out
+    }
+
     private func evaluateBranch(
         _ branch: PureReadRuleBranch,
         input: String,
@@ -88,21 +110,34 @@ public final class PureReadRuleEngine: Sendable {
     ) async throws -> [String] {
         var current: [String] = [input]
         var mutableContext = context
+        var stepIdx = 0
 
-        for step in branch.steps {
-            switch step {
-            case .cssSelector(let selector, let attribute, let index):
+        while stepIdx < branch.steps.count {
+            // 连续的 CSS 选择器链直接在内存中按 DOM Element 流转并按节点身份去重，
+            // 彻底消除嵌套容器（如 `id.all-chapter@div@a`）导致的重复章节与反复序列化开销。
+            if case .cssSelector = branch.steps[stepIdx] {
+                var cssRun: [(selector: String, attribute: String?, indexFilter: PureReadIndexFilter?)] = []
+                while stepIdx < branch.steps.count,
+                      case .cssSelector(let sel, let attr, let filter) = branch.steps[stepIdx] {
+                    cssRun.append((sel, attr, filter))
+                    stepIdx += 1
+                }
                 var next: [String] = []
                 for fragment in current {
-                    let matched = try Self.evalCSS(
-                        html: fragment,
-                        selector: selector,
-                        attribute: attribute,
-                        index: index
-                    )
+                    let matched = try Self.evalCSSChain(html: fragment, chain: cssRun)
                     next.append(contentsOf: matched)
                 }
                 current = next
+                if current.isEmpty { break }
+                continue
+            }
+
+            let step = branch.steps[stepIdx]
+            stepIdx += 1
+
+            switch step {
+            case .cssSelector:
+                break
 
             case .xpath(let expression):
                 var next: [String] = []
@@ -133,17 +168,17 @@ public final class PureReadRuleEngine: Sendable {
                 current = next
 
             case .regexReplace(let pattern, let replacement, let firstOnly):
-                let regex = try NSRegularExpression(pattern: pattern, options: [])
-                current = current.map { fragment in
-                    let nsRange = NSRange(fragment.startIndex..., in: fragment)
-                    if firstOnly, let match = regex.firstMatch(in: fragment, range: nsRange),
-                       let range = Range(match.range, in: fragment) {
-                        let replaced = regex.replacementString(for: match, in: fragment, offset: 0, template: replacement)
-                        var copy = fragment
-                        copy.replaceSubrange(range, with: replaced)
-                        return copy
+                if let regex = try? NSRegularExpression(pattern: pattern, options: []) {
+                    current = current.map { fragment in
+                        let nsRange = NSRange(fragment.startIndex..., in: fragment)
+                        if firstOnly {
+                            guard let match = regex.firstMatch(in: fragment, range: nsRange) else { return "" }
+                            return regex.replacementString(for: match, in: fragment, offset: 0, template: replacement)
+                        }
+                        return regex.stringByReplacingMatches(in: fragment, range: nsRange, withTemplate: replacement)
                     }
-                    return regex.stringByReplacingMatches(in: fragment, range: nsRange, withTemplate: replacement)
+                } else {
+                    current = current.map { $0.replacingOccurrences(of: pattern, with: replacement) }
                 }
 
             case .javascript(let script):
@@ -163,30 +198,106 @@ public final class PureReadRuleEngine: Sendable {
             }
             if current.isEmpty { break }
         }
-        return current
+        return branch.reverseOutput ? Array(current.reversed()) : current
     }
 
-    private static func evalCSS(
-        html: String,
-        selector: String,
-        attribute: String?,
-        index: Int?
-    ) throws -> [String] {
-        let doc = try SwiftSoup.parse(html)
-        let elements = try doc.select(selector).array()
-        guard !elements.isEmpty else { return [] }
+    private static func parseHTMLFragmentPreservingTableTags(_ html: String) throws -> [Element] {
+        let trimmed = html.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        let lower = trimmed.lowercased()
 
-        let chosen: [Element]
-        if let index {
-            let resolved = index < 0 ? elements.count + index : index
-            guard resolved >= 0, resolved < elements.count else { return [] }
-            chosen = [elements[resolved]]
-        } else {
-            chosen = elements
+        // 独立 `<tr>`/`<td>`/`<option>` 片段直接送入 body 会被 HTML5 解析器丢弃，需先包上合法父容器
+        if lower.hasPrefix("<tr") {
+            let doc = try SwiftSoup.parseBodyFragment("<table><tbody>\(trimmed)</tbody></table>")
+            return try doc.select("tbody > tr").array()
+        }
+        if lower.hasPrefix("<td") || lower.hasPrefix("<th") {
+            let doc = try SwiftSoup.parseBodyFragment("<table><tbody><tr>\(trimmed)</tr></tbody></table>")
+            return try doc.select("tr > td, tr > th").array()
+        }
+        if lower.hasPrefix("<option") || lower.hasPrefix("<optgroup") {
+            let doc = try SwiftSoup.parseBodyFragment("<select>\(trimmed)</select>")
+            return try doc.select("select > *").array()
         }
 
-        return try chosen.compactMap { element in
-            guard let attribute else {
+        let doc = lower.hasPrefix("<!doctype") || lower.hasPrefix("<html")
+            ? try SwiftSoup.parse(trimmed)
+            : try SwiftSoup.parseBodyFragment(trimmed)
+        if let body = doc.body() {
+            let kids = body.children().array()
+            return kids.isEmpty ? [body] : kids
+        }
+        return [doc]
+    }
+
+    private static func evalCSSChain(
+        html: String,
+        chain: [(selector: String, attribute: String?, indexFilter: PureReadIndexFilter?)]
+    ) throws -> [String] {
+        var nodes = try parseHTMLFragmentPreservingTableTags(html)
+        guard !nodes.isEmpty else { return [] }
+
+        // 合并连续无下标过滤的普通 CSS 步骤为单次后代选择器（如 `#all-chapter` + `div` + `a` -> `#all-chapter div a`），大幅提速目录解析
+        var compacted: [(selector: String, attribute: String?, indexFilter: PureReadIndexFilter?)] = []
+        for step in chain {
+            if let last = compacted.last,
+               last.indexFilter == nil,
+               !last.selector.isEmpty,
+               !step.selector.isEmpty,
+               last.selector != ":scope > *",
+               step.selector != ":scope > *",
+               !last.selector.contains(","),
+               !step.selector.contains(",") {
+                compacted[compacted.count - 1] = (
+                    selector: "\(last.selector) \(step.selector)",
+                    attribute: step.attribute,
+                    indexFilter: step.indexFilter
+                )
+            } else {
+                compacted.append(step)
+            }
+        }
+
+        var finalAttribute: String? = nil
+        for (idx, step) in compacted.enumerated() {
+            let isLast = idx == compacted.count - 1
+            if isLast { finalAttribute = step.attribute }
+
+            var nextNodes: [Element] = []
+            var seen = Set<ObjectIdentifier>()
+
+            if step.selector.isEmpty {
+                let filtered = step.indexFilter?.apply(to: nodes) ?? nodes
+                nextNodes = filtered
+            } else if step.selector == ":scope > *" {
+                for parent in nodes {
+                    let kids = parent.children().array()
+                    let chosen = step.indexFilter?.apply(to: kids) ?? kids
+                    for el in chosen where seen.insert(ObjectIdentifier(el)).inserted {
+                        nextNodes.append(el)
+                    }
+                }
+            } else {
+                for parent in nodes {
+                    let matched: [Element]
+                    do {
+                        matched = try parent.select(step.selector).array()
+                    } catch {
+                        matched = []
+                    }
+                    let chosen = step.indexFilter?.apply(to: matched) ?? matched
+                    for el in chosen where seen.insert(ObjectIdentifier(el)).inserted {
+                        nextNodes.append(el)
+                    }
+                }
+            }
+
+            nodes = nextNodes
+            if nodes.isEmpty { return [] }
+        }
+
+        return try nodes.compactMap { element in
+            guard let attribute = finalAttribute else {
                 return try element.outerHtml()
             }
             switch attribute.lowercased() {
@@ -195,7 +306,8 @@ public final class PureReadRuleEngine: Sendable {
             case "owntext":
                 return element.ownText()
             case "textnodes":
-                return element.textNodes().map { $0.text().trimmingCharacters(in: .whitespacesAndNewlines) }
+                return element.textNodes()
+                    .map { $0.text().trimmingCharacters(in: .whitespacesAndNewlines) }
                     .filter { !$0.isEmpty }
                     .joined(separator: "\n")
             case "html":
