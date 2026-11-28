@@ -12,12 +12,14 @@ private enum AICompanionSection: String, CaseIterable, Identifiable {
 }
 
 private enum AIRecapScope: String, CaseIterable, Identifiable {
+    case allRead = "全部已读"
     case recent3 = "近 3 章"
     case recent5 = "近 5 章"
     case recent10 = "近 10 章"
     var id: String { rawValue }
-    var chapterCount: Int {
+    var chapterCount: Int? {
         switch self {
+        case .allRead: return nil
         case .recent3: return 3
         case .recent5: return 5
         case .recent10: return 10
@@ -63,9 +65,12 @@ private enum PureReadAICompanionCache {
         }
     }
 
-    static func loadRecap(bookUrl: String) -> (text: String, chapterIndex: Int, updatedAt: Date)? {
-        let k = key(prefix: "recap", bookUrl: bookUrl)
-        guard let dict = UserDefaults.standard.dictionary(forKey: k),
+    static func loadRecap(bookUrl: String, scope: String = "recent") -> (text: String, chapterIndex: Int, updatedAt: Date)? {
+        let k = key(prefix: "recap.\(scope)", bookUrl: bookUrl)
+        let fallbackKey = key(prefix: "recap", bookUrl: bookUrl)
+        let dict = UserDefaults.standard.dictionary(forKey: k)
+            ?? (scope == "recent3" ? UserDefaults.standard.dictionary(forKey: fallbackKey) : nil)
+        guard let dict,
               let text = dict["text"] as? String, !text.isEmpty else {
             return nil
         }
@@ -74,8 +79,8 @@ private enum PureReadAICompanionCache {
         return (text, chIdx, Date(timeIntervalSince1970: ts))
     }
 
-    static func saveRecap(text: String, chapterIndex: Int, bookUrl: String) {
-        let k = key(prefix: "recap", bookUrl: bookUrl)
+    static func saveRecap(text: String, chapterIndex: Int, bookUrl: String, scope: String = "recent") {
+        let k = key(prefix: "recap.\(scope)", bookUrl: bookUrl)
         UserDefaults.standard.set([
             "text": text,
             "chapterIndex": chapterIndex,
@@ -91,42 +96,65 @@ private struct PureReadNativeFlowLayout: Layout {
     var horizontalSpacing: CGFloat = 6
     var verticalSpacing: CGFloat = 6
 
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let maxWidth = proposal.width ?? .greatestFiniteMagnitude
-        var x: CGFloat = 0
-        var y: CGFloat = 0
-        var rowHeight: CGFloat = 0
-        var maxUsedWidth: CGFloat = 0
+    private func computeRows(maxWidth: CGFloat, subviews: Subviews) -> (rows: [[(index: Int, size: CGSize)]], totalHeight: CGFloat, maxRowWidth: CGFloat) {
+        let limit = maxWidth > 1 ? maxWidth : .greatestFiniteMagnitude
+        let itemProposal = ProposedViewSize(width: limit.isFinite ? limit : nil, height: nil)
+        var rows: [[(index: Int, size: CGSize)]] = []
+        var currentRow: [(index: Int, size: CGSize)] = []
+        var currentX: CGFloat = 0
+        var currentRowH: CGFloat = 0
+        var totalH: CGFloat = 0
+        var widest: CGFloat = 0
 
-        for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
-            if x > 0 && x + size.width > maxWidth {
-                x = 0
-                y += rowHeight + verticalSpacing
-                rowHeight = 0
+        for (idx, subview) in subviews.enumerated() {
+            var size = subview.sizeThatFits(itemProposal)
+            if limit.isFinite && size.width > limit {
+                size.width = limit
             }
-            maxUsedWidth = max(maxUsedWidth, x + size.width)
-            x += size.width + horizontalSpacing
-            rowHeight = max(rowHeight, size.height)
+            if !currentRow.isEmpty && currentX + horizontalSpacing + size.width > limit {
+                rows.append(currentRow)
+                totalH += currentRowH + verticalSpacing
+                widest = max(widest, currentX)
+                currentRow = [(idx, size)]
+                currentX = size.width
+                currentRowH = size.height
+            } else {
+                if !currentRow.isEmpty { currentX += horizontalSpacing }
+                currentRow.append((idx, size))
+                currentX += size.width
+                currentRowH = max(currentRowH, size.height)
+            }
         }
-        return CGSize(width: min(maxWidth, maxUsedWidth), height: y + rowHeight)
+        if !currentRow.isEmpty {
+            rows.append(currentRow)
+            totalH += currentRowH
+            widest = max(widest, currentX)
+        }
+        return (rows, totalH, widest)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let proposedW = proposal.width ?? .greatestFiniteMagnitude
+        let computed = computeRows(maxWidth: proposedW, subviews: subviews)
+        let resolvedW = proposedW.isFinite ? proposedW : computed.maxRowWidth
+        return CGSize(width: max(0, resolvedW), height: max(0, computed.totalHeight))
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        var x = bounds.minX
+        let computed = computeRows(maxWidth: bounds.width, subviews: subviews)
         var y = bounds.minY
-        var rowHeight: CGFloat = 0
-
-        for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
-            if x > bounds.minX && x + size.width > bounds.maxX {
-                x = bounds.minX
-                y += rowHeight + verticalSpacing
-                rowHeight = 0
+        for row in computed.rows {
+            let rowH = row.map(\.size.height).max() ?? 0
+            var x = bounds.minX
+            for item in row {
+                let offsetY = y + (rowH - item.size.height) * 0.5
+                subviews[item.index].place(
+                    at: CGPoint(x: x, y: offsetY),
+                    proposal: ProposedViewSize(item.size)
+                )
+                x += item.size.width + horizontalSpacing
             }
-            subview.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
-            x += size.width + horizontalSpacing
-            rowHeight = max(rowHeight, size.height)
+            y += rowH + verticalSpacing
         }
     }
 }
@@ -140,6 +168,7 @@ private struct PureReadFlowWrap<Content: View>: View {
             PureReadNativeFlowLayout(horizontalSpacing: spacing, verticalSpacing: spacing) {
                 content()
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
         } else {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: spacing) {
@@ -195,15 +224,16 @@ struct PureReadAICompanionSheet: View {
     let onJumpToChapter: (Int) -> Void
 
     @State private var activeSection: AICompanionSection = .qa
-    @State private var recapScope: AIRecapScope = .recent3
+    @State private var recapScope: AIRecapScope = .allRead
     @State private var recapText: String = ""
     @State private var recapSyncedChapter: Int? = nil
     @State private var recapUpdatedAt: Date? = nil
     @State private var isGeneratingRecap: Bool = false
     @State private var copiedRecap: Bool = false
     @State private var recapTask: Task<Void, Never>? = nil
+    @State private var showAllDigests: Bool = false
 
-    @State private var characterWindow: AICharacterWindow = .recent5
+    @State private var characterWindow: AICharacterWindow = .allRead
     @State private var characterSort: AICharacterSortOrder = .frequency
     @State private var characterSearch: String = ""
     @State private var allowSpoilerWholeBook: Bool = false
@@ -325,11 +355,7 @@ struct PureReadAICompanionSheet: View {
             .task {
                 wiki = await container.aiService.loadWiki(bookUrl: book.bookUrl)
                 messages = PureReadAICompanionCache.loadMessages(bookUrl: book.bookUrl)
-                if let cachedRecap = PureReadAICompanionCache.loadRecap(bookUrl: book.bookUrl) {
-                    recapText = cachedRecap.text
-                    recapSyncedChapter = cachedRecap.chapterIndex
-                    recapUpdatedAt = cachedRecap.updatedAt
-                }
+                loadRecapForCurrentScope()
                 if let initialExcerpt, !initialExcerpt.isEmpty {
                     activeSection = .qa
                     activeExcerpt = initialExcerpt
@@ -337,7 +363,20 @@ struct PureReadAICompanionSheet: View {
             }
             .onChange(of: container.aiWikiRevision) { _ in
                 Task {
-                    wiki = await container.aiService.loadWiki(bookUrl: book.bookUrl)
+                    let latest = await container.aiService.loadWiki(bookUrl: book.bookUrl)
+                    await MainActor.run {
+                        wiki = latest
+                        if recapScope == .allRead && !isGeneratingRecap && !latest.overallRecap.isEmpty {
+                            recapText = latest.overallRecap
+                            recapSyncedChapter = latest.overallRecapChapterIndex
+                            recapUpdatedAt = latest.overallRecapUpdatedAt ?? latest.updatedAt
+                        }
+                    }
+                }
+            }
+            .onChange(of: recapScope) { _ in
+                if !isGeneratingRecap {
+                    loadRecapForCurrentScope()
                 }
             }
             .onChange(of: messages) { newList in
@@ -395,13 +434,9 @@ struct PureReadAICompanionSheet: View {
             } else {
                 Menu {
                     Button {
-                        if activeSection == .recap {
-                            generateRecap()
-                        } else {
-                            startWindowCharacterAnalysis()
-                        }
+                        startWindowCharacterAnalysis()
                     } label: {
-                        Label(activeSection == .recap ? "立即更新前情提要" : "立即同步人物图鉴", systemImage: "arrow.triangle.2.circlepath")
+                        Label("同步回顾与图鉴", systemImage: "arrow.triangle.2.circlepath")
                     }
                     Section("分析范围") {
                         ForEach(AICharacterWindow.allCases) { w in
@@ -698,13 +733,76 @@ struct PureReadAICompanionSheet: View {
         }
     }
 
-    // MARK: - Tab 2: 回顾（前情提要主卡 + 阶段时间线 + 后台断点分析）
+    // MARK: - Tab 2: 回顾（与图鉴共享同步生成 · 全部已读总览 + 近期聚焦 + 全部阶段时间线）
+
+    private var readDigests: [PureReadChapterDigest] {
+        wiki.digests
+            .filter { $0.chapterIndex <= chapterIndex }
+            .sorted { $0.chapterIndex > $1.chapterIndex }
+    }
+
+    private var unanalyzedReadChapterCount: Int {
+        let analyzed = Set(wiki.analyzedChapterIndices)
+        return chapters.filter { !$0.isVolume && $0.index <= chapterIndex && !analyzed.contains($0.index) }.count
+    }
+
+    @ViewBuilder
+    private var sharedAnalysisProgressCard: some View {
+        if let snap = jobSnapshot, snap.state == .running || snap.state == .paused || snap.state == .failed {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    if snap.state == .running {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: snap.state == .failed ? "exclamationmark.triangle.fill" : "pause.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(snap.state == .failed ? .orange : ReadingTheme.secondaryInk)
+                    }
+                    Text(snap.currentBatchTitle.isEmpty ? jobStateLabel(snap.state) : snap.currentBatchTitle)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(ReadingTheme.ink)
+                        .lineLimit(1)
+                    Spacer()
+                    Text("\(snap.completedChapters)/\(snap.totalTargetChapters) 章")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(ReadingTheme.secondaryInk)
+                }
+                ProgressView(value: snap.progress)
+                    .tint(ReadingTheme.accent)
+                HStack(spacing: 10) {
+                    if snap.state == .running {
+                        Button("暂停") {
+                            Task { await container.aiJobManager.pause(bookUrl: book.bookUrl) }
+                        }
+                        .font(.caption.weight(.medium))
+                        .readingSecondaryButtonStyle()
+                    } else {
+                        Button("继续同步") {
+                            startBackgroundAnalysis(includeUnread: allowSpoilerWholeBook)
+                        }
+                        .font(.caption.weight(.medium))
+                        .readingProminentButtonStyle()
+                    }
+                    if let err = snap.lastError, snap.state == .failed {
+                        Text(err)
+                            .font(.caption2)
+                            .foregroundStyle(.red)
+                            .lineLimit(1)
+                    }
+                }
+            }
+            .padding(12)
+            .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+        }
+    }
 
     private var recapView: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
+                sharedAnalysisProgressCard
+
                 // 若已有回顾但落后当前阅读章数，展示进度落后提示条
-                if let synced = recapSyncedChapter, synced < chapterIndex, !recapText.isEmpty {
+                if let synced = recapSyncedChapter, synced < chapterIndex, !recapText.isEmpty, jobSnapshot?.state != .running {
                     HStack(spacing: 8) {
                         Image(systemName: "clock.arrow.circlepath")
                             .font(.caption)
@@ -728,9 +826,9 @@ struct PureReadAICompanionSheet: View {
                     .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
 
-                // 回顾范围胶囊 + 生成主按钮
+                // 回顾范围胶囊（含「全部已读」与近期聚焦）+ 生成/同步主按钮
                 VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 8) {
+                    HStack(spacing: 6) {
                         ForEach(AIRecapScope.allCases) { scope in
                             let selected = recapScope == scope
                             Button {
@@ -739,6 +837,8 @@ struct PureReadAICompanionSheet: View {
                                 Text(scope.rawValue)
                                     .font(.caption.weight(selected ? .semibold : .medium))
                                     .foregroundStyle(selected ? ReadingTheme.onAccent : ReadingTheme.ink)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
                                     .frame(maxWidth: .infinity)
                                     .padding(.vertical, 8)
                                     .background(
@@ -754,12 +854,12 @@ struct PureReadAICompanionSheet: View {
                         generateRecap()
                     } label: {
                         HStack(spacing: 6) {
-                            if isGeneratingRecap {
+                            if isGeneratingRecap || (recapScope == .allRead && jobSnapshot?.state == .running) {
                                 ProgressView().tint(ReadingTheme.onAccent)
                             } else {
                                 Image(systemName: "sparkles")
                             }
-                            Text(isGeneratingRecap ? "正在梳理前情提要…" : (recapText.isEmpty ? "生成前情提要" : "更新前情提要"))
+                            Text(recapActionButtonTitle)
                                 .font(.subheadline.weight(.semibold))
                         }
                         .foregroundStyle(ReadingTheme.onAccent)
@@ -768,13 +868,17 @@ struct PureReadAICompanionSheet: View {
                         .background(ReadingTheme.accentFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
                     .buttonStyle(.plain)
-                    .disabled(isGeneratingRecap)
+                    .disabled(isGeneratingRecap || (recapScope == .allRead && jobSnapshot?.state == .running))
 
                     if recapText.isEmpty {
-                        Text("仅回顾已读至第 \(chapterIndex + 1) 章的内容")
-                            .font(.caption2)
-                            .foregroundStyle(ReadingTheme.tertiaryInk)
-                            .frame(maxWidth: .infinity, alignment: .center)
+                        Text(
+                            recapScope == .allRead
+                                ? "将同步整理至第 \(chapterIndex + 1) 章的剧情回顾与人物图鉴"
+                                : "仅回顾已读至第 \(chapterIndex + 1) 章的内容"
+                        )
+                        .font(.caption2)
+                        .foregroundStyle(ReadingTheme.tertiaryInk)
+                        .frame(maxWidth: .infinity, alignment: .center)
                     }
                 }
 
@@ -791,9 +895,14 @@ struct PureReadAICompanionSheet: View {
                 if !recapText.isEmpty {
                     VStack(alignment: .leading, spacing: 12) {
                         HStack(spacing: 6) {
-                            Label("前情提要（\(recapScope.rawValue)）", systemImage: "text.book.closed")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(ReadingTheme.accent)
+                            Label(
+                                recapScope == .allRead
+                                    ? "已读全部回顾（1 ~ \((recapSyncedChapter ?? chapterIndex) + 1) 章）"
+                                    : "前情提要（\(recapScope.rawValue)）",
+                                systemImage: "text.book.closed"
+                            )
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(ReadingTheme.accent)
                             Spacer()
                             if let updatedAt = recapUpdatedAt {
                                 Text(updatedAt, style: .time)
@@ -820,14 +929,28 @@ struct PureReadAICompanionSheet: View {
                     .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
                 }
 
-                // 阶段章节精要时间线
-                if !wiki.digests.isEmpty {
+                // 阶段章节精要时间线（支持查看全部已读章节）
+                if !readDigests.isEmpty {
+                    let visibleDigests = showAllDigests ? readDigests : Array(readDigests.prefix(6))
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("阶段剧情时间线")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(ReadingTheme.secondaryInk)
+                        HStack {
+                            Text("章节脉络（共 \(readDigests.count) 章）")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(ReadingTheme.secondaryInk)
+                            Spacer()
+                            if readDigests.count > 6 {
+                                Button(showAllDigests ? "收起" : "查看全部") {
+                                    withAnimation(.easeInOut(duration: 0.2)) {
+                                        showAllDigests.toggle()
+                                    }
+                                }
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(ReadingTheme.accent)
+                                .buttonStyle(.plain)
+                            }
+                        }
 
-                        ForEach(wiki.digests.suffix(6).reversed()) { digest in
+                        ForEach(visibleDigests) { digest in
                             Button {
                                 dismiss()
                                 onJumpToChapter(digest.chapterIndex)
@@ -865,7 +988,7 @@ struct PureReadAICompanionSheet: View {
                     }
                 }
 
-                // 后台断点分析折叠区
+                // 后台共享分析折叠区（同步生成回顾与图鉴）
                 VStack(alignment: .leading, spacing: 10) {
                     Button {
                         withAnimation(.easeInOut(duration: 0.2)) {
@@ -1034,7 +1157,9 @@ struct PureReadAICompanionSheet: View {
                     }
                 }
 
-                // 二级统计行 + 快速后台同步
+                sharedAnalysisProgressCard
+
+                // 二级统计行 + 共享同步回顾与图鉴
                 HStack(spacing: 8) {
                     Text("人物 \(wiki.characters.count)")
                         .font(.caption.weight(.semibold))
@@ -1048,7 +1173,7 @@ struct PureReadAICompanionSheet: View {
                     Button {
                         startWindowCharacterAnalysis()
                     } label: {
-                        Label("更新\(characterWindow.rawValue)", systemImage: "sparkles")
+                        Label("同步回顾与图鉴", systemImage: "sparkles")
                             .font(.caption.weight(.medium))
                             .foregroundStyle(ReadingTheme.accent)
                             .padding(.horizontal, 10)
@@ -1133,10 +1258,11 @@ struct PureReadAICompanionSheet: View {
     }
 
     private func characterDossierRow(_ profile: PureReadCharacterProfile, isTopTier: Bool) -> some View {
-        HStack(alignment: .top, spacing: 11) {
+        let uniqueRelations = profile.deduplicatedRelations
+        return HStack(alignment: .top, spacing: 11) {
             PureReadMonogramAvatar(name: profile.name, size: 38)
 
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 5) {
                     Text(profile.name)
                         .font(.subheadline.weight(.semibold))
@@ -1179,40 +1305,51 @@ struct PureReadAICompanionSheet: View {
                     Text(profile.summary)
                         .font(.caption)
                         .foregroundStyle(ReadingTheme.secondaryInk)
+                        .lineSpacing(2.5)
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
                 }
 
-                // 卡片底部精致关系胶囊速览（最多展示 3 条）
-                if !profile.relations.isEmpty {
+                // 卡片底部去重关系胶囊速览（最多展示 3 条 + 剩余数，流式折行严格撑开卡片高度，绝不溢出底边）
+                if !uniqueRelations.isEmpty {
                     PureReadFlowWrap(spacing: 5) {
-                        ForEach(Array(profile.relations.prefix(3))) { rel in
+                        ForEach(Array(uniqueRelations.prefix(3))) { rel in
                             Text("\(rel.targetName) · \(rel.label)")
                                 .font(.system(size: 10.5, weight: .medium))
                                 .foregroundStyle(ReadingTheme.secondaryInk)
+                                .lineLimit(1)
                                 .padding(.horizontal, 7)
-                                .padding(.vertical, 2.5)
+                                .padding(.vertical, 3)
                                 .background(ReadingTheme.canvas.opacity(0.8), in: Capsule())
                                 .overlay {
                                     Capsule().strokeBorder(ReadingTheme.separator.opacity(0.55), lineWidth: 0.5)
                                 }
                         }
-                        if profile.relations.count > 3 {
-                            Text("+\(profile.relations.count - 3)")
-                                .font(.system(size: 10.5, weight: .medium))
+                        if uniqueRelations.count > 3 {
+                            Text("+\(uniqueRelations.count - 3)")
+                                .font(.system(size: 10.5, weight: .medium).monospacedDigit())
                                 .foregroundStyle(ReadingTheme.tertiaryInk)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2.5)
+                                .lineLimit(1)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(ReadingTheme.canvas.opacity(0.45), in: Capsule())
                         }
                     }
+                    .fixedSize(horizontal: false, vertical: true)
                     .padding(.top, 2)
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
+        .padding(.horizontal, 13)
+        .padding(.vertical, 11)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(ReadingTheme.separator.opacity(0.45), lineWidth: 0.5)
+        }
+        .clipped()
     }
 
     // MARK: - Actions
@@ -1232,25 +1369,97 @@ struct PureReadAICompanionSheet: View {
         }
     }
 
+    private var recapActionButtonTitle: String {
+        if isGeneratingRecap {
+            return "正在梳理前情提要…"
+        }
+        if recapScope == .allRead && jobSnapshot?.state == .running {
+            return "正在同步回顾与图鉴…"
+        }
+        return recapText.isEmpty ? "生成前情提要" : "更新前情提要"
+    }
+
+    private func loadRecapForCurrentScope() {
+        if recapScope == .allRead {
+            if !wiki.overallRecap.isEmpty {
+                recapText = wiki.overallRecap
+                recapSyncedChapter = wiki.overallRecapChapterIndex
+                recapUpdatedAt = wiki.overallRecapUpdatedAt ?? wiki.updatedAt
+                return
+            }
+            if let cached = PureReadAICompanionCache.loadRecap(bookUrl: book.bookUrl, scope: AIRecapScope.allRead.rawValue) {
+                recapText = cached.text
+                recapSyncedChapter = cached.chapterIndex
+                recapUpdatedAt = cached.updatedAt
+                return
+            }
+            recapText = ""
+            recapSyncedChapter = nil
+            recapUpdatedAt = nil
+        } else if let cached = PureReadAICompanionCache.loadRecap(bookUrl: book.bookUrl, scope: recapScope.rawValue) {
+            recapText = cached.text
+            recapSyncedChapter = cached.chapterIndex
+            recapUpdatedAt = cached.updatedAt
+        } else {
+            recapText = ""
+            recapSyncedChapter = nil
+            recapUpdatedAt = nil
+        }
+    }
+
     private func generateRecap() {
         recapTask?.cancel()
         errorMessage = nil
+
+        // 「全部已读」与图鉴共享后台管线：若仍有未分析已读章节，直接启动共享同步（一次产出全部章节脉络 + 人物图鉴 + 全部已读总览回顾）
+        if recapScope == .allRead && unanalyzedReadChapterCount > 0 {
+            startBackgroundAnalysis(includeUnread: false)
+            return
+        }
+
         recapText = ""
         isGeneratingRecap = true
 
-        let count = recapScope.chapterCount
-        let startIdx = max(0, chapterIndex - count + 1)
-        let prompt = "请严格基于第 \(startIdx + 1) 章至第 \(chapterIndex + 1) 章（防剧透，不提及后续剧情）生成简明清晰的前情提要，先概括主线，再列出关键事件要点与当前悬念。"
+        let targetScope = recapScope
+        let prompt: String
+        if targetScope == .allRead {
+            prompt = "请严格基于第 1 章至第 \(chapterIndex + 1) 章的全部已读剧情（严禁剧透后续内容）梳理一份结构清晰的全程回顾：先概括故事主线，再按阶段列出 3~5 个关键转折，最后总结当前局势与待解悬念。"
+        } else {
+            let count = targetScope.chapterCount ?? 3
+            let startIdx = max(0, chapterIndex - count + 1)
+            prompt = "请严格基于第 \(startIdx + 1) 章至第 \(chapterIndex + 1) 章（防剧透，不提及后续剧情）生成简明清晰的前情提要，先概括主线，再列出关键事件要点与当前悬念。"
+        }
 
         recapTask = Task {
             do {
                 var snippets: [String] = []
-                for idx in startIdx...chapterIndex {
-                    guard chapters.indices.contains(idx), !chapters[idx].isVolume else { continue }
-                    if let body = await container.loadCachedOrLocalChapterBody(book: book, chapterIndex: idx) {
-                        snippets.append("[\(chapters[idx].title)] \(String(body.prefix(600)))")
+                if targetScope == .allRead {
+                    let allDigests = wiki.digests
+                        .filter { $0.chapterIndex <= chapterIndex }
+                        .sorted { $0.chapterIndex < $1.chapterIndex }
+                    for d in allDigests.suffix(120) {
+                        snippets.append("[第\(d.chapterIndex + 1)章 \(d.chapterTitle)] \(d.summary)")
+                    }
+                    if snippets.isEmpty {
+                        let startIdx = max(0, chapterIndex - 9)
+                        for idx in startIdx...chapterIndex {
+                            guard chapters.indices.contains(idx), !chapters[idx].isVolume else { continue }
+                            if let body = await container.loadCachedOrLocalChapterBody(book: book, chapterIndex: idx) {
+                                snippets.append("[\(chapters[idx].title)] \(String(body.prefix(500)))")
+                            }
+                        }
+                    }
+                } else {
+                    let count = targetScope.chapterCount ?? 3
+                    let startIdx = max(0, chapterIndex - count + 1)
+                    for idx in startIdx...chapterIndex {
+                        guard chapters.indices.contains(idx), !chapters[idx].isVolume else { continue }
+                        if let body = await container.loadCachedOrLocalChapterBody(book: book, chapterIndex: idx) {
+                            snippets.append("[\(chapters[idx].title)] \(String(body.prefix(600)))")
+                        }
                     }
                 }
+
                 let stream = try await container.aiService.streamRequest(
                     bookTitle: book.name,
                     chapterTitle: chapterTitle,
@@ -1264,11 +1473,29 @@ struct PureReadAICompanionSheet: View {
                 for try await chunk in stream {
                     await MainActor.run { self.recapText += chunk }
                 }
+                let finalRecap = await MainActor.run { self.recapText }
+                if targetScope == .allRead && !finalRecap.isEmpty {
+                    var latest = await container.aiService.loadWiki(bookUrl: book.bookUrl)
+                    latest.overallRecap = finalRecap
+                    latest.overallRecapChapterIndex = chapterIndex
+                    latest.overallRecapUpdatedAt = Date()
+                    latest.updatedAt = Date()
+                    await container.aiService.saveWiki(latest)
+                    await MainActor.run {
+                        self.wiki = latest
+                        container.aiWikiRevision += 1
+                    }
+                }
                 await MainActor.run {
                     self.isGeneratingRecap = false
                     self.recapSyncedChapter = chapterIndex
                     self.recapUpdatedAt = Date()
-                    PureReadAICompanionCache.saveRecap(text: self.recapText, chapterIndex: chapterIndex, bookUrl: book.bookUrl)
+                    PureReadAICompanionCache.saveRecap(
+                        text: finalRecap,
+                        chapterIndex: chapterIndex,
+                        bookUrl: book.bookUrl,
+                        scope: targetScope.rawValue
+                    )
                 }
             } catch is CancellationError {
                 await MainActor.run { self.isGeneratingRecap = false }
@@ -1296,7 +1523,7 @@ struct PureReadAICompanionSheet: View {
                 chapters: chapters,
                 targetIndices: target.isEmpty ? [chapterIndex] : target
             )
-            Toast.show("正在后台整理人物，可继续阅读")
+            Toast.show("正在同步回顾与图鉴，可继续阅读")
         }
     }
 
@@ -1739,7 +1966,8 @@ struct PureReadCharacterDetailView: View {
     // 4. 人物关系流式胶囊主卡片（核心亮点：可点击在同导航栈直达任意关联人物，未建档人物也能原地建卡！）
     @ViewBuilder
     private var relationsCapsuleCard: some View {
-        if !character.relations.isEmpty {
+        let uniqueRelations = character.deduplicatedRelations
+        if !uniqueRelations.isEmpty {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
                     Text("人物关系")
@@ -1749,7 +1977,7 @@ struct PureReadCharacterDetailView: View {
                 }
 
                 PureReadFlowWrap(spacing: 6) {
-                    ForEach(character.relations) { rel in
+                    ForEach(uniqueRelations) { rel in
                         let linked = allCharacters.first(where: {
                             $0.name == rel.targetName || $0.aliases.contains(rel.targetName)
                         })

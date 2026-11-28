@@ -43,6 +43,27 @@ public struct PureReadCharacterProfile: Identifiable, Codable, Hashable, Sendabl
         self.appearanceChapterIndices = appearanceChapterIndices
         self.relations = relations
     }
+
+    /// 按关联对象去重后的关系列表（剔除自指与同一对象的重复旧标签，优先保留较新/更具体的关系描述）。
+    public var deduplicatedRelations: [PureReadCharacterRelation] {
+        let selfKey = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        var order: [String] = []
+        var bestByTarget: [String: PureReadCharacterRelation] = [:]
+        for rel in relations {
+            let target = rel.targetName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let label = rel.label.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !target.isEmpty, !label.isEmpty, target != selfKey else { continue }
+            if let existing = bestByTarget[target] {
+                if label.count >= existing.label.count {
+                    bestByTarget[target] = PureReadCharacterRelation(targetName: target, label: label)
+                }
+            } else {
+                order.append(target)
+                bestByTarget[target] = PureReadCharacterRelation(targetName: target, label: label)
+            }
+        }
+        return order.compactMap { bestByTarget[$0] }
+    }
 }
 
 /// 章节精要摘要。
@@ -59,12 +80,15 @@ public struct PureReadChapterDigest: Identifiable, Codable, Hashable, Sendable {
     }
 }
 
-/// 书籍级持久化随读 Wiki（断点续跑 Checkpoint + 人物图谱 + 章节精要）。
+/// 书籍级持久化随读 Wiki（断点续跑 Checkpoint + 人物图谱 + 章节精要 + 共享已读总览回顾）。
 public struct PureReadBookWiki: Codable, Hashable, Sendable {
     public var bookUrl: String
     public var analyzedChapterIndices: [Int]
     public var characters: [PureReadCharacterProfile]
     public var digests: [PureReadChapterDigest]
+    public var overallRecap: String
+    public var overallRecapChapterIndex: Int?
+    public var overallRecapUpdatedAt: Date?
     public var updatedAt: Date
 
     public init(
@@ -72,13 +96,42 @@ public struct PureReadBookWiki: Codable, Hashable, Sendable {
         analyzedChapterIndices: [Int] = [],
         characters: [PureReadCharacterProfile] = [],
         digests: [PureReadChapterDigest] = [],
+        overallRecap: String = "",
+        overallRecapChapterIndex: Int? = nil,
+        overallRecapUpdatedAt: Date? = nil,
         updatedAt: Date = Date()
     ) {
         self.bookUrl = bookUrl
         self.analyzedChapterIndices = analyzedChapterIndices
         self.characters = characters
         self.digests = digests
+        self.overallRecap = overallRecap
+        self.overallRecapChapterIndex = overallRecapChapterIndex
+        self.overallRecapUpdatedAt = overallRecapUpdatedAt
         self.updatedAt = updatedAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case bookUrl
+        case analyzedChapterIndices
+        case characters
+        case digests
+        case overallRecap
+        case overallRecapChapterIndex
+        case overallRecapUpdatedAt
+        case updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.bookUrl = try c.decode(String.self, forKey: .bookUrl)
+        self.analyzedChapterIndices = try c.decodeIfPresent([Int].self, forKey: .analyzedChapterIndices) ?? []
+        self.characters = try c.decodeIfPresent([PureReadCharacterProfile].self, forKey: .characters) ?? []
+        self.digests = try c.decodeIfPresent([PureReadChapterDigest].self, forKey: .digests) ?? []
+        self.overallRecap = try c.decodeIfPresent(String.self, forKey: .overallRecap) ?? ""
+        self.overallRecapChapterIndex = try c.decodeIfPresent(Int.self, forKey: .overallRecapChapterIndex)
+        self.overallRecapUpdatedAt = try c.decodeIfPresent(Date.self, forKey: .overallRecapUpdatedAt)
+        self.updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
     }
 }
 

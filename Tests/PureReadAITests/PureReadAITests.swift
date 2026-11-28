@@ -153,5 +153,32 @@ final class PureReadAITests: XCTestCase {
         XCTAssertEqual(hero.firstSeenChapterIndex, 0)
         XCTAssertEqual(hero.appearanceChapterIndices, [0, 2])
         XCTAssertEqual(hero.relations.count, 2)
+
+        // 验证同关联对象关系去重（避免出现「沈墨 · 同行好友」「沈墨 · 挚友合伙」重复堆叠）与老版本 Wiki 向后兼容解码
+        let dupBatchJSON = """
+        {
+          "digests": [],
+          "characters": [
+            {
+              "name": "林远",
+              "relations": [
+                {"targetName": "沈墨", "label": "挚友与搭档"},
+                {"targetName": "林远", "label": "自己"}
+              ]
+            }
+          ]
+        }
+        """
+        let p3 = PureReadAIJobManager.parseExtractionJSON(dupBatchJSON, chapterIndices: [3])
+        wiki = PureReadAIJobManager.merge(wiki: wiki, with: p3)
+        let mergedHero = try! XCTUnwrap(wiki.characters.first)
+        XCTAssertEqual(mergedHero.relations.count, 2)
+        XCTAssertEqual(mergedHero.relations.first(where: { $0.targetName == "沈墨" })?.label, "挚友与搭档")
+
+        let legacyWikiJSON = #"{"bookUrl":"book://legacy","analyzedChapterIndices":[0],"characters":[],"digests":[],"updatedAt":0}"#
+        let decodedLegacy = try! JSONDecoder().decode(PureReadBookWiki.self, from: Data(legacyWikiJSON.utf8))
+        XCTAssertEqual(decodedLegacy.bookUrl, "book://legacy")
+        XCTAssertEqual(decodedLegacy.overallRecap, "")
+        XCTAssertNil(decodedLegacy.overallRecapChapterIndex)
     }
 }

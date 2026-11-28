@@ -12,6 +12,7 @@ public actor PureReadAIJobManager {
     private struct JobEntry {
         var snapshot: PureReadAIAnalysisJobSnapshot
         var targetIndices: [Int]
+        var maxTargetChapterIndex: Int
         var loader: ChapterTextLoader
         var task: Task<Void, Never>?
         var isPaused: Bool = false
@@ -59,20 +60,29 @@ public actor PureReadAIJobManager {
         let alreadyDone = Set(existingWiki.analyzedChapterIndices)
         let pending = chapterIndices.filter { !alreadyDone.contains($0) }.sorted()
         let doneCount = chapterIndices.count - pending.count
+        let maxTarget = chapterIndices.max() ?? (existingWiki.analyzedChapterIndices.max() ?? 0)
+        let needsRecapSynthesis = !existingWiki.digests.isEmpty && (
+            existingWiki.overallRecap.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || (existingWiki.overallRecapChapterIndex ?? -1) < maxTarget
+        )
+        let shouldRunWorker = !pending.isEmpty || needsRecapSynthesis
 
         let initialSnap = PureReadAIAnalysisJobSnapshot(
             bookUrl: bookUrl,
             bookTitle: bookTitle,
-            state: pending.isEmpty ? .completed : .running,
+            state: shouldRunWorker ? .running : .completed,
             totalTargetChapters: chapterIndices.count,
             completedChapters: doneCount,
-            currentBatchTitle: pending.isEmpty ? "已全部分析完成" : "准备后台分批提取…",
+            currentBatchTitle: !pending.isEmpty
+                ? "正在同步回顾与图鉴…"
+                : (needsRecapSynthesis ? "正在汇总已读前情回顾…" : "回顾与图鉴已同步"),
             lastError: nil
         )
 
         var entry = JobEntry(
             snapshot: initialSnap,
             targetIndices: pending,
+            maxTargetChapterIndex: maxTarget,
             loader: loader,
             task: nil,
             isPaused: false
@@ -80,7 +90,7 @@ public actor PureReadAIJobManager {
         jobs[bookUrl] = entry
         emitSnapshot(initialSnap)
 
-        if !pending.isEmpty {
+        if shouldRunWorker {
             let worker: Task<Void, Never> = Task.detached(priority: .utility) { [weak self] in
                 guard let self else { return }
                 await self.runJobLoop(bookUrl: bookUrl)
@@ -117,18 +127,25 @@ public actor PureReadAIJobManager {
         while !Task.isCancelled {
             guard var entry = jobs[bookUrl], !entry.isPaused else { return }
             guard !entry.targetIndices.isEmpty else {
-                entry.task = nil
-                entry.snapshot.state = .completed
-                entry.snapshot.currentBatchTitle = "分析完成"
-                jobs[bookUrl] = entry
-                emitSnapshot(entry.snapshot)
+                // 所有章节提取完毕后，在同一共享管线中同步更新「全部已读」总览回顾，让回顾与图鉴一步到位
+                await synthesizeOverallRecapIfNeeded(
+                    bookUrl: bookUrl,
+                    bookTitle: entry.snapshot.bookTitle,
+                    upToChapterIndex: entry.maxTargetChapterIndex
+                )
+                guard var doneEntry = jobs[bookUrl], !doneEntry.isPaused else { return }
+                doneEntry.task = nil
+                doneEntry.snapshot.state = .completed
+                doneEntry.snapshot.currentBatchTitle = "回顾与图鉴已同步"
+                jobs[bookUrl] = doneEntry
+                emitSnapshot(doneEntry.snapshot)
                 return
             }
 
             let batch = Array(entry.targetIndices.prefix(batchSize))
             let loader = entry.loader
             let bookTitle = entry.snapshot.bookTitle
-            entry.snapshot.currentBatchTitle = "正在后台分析第 \(batch.first! + 1)~\(batch.last! + 1) 章…"
+            entry.snapshot.currentBatchTitle = "正在分析第 \(batch.first! + 1)~\(batch.last! + 1) 章…"
             jobs[bookUrl] = entry
             emitSnapshot(entry.snapshot)
 
@@ -205,6 +222,69 @@ public actor PureReadAIJobManager {
         entry.snapshot.completedChapters = min(entry.snapshot.totalTargetChapters, entry.snapshot.completedChapters + indices.count)
         jobs[bookUrl] = entry
         emitSnapshot(entry.snapshot)
+    }
+
+    private func synthesizeOverallRecapIfNeeded(
+        bookUrl: String,
+        bookTitle: String,
+        upToChapterIndex: Int
+    ) async {
+        var wiki = await aiService.loadWiki(bookUrl: bookUrl)
+        let scopedDigests = wiki.digests
+            .filter { $0.chapterIndex <= upToChapterIndex }
+            .sorted { $0.chapterIndex < $1.chapterIndex }
+        guard !scopedDigests.isEmpty else { return }
+        let maxCovered = scopedDigests.last?.chapterIndex ?? upToChapterIndex
+        let alreadyUpToDate = !wiki.overallRecap.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && (wiki.overallRecapChapterIndex ?? -1) >= maxCovered
+        if alreadyUpToDate { return }
+
+        if var entry = jobs[bookUrl] {
+            entry.snapshot.currentBatchTitle = "正在汇总全部已读回顾（1~\(maxCovered + 1) 章）…"
+            jobs[bookUrl] = entry
+            emitSnapshot(entry.snapshot)
+        }
+
+        let digestLines = scopedDigests.suffix(120).map { d in
+            "第 \(d.chapterIndex + 1) 章《\(d.chapterTitle)》：\(d.summary)"
+        }.joined(separator: "\n")
+        let charHints = wiki.characters.prefix(12).map { c in
+            let role = !c.faction.isEmpty ? c.faction : c.roleTitle
+            return role.isEmpty ? c.name : "\(c.name)（\(role)）"
+        }.joined(separator: "、")
+        let userPrompt = """
+        书籍：《\(bookTitle)》
+        当前阅读进度：第 1 章 至 第 \(maxCovered + 1) 章（共 \(scopedDigests.count) 章已整理摘要）
+        主要出场人物：\(charHints.isEmpty ? "见各章摘要" : charHints)
+
+        分章剧情脉络：
+        \(digestLines)
+
+        请基于以上全部已读章节摘要，整理一份清晰流畅的「已读全部回顾」：
+        1. 用 1 段话概述截至目前的故事主线；
+        2. 按阶段梳理 3~5 个关键剧情转折；
+        3. 简述当前局势与待解悬念。
+        严禁提及第 \(maxCovered + 1) 章之后的任何情节。
+        """
+
+        do {
+            let recap = try await aiService.sendRawMessages(
+                system: "你是严谨的中文阅读伴读助手，擅长基于已读章节摘要汇总条理清晰、无剧透的全程前情回顾。直接输出正文，不要寒暄。",
+                user: userPrompt,
+                taskKind: "全书已读回顾汇总",
+                useFastModel: false
+            ).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !recap.isEmpty else { return }
+            wiki = await aiService.loadWiki(bookUrl: bookUrl)
+            wiki.overallRecap = recap
+            wiki.overallRecapChapterIndex = maxCovered
+            wiki.overallRecapUpdatedAt = Date()
+            wiki.updatedAt = Date()
+            await aiService.saveWiki(wiki)
+            emitWiki(wiki)
+        } catch {
+            // 总览汇总失败不影响已保存的人物图鉴与分章摘要，用户可在回顾页重试
+        }
     }
 
     // MARK: - 结构化抽取与增量合并（支持单元测试）
@@ -304,7 +384,7 @@ public actor PureReadAIJobManager {
         for d in batch.digests { digestMap[d.chapterIndex] = d }
         result.digests = digestMap.values.sorted { $0.chapterIndex < $1.chapterIndex }
 
-        // 合并人物档案（按名字去重，累加出场章节与关系边）
+        // 合并人物档案（按名字去重，累加出场章节，按关联对象去重关系边避免同一人堆叠近似标签）
         var charMap = Dictionary(uniqueKeysWithValues: result.characters.map { ($0.name, $0) })
         for incoming in batch.characters {
             if var existing = charMap[incoming.name] {
@@ -314,12 +394,25 @@ public actor PureReadAIJobManager {
                 if !incoming.summary.isEmpty { existing.summary = incoming.summary }
                 existing.firstSeenChapterIndex = min(existing.firstSeenChapterIndex, incoming.firstSeenChapterIndex)
                 existing.appearanceChapterIndices = Array(Set(existing.appearanceChapterIndices + incoming.appearanceChapterIndices)).sorted()
-                var relSet = Set(existing.relations)
-                incoming.relations.forEach { relSet.insert($0) }
-                existing.relations = Array(relSet).sorted { $0.targetName < $1.targetName }
+                var relByTarget: [String: PureReadCharacterRelation] = [:]
+                for rel in existing.relations {
+                    let target = rel.targetName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let label = rel.label.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !target.isEmpty, !label.isEmpty, target != existing.name else { continue }
+                    relByTarget[target] = PureReadCharacterRelation(targetName: target, label: label)
+                }
+                for rel in incoming.relations {
+                    let target = rel.targetName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let label = rel.label.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !target.isEmpty, !label.isEmpty, target != existing.name else { continue }
+                    relByTarget[target] = PureReadCharacterRelation(targetName: target, label: label)
+                }
+                existing.relations = relByTarget.values.sorted { $0.targetName < $1.targetName }
                 charMap[incoming.name] = existing
             } else {
-                charMap[incoming.name] = incoming
+                var fresh = incoming
+                fresh.relations = fresh.deduplicatedRelations
+                charMap[incoming.name] = fresh
             }
         }
         result.characters = charMap.values.sorted { lhs, rhs in
