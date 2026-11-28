@@ -57,13 +57,6 @@ struct PureReadSettingsView: View {
 
                         PureReadSettingsSection(title: "阅读偏好") {
                             NavigationLink {
-                                PureReadGlobalReadingPreferencesView()
-                            } label: {
-                                PureReadSettingsRow(title: "阅读设置", icon: "textformat.size")
-                            }
-                            .buttonStyle(.plain)
-
-                            NavigationLink {
                                 PureReadTTSSettingsView()
                             } label: {
                                 PureReadSettingsRow(
@@ -773,7 +766,7 @@ private struct PureReadDiagnosticsLogListView: View {
     }
 }
 
-// MARK: - 二级页：阅读记录 / 全局阅读设置 / 高级设置 / 下载管理 / 启动与网络 / 文件管理
+// MARK: - 二级页：阅读记录 / 高级设置 / 下载管理 / 启动与网络 / 文件管理
 
 struct PureReadReadingHistoryView: View {
     enum HistorySort: String, CaseIterable, Identifiable {
@@ -905,83 +898,6 @@ struct PureReadReadingHistoryView: View {
     private func reloadTotal() async {
         let snap = await container.statsStore.snapshot()
         totalMinutes = snap.totalSeconds / 60
-    }
-}
-
-struct PureReadGlobalReadingPreferencesView: View {
-    @AppStorage("pureread.fontSize") private var fontSize: Double = 19
-    @AppStorage("pureread.readerFontName") private var readerFontName: String = ""
-    @AppStorage("pureread.lineSpacing") private var lineSpacing: Double = 10
-    @AppStorage("pureread.paragraphSpacing") private var paragraphSpacing: Double = 12
-    @AppStorage("pureread.horizontalPadding") private var horizontalPadding: Double = 22
-    @AppStorage("pureread.theme") private var themeRaw: String = PureReadTheme.system.rawValue
-    @AppStorage("pureread.pageMode") private var pageModeRaw: String = PureReadPageMode.cover.rawValue
-    @AppStorage("pureread.returnToChapterStart") private var returnToChapterStart: Bool = false
-    @AppStorage("pureread.scheduledNightEnabled") private var scheduledNightEnabled: Bool = false
-    @AppStorage("pureread.scheduledNightStartHour") private var nightStartHour: Int = 22
-    @AppStorage("pureread.scheduledNightEndHour") private var nightEndHour: Int = 7
-    @AppStorage("pureread.restReminderMinutes") private var restReminderMinutes: Int = 0
-
-    var body: some View {
-        Form {
-            Section("排版预览") {
-                VStack(alignment: .leading, spacing: paragraphSpacing) {
-                    Text("\u{3000}\u{3000}山风拂过青石小径，远处松涛阵阵。阅读排版更改会立即应用到所有书籍正文。")
-                        .font(.system(size: fontSize))
-                        .lineSpacing(lineSpacing)
-                }
-                .padding(.vertical, 8)
-            }
-            Section("文字与间距") {
-                Picker("阅读字体", selection: $readerFontName) {
-                    ForEach(PureReadReaderFont.allCases) { f in
-                        Text(f.displayName).tag(f.rawValue)
-                    }
-                }
-                Stepper("字号：\(Int(fontSize)) pt", value: $fontSize, in: 13...32, step: 1)
-                HStack {
-                    Text("行间距")
-                    Slider(value: $lineSpacing, in: 4...24, step: 1).tint(ReadingTheme.accent)
-                    Text("\(Int(lineSpacing))").monospacedDigit().foregroundStyle(.secondary)
-                }
-                HStack {
-                    Text("段间距")
-                    Slider(value: $paragraphSpacing, in: 4...28, step: 2).tint(ReadingTheme.accent)
-                    Text("\(Int(paragraphSpacing))").monospacedDigit().foregroundStyle(.secondary)
-                }
-                HStack {
-                    Text("左右边距")
-                    Slider(value: $horizontalPadding, in: 10...44, step: 2).tint(ReadingTheme.accent)
-                    Text("\(Int(horizontalPadding))").monospacedDigit().foregroundStyle(.secondary)
-                }
-            }
-            Section("主题、翻页与定时护眼") {
-                Picker("阅读主题", selection: $themeRaw) {
-                    ForEach(PureReadTheme.allCases) { item in
-                        Text(item.rawValue).tag(item.rawValue)
-                    }
-                }
-                Picker("翻页方式", selection: $pageModeRaw) {
-                    ForEach(PureReadPageMode.allCases) { mode in
-                        Text(mode.rawValue).tag(mode.rawValue)
-                    }
-                }
-                Toggle("顶部返回章首按钮", isOn: $returnToChapterStart).tint(ReadingTheme.toggleTint)
-                Toggle("定时自动夜间模式", isOn: $scheduledNightEnabled).tint(ReadingTheme.toggleTint)
-                if scheduledNightEnabled {
-                    Stepper("夜间开始时间：\(nightStartHour):00", value: $nightStartHour, in: 18...23)
-                    Stepper("日间恢复时间：\(nightEndHour):00", value: $nightEndHour, in: 4...10)
-                }
-                Picker("护眼休息提醒", selection: $restReminderMinutes) {
-                    Text("关闭").tag(0)
-                    Text("每 30 分钟").tag(30)
-                    Text("每 45 分钟").tag(45)
-                    Text("每 60 分钟").tag(60)
-                }
-            }
-        }
-        .navigationTitle("阅读设置")
-        .navigationBarTitleDisplayMode(.inline)
     }
 }
 

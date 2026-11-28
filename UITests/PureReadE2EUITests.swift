@@ -241,12 +241,12 @@ final class PureReadE2EUITests: XCTestCase {
         XCTAssertTrue(app.navigationBars["书源管理"].waitForExistence(timeout: 5), "书源管理导航栏未正常展示")
         saveScreenshot(named: "06-sources-manager")
 
-        // 2. 切换「我的」并校验完整分组与新增项（阅读记录 / 阅读设置 / 高级设置）
+        // 2. 切换「我的」并校验完整分组（阅读记录 / 朗读设置 / AI / 高级设置）
         let mineTab = app.tabBars.buttons["我的"]
         XCTAssertTrue(mineTab.waitForExistence(timeout: 8), "未找到「我的」标签页")
         mineTab.tap()
 
-        for row in ["阅读记录", "阅读统计", "笔记与摘录", "阅读设置", "AI", "朗读设置", "书源管理", "同步与备份", "高级设置"] {
+        for row in ["阅读记录", "阅读统计", "笔记与摘录", "AI", "朗读设置", "书源管理", "同步与备份", "高级设置"] {
             if !app.staticTexts[row].exists {
                 app.swipeUp()
             }
