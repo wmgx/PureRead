@@ -37,6 +37,7 @@ struct PureReadKnowledgeHubView: View {
     @State private var editingHighlight: ReadingHighlight? = nil
     @State private var jumpBook: PureReadBook? = nil
     @State private var reviewIndex: Int = 0
+    @State private var reviewDragOffset: CGFloat = 0
 
     private var distinctBooks: [String] {
         Array(Set(highlights.map(\.bookName) + bookmarks.map(\.bookName))).sorted()
@@ -387,9 +388,13 @@ struct PureReadKnowledgeHubView: View {
                                         .foregroundStyle(ReadingTheme.secondaryInk)
                                 }
                             }
-                            .padding(14)
-                            .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                            .contextMenu {
+                                .padding(14)
+                                .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    jumpToBook(bookUrl: bm.bookUrl, bookName: bm.bookName, chapterIndex: bm.chapterIndex)
+                                }
+                                .contextMenu {
                                 Button {
                                     jumpToBook(bookUrl: bm.bookUrl, bookName: bm.bookName, chapterIndex: bm.chapterIndex)
                                 } label: {
@@ -452,6 +457,7 @@ struct PureReadKnowledgeHubView: View {
                     .frame(maxWidth: .infinity)
                     .padding(.bottom, container.audioController.hasActiveSession ? 96 : 24)
                 }
+                .readingDismissKeyboardOnScroll()
             }
         }
     }
@@ -475,22 +481,24 @@ struct PureReadKnowledgeHubView: View {
                     .foregroundStyle(ReadingTheme.secondaryInk)
                     .lineLimit(1)
                 Spacer()
-                Button {
-                    jumpToBook(bookUrl: item.bookUrl, bookName: item.bookName, chapterIndex: item.chapterIndex)
-                } label: {
-                    Image(systemName: "arrow.up.right.square")
-                        .font(.caption)
-                        .foregroundStyle(ReadingTheme.secondaryInk)
+                if !isSelecting {
+                    Button {
+                        jumpToBook(bookUrl: item.bookUrl, bookName: item.bookName, chapterIndex: item.chapterIndex)
+                    } label: {
+                        Image(systemName: "arrow.up.right.square")
+                            .font(.caption)
+                            .foregroundStyle(ReadingTheme.secondaryInk)
+                    }
+                    .buttonStyle(.plain)
+                    Button {
+                        selectedForCard = item
+                    } label: {
+                        Image(systemName: "photo.on.rectangle")
+                            .font(.caption)
+                            .foregroundStyle(ReadingTheme.secondaryInk)
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
-                Button {
-                    selectedForCard = item
-                } label: {
-                    Image(systemName: "photo.on.rectangle")
-                        .font(.caption)
-                        .foregroundStyle(ReadingTheme.secondaryInk)
-                }
-                .buttonStyle(.plain)
             }
 
             HStack(spacing: 10) {
@@ -626,10 +634,40 @@ struct PureReadKnowledgeHubView: View {
                 .frame(maxWidth: 640, alignment: .leading)
                 .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
                 .padding(.horizontal, 20)
+                .offset(x: reviewDragOffset)
+                .rotationEffect(.degrees(Double(reviewDragOffset) * 0.02))
+                .gesture(
+                    DragGesture(minimumDistance: 12)
+                        .onChanged { val in
+                            guard abs(val.translation.width) > abs(val.translation.height) else { return }
+                            reviewDragOffset = val.translation.width
+                        }
+                        .onEnded { val in
+                            let dx = val.translation.width
+                            let predicted = val.predictedEndTranslation.width
+                            if dx < -55 || predicted < -120 {
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                                    reviewIndex = (reviewIndex + 1) % highlights.count
+                                    reviewDragOffset = 0
+                                }
+                            } else if dx > 55 || predicted > 120 {
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                                    reviewIndex = (reviewIndex - 1 + highlights.count) % highlights.count
+                                    reviewDragOffset = 0
+                                }
+                            } else {
+                                withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                                    reviewDragOffset = 0
+                                }
+                            }
+                        }
+                )
 
                 HStack(spacing: 14) {
                     Button("上一条") {
-                        reviewIndex = (reviewIndex - 1 + highlights.count) % highlights.count
+                        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                            reviewIndex = (reviewIndex - 1 + highlights.count) % highlights.count
+                        }
                     }
                     .readingSecondaryButtonStyle()
 
@@ -639,7 +677,9 @@ struct PureReadKnowledgeHubView: View {
                     .readingProminentButtonStyle()
 
                     Button("下一条") {
-                        reviewIndex = (reviewIndex + 1) % highlights.count
+                        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                            reviewIndex = (reviewIndex + 1) % highlights.count
+                        }
                     }
                     .readingSecondaryButtonStyle()
                 }

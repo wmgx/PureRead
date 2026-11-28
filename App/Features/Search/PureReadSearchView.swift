@@ -28,6 +28,7 @@ struct PureReadSearchView: View {
     }
 
     @EnvironmentObject private var container: PureReadAppContainer
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @AppStorage("pureread.searchHistoryJSON") private var historyJSON: String = "[]"
     @AppStorage("pureread.pinnedExploreChannelsJSON") private var pinnedChannelsJSON: String = "[]"
 
@@ -44,6 +45,7 @@ struct PureReadSearchView: View {
     @State private var searchTask: Task<Void, Never>? = nil
     @State private var showScopeSheet = false
     @State private var sourcePickerTarget: (title: String, author: String, origins: [PureReadSearchResult])? = nil
+    @State private var pendingDirectBook: PureReadBook? = nil
     @State private var directSelectedBook: PureReadBook? = nil
     @FocusState private var searchFocused: Bool
 
@@ -141,20 +143,25 @@ struct PureReadSearchView: View {
                 }
             }
             .background(ReadingTheme.canvas.ignoresSafeArea())
-            .navigationBarHidden(true)
+            .readingHideNavBar(when: horizontalSizeClass != .regular)
             .sheet(isPresented: $showScopeSheet) {
                 scopePickerSheet
             }
             .sheet(isPresented: Binding(
                 get: { sourcePickerTarget != nil },
                 set: { if !$0 { sourcePickerTarget = nil } }
-            )) {
+            ), onDismiss: {
+                if let next = pendingDirectBook {
+                    pendingDirectBook = nil
+                    directSelectedBook = next
+                }
+            }) {
                 if let target = sourcePickerTarget {
                     ReadingNavigationStack {
                         List(target.origins) { origin in
                             Button {
+                                pendingDirectBook = origin.toBook()
                                 sourcePickerTarget = nil
-                                directSelectedBook = origin.toBook()
                             } label: {
                                 VStack(alignment: .leading, spacing: 4) {
                                     HStack {
@@ -535,71 +542,75 @@ struct PureReadSearchView: View {
                         ForEach(Array(displayedResults.enumerated()), id: \.element.id) { idx, hit in
                             let onShelf = container.books.contains { $0.bookUrl == hit.bookUrl || ($0.name == hit.title && $0.author == hit.author) }
                             let matchingOrigins = originsFor(hit)
-                            NavigationLink {
-                                PureReadBookDetailView(book: hit.toBook(), originCount: max(hit.originCount, matchingOrigins.count))
-                            } label: {
-                                HStack(alignment: .top, spacing: 14) {
-                                    PureReadBookCoverView(
-                                        title: hit.title,
-                                        author: hit.author,
-                                        coverURL: hit.coverURL,
-                                        cornerRadius: 5
-                                    )
-                                    .frame(width: 56, height: 78)
+                            HStack(alignment: .top, spacing: 10) {
+                                NavigationLink {
+                                    PureReadBookDetailView(book: hit.toBook(), originCount: max(hit.originCount, matchingOrigins.count))
+                                } label: {
+                                    HStack(alignment: .top, spacing: 14) {
+                                        PureReadBookCoverView(
+                                            title: hit.title,
+                                            author: hit.author,
+                                            coverURL: hit.coverURL,
+                                            cornerRadius: 5
+                                        )
+                                        .frame(width: 56, height: 78)
 
-                                    VStack(alignment: .leading, spacing: 5) {
-                                        HStack(spacing: 6) {
-                                            Text(hit.title)
-                                                .font(.body.weight(.semibold))
-                                                .foregroundStyle(ReadingTheme.ink)
-                                                .lineLimit(1)
-                                            Spacer(minLength: 4)
-                                            if onShelf {
-                                                Text("已在书架")
-                                                    .font(.caption2.weight(.medium))
-                                                    .foregroundStyle(ReadingTheme.onAccent)
-                                                    .padding(.horizontal, 7)
-                                                    .padding(.vertical, 2)
-                                                    .background(ReadingTheme.accentFill, in: Capsule())
-                                            }
-                                            Button {
-                                                sourcePickerTarget = (hit.title, hit.author, matchingOrigins)
-                                            } label: {
-                                                Text("\(max(hit.originCount, matchingOrigins.count)) 源")
-                                                    .font(.caption2.monospacedDigit().weight(.medium))
+                                        VStack(alignment: .leading, spacing: 5) {
+                                            HStack(spacing: 6) {
+                                                Text(hit.title)
+                                                    .font(.body.weight(.semibold))
                                                     .foregroundStyle(ReadingTheme.ink)
-                                                    .padding(.horizontal, 7)
-                                                    .padding(.vertical, 2)
-                                                    .background(ReadingTheme.flatCard, in: Capsule())
+                                                    .lineLimit(1)
+                                                if onShelf {
+                                                    Text("已在书架")
+                                                        .font(.caption2.weight(.medium))
+                                                        .foregroundStyle(ReadingTheme.onAccent)
+                                                        .padding(.horizontal, 7)
+                                                        .padding(.vertical, 2)
+                                                        .background(ReadingTheme.accentFill, in: Capsule())
+                                                }
                                             }
-                                            .buttonStyle(.plain)
-                                        }
 
-                                        Text("\(hit.author.isEmpty ? "未知作者" : hit.author) · \(hit.sourceName)")
-                                            .font(.caption)
-                                            .foregroundStyle(ReadingTheme.secondaryInk)
-                                            .lineLimit(1)
-
-                                        if let latest = hit.latestChapter, !latest.isEmpty {
-                                            Text("最新：\(latest)")
-                                                .font(.caption2)
+                                            Text("\(hit.author.isEmpty ? "未知作者" : hit.author) · \(hit.sourceName)")
+                                                .font(.caption)
                                                 .foregroundStyle(ReadingTheme.secondaryInk)
                                                 .lineLimit(1)
-                                        }
 
-                                        if let intro = hit.intro?.trimmingCharacters(in: .whitespacesAndNewlines), !intro.isEmpty {
-                                            Text(intro)
-                                                .font(.caption)
-                                                .foregroundStyle(ReadingTheme.secondaryInk.opacity(0.85))
-                                                .lineLimit(2)
+                                            if let latest = hit.latestChapter, !latest.isEmpty {
+                                                Text("最新：\(latest)")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(ReadingTheme.secondaryInk)
+                                                    .lineLimit(1)
+                                            }
+
+                                            if let intro = hit.intro?.trimmingCharacters(in: .whitespacesAndNewlines), !intro.isEmpty {
+                                                Text(intro)
+                                                    .font(.caption)
+                                                    .foregroundStyle(ReadingTheme.secondaryInk.opacity(0.85))
+                                                    .lineLimit(2)
+                                            }
                                         }
+                                        Spacer(minLength: 0)
                                     }
+                                    .contentShape(Rectangle())
                                 }
-                                .padding(.horizontal, 20)
-                                .padding(.vertical, 12)
-                                .contentShape(Rectangle())
+                                .buttonStyle(.plain)
+
+                                Button {
+                                    sourcePickerTarget = (hit.title, hit.author, matchingOrigins)
+                                } label: {
+                                    Text("\(max(hit.originCount, matchingOrigins.count)) 源")
+                                        .font(.caption2.monospacedDigit().weight(.medium))
+                                        .foregroundStyle(ReadingTheme.ink)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 5)
+                                        .background(ReadingTheme.flatCard, in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                                .padding(.top, 2)
                             }
-                            .buttonStyle(.plain)
+                            .padding(.horizontal, 20)
+                            .padding(.vertical, 12)
 
                             if idx < displayedResults.count - 1 {
                                 Rectangle()
@@ -627,6 +638,7 @@ struct PureReadSearchView: View {
                     .frame(maxWidth: .infinity)
                     .padding(.bottom, container.audioController.hasActiveSession ? 96 : 24)
                 }
+                .readingDismissKeyboardOnScroll()
             }
         }
     }

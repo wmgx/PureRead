@@ -33,11 +33,25 @@ struct PureReadPDFReaderView: View {
     @State private var showPasswordAlert = false
     @State private var pdfPassword = ""
     @State private var showChrome = true
+    @State private var jumpToken = UUID()
+
+    private func jumpToPage(_ target: Int) {
+        let clamped = min(max(0, target), max(0, pageCount - 1))
+        currentPageIndex = clamped
+        jumpToken = UUID()
+    }
 
     var body: some View {
         ZStack {
             if let document {
-                PureReadPDFKitRepresentable(document: document, pageIndex: $currentPageIndex)
+                PureReadPDFKitRepresentable(
+                    document: document,
+                    pageIndex: $currentPageIndex,
+                    jumpToken: jumpToken,
+                    onToggleChrome: {
+                        withAnimation(.easeInOut(duration: 0.18)) { showChrome.toggle() }
+                    }
+                )
                     .colorInvertIf(appearance == .inverted || appearance == .dark)
                     .opacity(appearance == .dark ? 0.88 : 1.0)
                     .ignoresSafeArea()
@@ -48,9 +62,6 @@ struct PureReadPDFReaderView: View {
                                 .ignoresSafeArea()
                                 .allowsHitTesting(false)
                         }
-                    }
-                    .onTapGesture {
-                        withAnimation(.easeInOut(duration: 0.18)) { showChrome.toggle() }
                     }
             } else {
                 VStack(spacing: 12) {
@@ -120,14 +131,14 @@ struct PureReadPDFReaderView: View {
                         Slider(
                             value: Binding(
                                 get: { Double(currentPageIndex) },
-                                set: { currentPageIndex = Int($0.rounded()) }
+                                set: { jumpToPage(Int($0.rounded())) }
                             ),
                             in: 0...Double(max(0, pageCount - 1)),
                             step: 1
                         )
                         HStack {
                             Button("上一页") {
-                                currentPageIndex = max(0, currentPageIndex - 1)
+                                jumpToPage(currentPageIndex - 1)
                             }
                             .disabled(currentPageIndex <= 0)
                             Spacer()
@@ -136,7 +147,7 @@ struct PureReadPDFReaderView: View {
                                 .foregroundStyle(.secondary)
                             Spacer()
                             Button("下一页") {
-                                currentPageIndex = min(max(0, pageCount - 1), currentPageIndex + 1)
+                                jumpToPage(currentPageIndex + 1)
                             }
                             .disabled(currentPageIndex + 1 >= pageCount)
                         }
@@ -155,7 +166,7 @@ struct PureReadPDFReaderView: View {
                     showPasswordAlert = true
                 } else {
                     pageCount = max(1, doc.pageCount)
-                    currentPageIndex = min(max(0, book.currentChapterIndex), pageCount - 1)
+                    jumpToPage(book.currentChapterIndex)
                 }
             }
         }
@@ -164,7 +175,7 @@ struct PureReadPDFReaderView: View {
             Button("解锁") {
                 if let doc = document, doc.unlock(withPassword: pdfPassword) {
                     pageCount = max(1, doc.pageCount)
-                    currentPageIndex = min(max(0, book.currentChapterIndex), pageCount - 1)
+                    jumpToPage(book.currentChapterIndex)
                     Toast.show("PDF 解锁成功")
                 } else {
                     Toast.show("密码不正确", kind: .warning)
@@ -220,7 +231,7 @@ struct PureReadPDFReaderView: View {
                 } else {
                     ForEach(Array(items.enumerated()), id: \.offset) { _, item in
                         Button {
-                            currentPageIndex = item.pageIndex
+                            jumpToPage(item.pageIndex)
                             showOutlineSheet = false
                         } label: {
                             HStack {
@@ -247,7 +258,7 @@ struct PureReadPDFReaderView: View {
             List {
                 ForEach(Array(searchHits.enumerated()), id: \.offset) { _, hit in
                     Button {
-                        currentPageIndex = hit.pageIndex
+                        jumpToPage(hit.pageIndex)
                         showSearchSheet = false
                     } label: {
                         VStack(alignment: .leading, spacing: 4) {
@@ -349,11 +360,19 @@ private extension View {
 private struct PureReadPDFKitRepresentable: UIViewRepresentable {
     let document: PDFDocument
     @Binding var pageIndex: Int
+    let jumpToken: UUID
+    let onToggleChrome: () -> Void
 
-    final class Coordinator: NSObject {
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         @Binding var pageIndex: Int
+        var onToggleChrome: () -> Void
+        var lastJumpToken: UUID?
         weak var pdfView: PDFView?
-        init(pageIndex: Binding<Int>) { self._pageIndex = pageIndex }
+
+        init(pageIndex: Binding<Int>, onToggleChrome: @escaping () -> Void) {
+            self._pageIndex = pageIndex
+            self.onToggleChrome = onToggleChrome
+        }
 
         @MainActor @objc func pageChanged(_ notification: Notification) {
             guard let pdfView, let current = pdfView.currentPage, let doc = pdfView.document else { return }
@@ -362,9 +381,32 @@ private struct PureReadPDFKitRepresentable: UIViewRepresentable {
                 pageIndex = idx
             }
         }
+
+        @MainActor @objc func handleSingleTap(_ recognizer: UITapGestureRecognizer) {
+            guard recognizer.state == .ended, let pdfView else { return }
+            if pdfView.currentSelection != nil {
+                pdfView.clearSelection()
+                return
+            }
+            let pt = recognizer.location(in: pdfView)
+            if let page = pdfView.page(for: pt, nearest: false) {
+                let pagePt = pdfView.convert(pt, to: page)
+                if let annotation = page.annotation(at: pagePt),
+                   (annotation.action != nil || annotation.url != nil || annotation.destination != nil) {
+                    return
+                }
+            }
+            onToggleChrome()
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+            true
+        }
     }
 
-    func makeCoordinator() -> Coordinator { Coordinator(pageIndex: $pageIndex) }
+    func makeCoordinator() -> Coordinator {
+        Coordinator(pageIndex: $pageIndex, onToggleChrome: onToggleChrome)
+    }
 
     func makeUIView(context: Context) -> PDFView {
         let view = PDFView()
@@ -373,6 +415,15 @@ private struct PureReadPDFKitRepresentable: UIViewRepresentable {
         view.displayDirection = .vertical
         view.document = document
         context.coordinator.pdfView = view
+        context.coordinator.lastJumpToken = jumpToken
+
+        let singleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleSingleTap(_:)))
+        singleTap.numberOfTapsRequired = 1
+        singleTap.cancelsTouchesInView = false
+        singleTap.delegate = context.coordinator
+        attachDoubleTapFailureRequirements(from: view, to: singleTap)
+        view.addGestureRecognizer(singleTap)
+
         NotificationCenter.default.addObserver(
             context.coordinator,
             selector: #selector(Coordinator.pageChanged(_:)),
@@ -383,11 +434,26 @@ private struct PureReadPDFKitRepresentable: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: PDFView, context: Context) {
+        context.coordinator.onToggleChrome = onToggleChrome
         if uiView.document !== document {
             uiView.document = document
         }
-        if let target = document.page(at: pageIndex), uiView.currentPage !== target {
-            uiView.go(to: target)
+        if context.coordinator.lastJumpToken != jumpToken {
+            context.coordinator.lastJumpToken = jumpToken
+            if let target = document.page(at: pageIndex), uiView.currentPage !== target {
+                uiView.go(to: target)
+            }
+        }
+    }
+
+    private func attachDoubleTapFailureRequirements(from root: UIView, to singleTap: UITapGestureRecognizer) {
+        for gr in root.gestureRecognizers ?? [] {
+            if let tap = gr as? UITapGestureRecognizer, tap.numberOfTapsRequired >= 2 {
+                singleTap.require(toFail: tap)
+            }
+        }
+        for sub in root.subviews {
+            attachDoubleTapFailureRequirements(from: sub, to: singleTap)
         }
     }
 }

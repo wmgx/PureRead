@@ -33,6 +33,7 @@ struct PureReadBookshelfView: View {
     }
 
     @EnvironmentObject private var container: PureReadAppContainer
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @AppStorage("pureread.bookshelfGrid") private var isGrid = true
     @AppStorage("pureread.bookshelfLayout") private var layoutRaw = LayoutStyle.grid3.rawValue
     @AppStorage("pureread.bookshelfSort") private var sortModeRaw = SortMode.recentRead.rawValue
@@ -41,6 +42,7 @@ struct PureReadBookshelfView: View {
     @State private var activeGroupID: Int64? = nil
     @State private var query = ""
     @State private var showSearchBar = false
+    @FocusState private var shelfSearchFocused: Bool
     @State private var isSelecting = false
     @State private var selectedURLs: Set<String> = []
     @State private var showImporter = false
@@ -51,6 +53,7 @@ struct PureReadBookshelfView: View {
     @State private var showBatchGroupSheet = false
     @State private var activeBook: PureReadBook?
     @State private var detailBook: PureReadBook?
+    @State private var pendingReaderBook: PureReadBook?
 
     private var sortMode: SortMode {
         SortMode(rawValue: sortModeRaw) ?? .recentRead
@@ -249,7 +252,7 @@ struct PureReadBookshelfView: View {
                 }
             }
             .background(ReadingTheme.canvas.ignoresSafeArea())
-            .navigationBarHidden(true)
+            .readingHideNavBar(when: horizontalSizeClass != .regular)
             .onChange(of: layoutRaw) { newVal in
                 if let style = LayoutStyle(rawValue: newVal) {
                     isGrid = style.isGrid
@@ -291,25 +294,31 @@ struct PureReadBookshelfView: View {
                 PureReadBookGroupManagerSheet()
                     .environmentObject(container)
             }
-            .sheet(isPresented: $showPrivateShelf) {
+            .sheet(isPresented: $showPrivateShelf, onDismiss: {
+                if let next = pendingReaderBook {
+                    pendingReaderBook = nil
+                    activeBook = next
+                }
+            }) {
                 PureReadPrivateBookshelfSheet { target in
+                    pendingReaderBook = target
                     showPrivateShelf = false
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-                        activeBook = target
-                    }
                 }
                 .environmentObject(container)
             }
             .sheet(isPresented: $showBatchGroupSheet) {
                 batchGroupPickerSheet
             }
-            .sheet(item: $detailBook) { target in
+            .sheet(item: $detailBook, onDismiss: {
+                if let next = pendingReaderBook {
+                    pendingReaderBook = nil
+                    activeBook = next
+                }
+            }) { target in
                 ReadingNavigationStack {
                     PureReadBookDetailView(book: target) { openBook in
+                        pendingReaderBook = openBook
                         detailBook = nil
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                            activeBook = openBook
-                        }
                     }
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) {
@@ -344,6 +353,7 @@ struct PureReadBookshelfView: View {
             Image(systemName: "magnifyingglass")
                 .foregroundStyle(ReadingTheme.secondaryInk)
             TextField("筛选书名、作者或标签", text: $query)
+                .focused($shelfSearchFocused)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
             if !query.isEmpty {
@@ -367,7 +377,12 @@ struct PureReadBookshelfView: View {
                 Button {
                     withAnimation(.easeInOut(duration: 0.18)) {
                         showSearchBar.toggle()
-                        if !showSearchBar { query = "" }
+                        if showSearchBar {
+                            shelfSearchFocused = true
+                        } else {
+                            query = ""
+                            shelfSearchFocused = false
+                        }
                     }
                 } label: {
                     Label("搜书架", systemImage: "magnifyingglass")
@@ -625,7 +640,9 @@ struct PureReadBookshelfView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .contextMenu { bookContextMenu(for: book) }
+                    .contextMenu {
+                        if !isSelecting { bookContextMenu(for: book) }
+                    }
 
                     if idx < filteredBooks.count - 1 {
                         Rectangle()
@@ -640,6 +657,7 @@ struct PureReadBookshelfView: View {
             .frame(maxWidth: .infinity)
             .padding(.bottom, container.audioController.hasActiveSession ? 96 : 24)
         }
+        .readingDismissKeyboardOnScroll()
         .refreshable {
             let count = await container.checkBookUpdates()
             Toast.show(count > 0 ? "发现 \(count) 本书籍有新章节" : "书架已刷新")
@@ -708,7 +726,9 @@ struct PureReadBookshelfView: View {
                         }
                     }
                     .buttonStyle(.plain)
-                    .contextMenu { bookContextMenu(for: book) }
+                    .contextMenu {
+                        if !isSelecting { bookContextMenu(for: book) }
+                    }
                 }
             }
             .padding(.horizontal, 20)
@@ -716,6 +736,7 @@ struct PureReadBookshelfView: View {
             .frame(maxWidth: .infinity)
             .padding(.bottom, container.audioController.hasActiveSession ? 96 : 24)
         }
+        .readingDismissKeyboardOnScroll()
         .refreshable {
             let count = await container.checkBookUpdates()
             Toast.show(count > 0 ? "发现 \(count) 本书籍有新章节" : "书架已刷新")

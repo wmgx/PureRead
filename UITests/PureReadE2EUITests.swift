@@ -105,6 +105,10 @@ final class PureReadE2EUITests: XCTestCase {
 
         textView.swipeLeft()
         sleep(1)
+        textView.swipeRight()
+        sleep(1)
+        textView.swipeLeft()
+        sleep(1)
 
         let centerCoord = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
         centerCoord.tap()

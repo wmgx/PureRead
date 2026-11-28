@@ -21,20 +21,29 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
     @Binding var selectedRect: CGRect?
     let clearSelectionToken: UUID
     var onTap: ((CGPoint) -> Void)? = nil
+    var onScrollWheelTurn: ((Int) -> Void)? = nil
 
     final class Coordinator: NSObject, UITextViewDelegate, UIGestureRecognizerDelegate {
         @Binding var selectedText: String?
         @Binding var selectedRect: CGRect?
         var onTap: ((CGPoint) -> Void)?
+        var onScrollWheelTurn: ((Int) -> Void)?
         weak var textView: UITextView?
         var lastRenderSignature: String = ""
         var lastClearToken: UUID = UUID()
         var lastSelectionActiveAt: Date = .distantPast
+        var lastScrollWheelTurnAt: Date = .distantPast
 
-        init(selectedText: Binding<String?>, selectedRect: Binding<CGRect?>, onTap: ((CGPoint) -> Void)?) {
+        init(
+            selectedText: Binding<String?>,
+            selectedRect: Binding<CGRect?>,
+            onTap: ((CGPoint) -> Void)?,
+            onScrollWheelTurn: ((Int) -> Void)?
+        ) {
             self._selectedText = selectedText
             self._selectedRect = selectedRect
             self.onTap = onTap
+            self.onScrollWheelTurn = onScrollWheelTurn
         }
 
         @MainActor
@@ -61,10 +70,15 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
                     .map(\.rect)
                     .filter { !$0.isEmpty && $0.width > 0.5 && $0.height > 0.5 }
                 let union = rects.reduce(CGRect.null) { $0.union($1) }
-                if !union.isNull {
-                    selectedRect = union
+                let nextRect = !union.isNull ? union : textView.firstRect(for: textRange)
+                if let prev = selectedRect {
+                    let moved = abs(prev.minX - nextRect.minX) > 2
+                        || abs(prev.minY - nextRect.minY) > 2
+                        || abs(prev.width - nextRect.width) > 2
+                        || abs(prev.height - nextRect.height) > 2
+                    if moved { selectedRect = nextRect }
                 } else {
-                    selectedRect = textView.firstRect(for: textRange)
+                    selectedRect = nextRect
                 }
             }
         }
@@ -78,6 +92,20 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
                 return
             }
             onTap?(gesture.location(in: tv))
+        }
+
+        @MainActor
+        @objc func handlePointerScroll(_ gesture: UIPanGestureRecognizer) {
+            guard gesture.state == .changed || gesture.state == .ended else { return }
+            let now = Date()
+            guard now.timeIntervalSince(lastScrollWheelTurnAt) > 0.28 else { return }
+            let translation = gesture.translation(in: gesture.view)
+            let dominant = abs(translation.x) > abs(translation.y) ? translation.x : translation.y
+            guard abs(dominant) > 22 else { return }
+            lastScrollWheelTurnAt = now
+            gesture.setTranslation(.zero, in: gesture.view)
+            // 向下/向左滚动翻下一页，向上/向右滚动翻上一页
+            onScrollWheelTurn?(dominant < 0 ? 1 : -1)
         }
 
         func gestureRecognizer(
@@ -96,7 +124,12 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
     }
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(selectedText: $selectedText, selectedRect: $selectedRect, onTap: onTap)
+        Coordinator(
+            selectedText: $selectedText,
+            selectedRect: $selectedRect,
+            onTap: onTap,
+            onScrollWheelTurn: onScrollWheelTurn
+        )
     }
 
     func makeUIView(context: Context) -> UITextView {
@@ -117,12 +150,20 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
         tap.delegate = context.coordinator
         tv.addGestureRecognizer(tap)
 
+        // 鼠标滚轮 & 触控板双指滚动翻页（不影响触摸手势）
+        let scrollPan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePointerScroll(_:)))
+        scrollPan.allowedScrollTypesMask = .all
+        scrollPan.allowedTouchTypes = []
+        scrollPan.delegate = context.coordinator
+        tv.addGestureRecognizer(scrollPan)
+
         context.coordinator.textView = tv
         return tv
     }
 
     func updateUIView(_ uiView: UITextView, context: Context) {
         context.coordinator.onTap = onTap
+        context.coordinator.onScrollWheelTurn = onScrollWheelTurn
         context.coordinator.textView = uiView
 
         if context.coordinator.lastClearToken != clearSelectionToken {

@@ -209,7 +209,7 @@ struct PureReadSettingsRow: View {
     }
 }
 
-/// 兼容 iOS 15+ 的导航栈容器。
+/// 兼容 iOS 15+ 的导航栈容器，并内置边缘右滑返回保护（即使根页隐藏导航栏也保持系统侧滑返回生效）。
 struct ReadingNavigationStack<Content: View>: View {
     private let content: () -> Content
 
@@ -218,16 +218,92 @@ struct ReadingNavigationStack<Content: View>: View {
     }
 
     var body: some View {
-        if #available(iOS 16.0, *) {
-            NavigationStack(root: content)
-        } else {
-            NavigationView(content: content)
-                .navigationViewStyle(.stack)
+        Group {
+            if #available(iOS 16.0, *) {
+                NavigationStack(root: content)
+            } else {
+                NavigationView(content: content)
+                    .navigationViewStyle(.stack)
+            }
         }
+        .background(PureReadInteractivePopEnabler())
     }
 }
 
+#if canImport(UIKit)
+private struct PureReadInteractivePopEnabler: UIViewControllerRepresentable {
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        weak var navController: UINavigationController?
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard let nav = navController else { return true }
+            return nav.viewControllers.count > 1
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIViewController(context: Context) -> UIViewController {
+        UIViewController()
+    }
+
+    func updateUIViewController(_ uiViewController: UIViewController, context: Context) {
+        DispatchQueue.main.async {
+            guard let nav = uiViewController.navigationController else { return }
+            context.coordinator.navController = nav
+            nav.interactivePopGestureRecognizer?.isEnabled = true
+            nav.interactivePopGestureRecognizer?.delegate = context.coordinator
+        }
+    }
+}
+#else
+private struct PureReadInteractivePopEnabler: View {
+    var body: some View { EmptyView() }
+}
+#endif
+
 extension View {
+    @ViewBuilder
+    func readingHideNavBar(when condition: Bool = true) -> some View {
+        if condition {
+            if #available(iOS 16.0, *) {
+                self.toolbar(.hidden, for: .navigationBar)
+            } else {
+                self.navigationBarHidden(true)
+            }
+        } else {
+            self
+        }
+    }
+
+    @ViewBuilder
+    func readingDismissKeyboardOnScroll() -> some View {
+        if #available(iOS 16.0, *) {
+            self.scrollDismissesKeyboard(.interactively)
+        } else {
+            self
+        }
+    }
+
+    @ViewBuilder
+    func readingSpatialTap(perform action: @escaping (CGPoint) -> Void) -> some View {
+        if #available(iOS 16.0, *) {
+            self.simultaneousGesture(
+                SpatialTapGesture(count: 1, coordinateSpace: .local)
+                    .onEnded { event in action(event.location) }
+            )
+        } else {
+            self.simultaneousGesture(
+                DragGesture(minimumDistance: 0, coordinateSpace: .local)
+                    .onEnded { value in
+                        if abs(value.translation.width) < 10 && abs(value.translation.height) < 10 {
+                            action(value.location)
+                        }
+                    }
+            )
+        }
+    }
+
     @ViewBuilder
     func readingScrollableHalfSheet(fraction: CGFloat = 0.6) -> some View {
         if #available(iOS 16.0, *) {

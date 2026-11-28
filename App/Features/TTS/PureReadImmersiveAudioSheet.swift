@@ -21,6 +21,8 @@ struct PureReadImmersiveAudioSheet: View {
     @State private var showSpeedSheet = false
     @State private var showTimerSheet = false
     @State private var followActiveSentence = true
+    @State private var dismissDragY: CGFloat = 0
+    @State private var recenterToken = UUID()
 
     private var atmosphericBackground: some View {
         LinearGradient(
@@ -38,8 +40,13 @@ struct PureReadImmersiveAudioSheet: View {
             atmosphericBackground
 
             VStack(spacing: 14) {
-                topChromeBar
-                headerBookInfo
+                VStack(spacing: 12) {
+                    topChromeBar
+                    headerBookInfo
+                }
+                .contentShape(Rectangle())
+                .highPriorityGesture(pullDownDismissGesture)
+
                 borderlessLyricTranscript
                 progressStrip
                 fiveButtonTransportControls
@@ -47,6 +54,7 @@ struct PureReadImmersiveAudioSheet: View {
             }
             .padding(.horizontal, 20)
             .padding(.bottom, 12)
+            .offset(y: max(0, dismissDragY))
         }
         .sheet(isPresented: $showAmbientSheet) {
             AmbientSoundPickerSheet(player: AmbientNoisePlayer.shared)
@@ -68,9 +76,20 @@ struct PureReadImmersiveAudioSheet: View {
             Button("取消", role: .cancel) {}
         }
         .confirmationDialog("睡眠定时关闭", isPresented: $showTimerSheet, titleVisibility: .visible) {
-            Button("关闭定时") { audio.setSleepTimer(minutes: nil) }
+            Button("关闭定时") {
+                audio.stopAfterCurrentChapter = false
+                audio.setSleepTimer(minutes: nil)
+            }
+            Button("播完本章停止") {
+                audio.setSleepTimer(minutes: nil)
+                audio.stopAfterCurrentChapter = true
+                Toast.show("将在本章朗读结束后自动停止")
+            }
             ForEach([15, 30, 45, 60, 90], id: \.self) { mins in
-                Button("\(mins) 分钟后停止") { audio.setSleepTimer(minutes: mins) }
+                Button("\(mins) 分钟后停止") {
+                    audio.stopAfterCurrentChapter = false
+                    audio.setSleepTimer(minutes: mins)
+                }
             }
             Button("取消", role: .cancel) {}
         }
@@ -209,11 +228,25 @@ struct PureReadImmersiveAudioSheet: View {
                     }
                     .padding(.vertical, 24)
                 }
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 8)
+                        .onChanged { value in
+                            if abs(value.translation.height) > 6 && !audio.segments.isEmpty {
+                                followActiveSentence = false
+                            }
+                        }
+                )
                 .onChange(of: audio.currentSegmentIndex) { newIdx in
                     if followActiveSentence {
                         withAnimation(.easeInOut(duration: 0.25)) {
                             proxy.scrollTo(newIdx, anchor: .center)
                         }
+                    }
+                }
+                .onChange(of: recenterToken) { _ in
+                    let target = audio.segments.isEmpty ? 0 : audio.currentSegmentIndex
+                    withAnimation(.easeInOut(duration: 0.25)) {
+                        proxy.scrollTo(target, anchor: .center)
                     }
                 }
             }
@@ -230,23 +263,63 @@ struct PureReadImmersiveAudioSheet: View {
                 )
             )
 
-            if let err = audio.lastError {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle").font(.caption)
-                    Text(err).font(.caption).lineLimit(2)
-                    Spacer()
-                    Button("重试") { audio.seekToSegment(audio.currentSegmentIndex) }
-                        .font(.caption.weight(.semibold))
+            VStack(spacing: 8) {
+                if !followActiveSentence && !audio.segments.isEmpty {
+                    Button {
+                        followActiveSentence = true
+                        recenterToken = UUID()
+                    } label: {
+                        Label("回到当前句", systemImage: "scope")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(ReadingTheme.onAccent)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(ReadingTheme.accentFill, in: Capsule())
+                            .shadow(color: .black.opacity(0.12), radius: 6, y: 2)
+                    }
+                    .buttonStyle(.plain)
+                    .transition(.opacity.combined(with: .scale(scale: 0.92)))
                 }
-                .foregroundStyle(ReadingTheme.ink)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(ReadingTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .shadow(color: .black.opacity(0.08), radius: 8, y: 2)
-                .padding(.bottom, 8)
+
+                if let err = audio.lastError {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle").font(.caption)
+                        Text(err).font(.caption).lineLimit(2)
+                        Spacer()
+                        Button("重试") { audio.seekToSegment(audio.currentSegmentIndex) }
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundStyle(ReadingTheme.ink)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(ReadingTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .shadow(color: .black.opacity(0.08), radius: 8, y: 2)
+                }
             }
+            .padding(.bottom, 8)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var pullDownDismissGesture: some Gesture {
+        DragGesture(minimumDistance: 12)
+            .onChanged { value in
+                let dx = value.translation.width
+                let dy = value.translation.height
+                guard dy > 0 && dy > abs(dx) * 1.2 else { return }
+                dismissDragY = dy
+            }
+            .onEnded { value in
+                let dy = value.translation.height
+                let predicted = value.predictedEndTranslation.height
+                if dy > 90 || predicted > 180 {
+                    dismiss()
+                } else {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                        dismissDragY = 0
+                    }
+                }
+            }
     }
 
     // MARK: - 可拖动时间/百分比进度条
@@ -337,19 +410,14 @@ struct PureReadImmersiveAudioSheet: View {
             .disabled(audio.segments.isEmpty)
 
             Button {
-                Task {
-                    if let next = await onRequestNextChapter?() {
-                        let engine = container.defaultTTSEngine
-                        let key: String? = if let engine { await container.ttsConfigStore.loadAPIKey(forEngineId: engine.id) } else { nil }
-                        audio.startReading(book: book, bookTitle: book.name, chapterTitle: next.title, text: next.body, engine: engine, apiKey: key)
-                    }
-                }
+                audio.nextSegment()
             } label: {
                 Image(systemName: "forward.end.fill")
                     .font(.system(size: 18))
                     .frame(width: 40, height: 40)
             }
-            .disabled(onRequestNextChapter == nil)
+            .disabled(audio.segments.isEmpty)
+            .accessibilityLabel("下一句")
         }
         .foregroundStyle(ReadingTheme.ink)
         .padding(.vertical, 4)
@@ -358,15 +426,21 @@ struct PureReadImmersiveAudioSheet: View {
     // MARK: - 统一 6 键无框图文底栏（倍速 / 定时 / 氛围 / 声源 / 目录 / 设置）
 
     private var sixButtonBottomBar: some View {
-        HStack(spacing: 0) {
+        let timerLabel: String = {
+            if audio.stopAfterCurrentChapter { return "本章末" }
+            if let mins = audio.sleepMinutesRemaining { return "\(mins)分" }
+            return "定时"
+        }()
+        let timerActive = audio.stopAfterCurrentChapter || audio.sleepMinutesRemaining != nil
+        return HStack(spacing: 0) {
             toolbarItem(label: "倍速") {
                 Text(String(format: "%.1f×", audio.speechRate))
                     .font(.system(size: 15, weight: .semibold, design: .rounded))
                     .monospacedDigit()
             } action: { showSpeedSheet = true }
 
-            toolbarItem(label: audio.sleepMinutesRemaining.map { "\($0)分" } ?? "定时") {
-                Image(systemName: audio.sleepMinutesRemaining == nil ? "timer" : "timer.circle.fill")
+            toolbarItem(label: timerLabel) {
+                Image(systemName: timerActive ? "timer.circle.fill" : "timer")
                     .font(.system(size: 18, weight: .regular))
             } action: { showTimerSheet = true }
 

@@ -150,9 +150,14 @@ enum PureReadPaginator {
     @MainActor
     static func renderPageSnapshot(
         text: String,
+        chapterTitle: String? = nil,
         size: CGSize,
         fontSize: CGFloat,
+        fontName: String = "",
         lineSpacing: CGFloat,
+        paragraphSpacing: CGFloat = 12,
+        letterSpacing: CGFloat = 0,
+        justified: Bool = true,
         backgroundColor: UIColor,
         textColor: UIColor,
         insets: UIEdgeInsets
@@ -163,19 +168,37 @@ enum PureReadPaginator {
             ctx.fill(CGRect(origin: .zero, size: size))
             let style = NSMutableParagraphStyle()
             style.lineSpacing = lineSpacing
-            style.paragraphSpacing = 10
-            let attrs: [NSAttributedString.Key: Any] = [
-                .font: UIFont.systemFont(ofSize: fontSize),
+            style.paragraphSpacing = paragraphSpacing
+            style.alignment = justified ? .justified : .left
+            style.lineBreakMode = .byWordWrapping
+            let fontKind = PureReadReaderFont.resolve(fontName)
+            var attrs: [NSAttributedString.Key: Any] = [
+                .font: fontKind.uiFont(size: fontSize, bold: false),
                 .foregroundColor: textColor,
                 .paragraphStyle: style
             ]
+            if abs(letterSpacing) > 0.05 {
+                attrs[.kern] = letterSpacing
+            }
+            let attributed = NSMutableAttributedString(string: text, attributes: attrs)
+            if let title = chapterTitle, !title.isEmpty, text.hasPrefix(title) {
+                let titleRange = NSRange(location: 0, length: (title as NSString).length)
+                let titleStyle = NSMutableParagraphStyle()
+                titleStyle.lineSpacing = max(4, lineSpacing * 0.5)
+                titleStyle.paragraphSpacing = paragraphSpacing + 10
+                titleStyle.alignment = .left
+                attributed.addAttributes([
+                    .font: fontKind.uiFont(size: fontSize + 5, bold: true),
+                    .paragraphStyle: titleStyle
+                ], range: titleRange)
+            }
             let drawRect = CGRect(
                 x: insets.left,
                 y: insets.top,
                 width: max(1, size.width - insets.left - insets.right),
                 height: max(1, size.height - insets.top - insets.bottom)
             )
-            (text as NSString).draw(with: drawRect, options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: attrs, context: nil)
+            attributed.draw(with: drawRect, options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil)
         }
         let iv = UIImageView(image: img)
         iv.frame = CGRect(origin: .zero, size: size)
@@ -183,18 +206,25 @@ enum PureReadPaginator {
     }
 }
 
-/// 驱动已迁入的 `MetalPageCurlRenderer` 的 SwiftUI 3D 翻页载体视图。
+/// 驱动已迁入的 `MetalPageCurlRenderer` 的 SwiftUI 3D 翻页载体视图（支持正反向卷页、归一化手指锚点与像素级排版对齐）。
 struct PureReadMetalCurlCanvasView: UIViewRepresentable {
     let frontText: String
     let backText: String
+    var frontChapterTitle: String? = nil
+    var backChapterTitle: String? = nil
     let fraction: CGFloat
     let anchorY: CGFloat?
     let forward: Bool
     let fontSize: CGFloat
+    var fontName: String = ""
     let lineSpacing: CGFloat
+    var paragraphSpacing: CGFloat = 12
+    var letterSpacing: CGFloat = 0
+    var justified: Bool = true
     let backgroundColor: UIColor
     let textColor: UIColor
     let horizontalPadding: CGFloat
+    var verticalPadding: CGFloat = 10
 
     final class Coordinator {
         var rig: ReaderPageCurlRigProtocol?
@@ -213,24 +243,40 @@ struct PureReadMetalCurlCanvasView: UIViewRepresentable {
     func updateUIView(_ uiView: UIView, context: Context) {
         let size = uiView.bounds.size
         guard size.width > 10, size.height > 10 else { return }
-        let key = "\(frontText.hashValue)-\(backText.hashValue)-\(Int(size.width))x\(Int(size.height))-\(forward)-\(Int(fontSize))"
+        let movingText = forward ? frontText : backText
+        let underText = forward ? backText : frontText
+        let movingTitle = forward ? frontChapterTitle : backChapterTitle
+        let underTitle = forward ? backChapterTitle : frontChapterTitle
+        let effectiveFraction = forward ? fraction : max(0, min(1, 1 - fraction))
+
+        let key = "\(movingText.hashValue)-\(underText.hashValue)-\(Int(size.width))x\(Int(size.height))-\(forward)-\(Int(fontSize))-\(fontName)-\(Int(verticalPadding))"
         if context.coordinator.lastKey != key || context.coordinator.rig == nil {
             context.coordinator.rig?.teardown()
-            let insets = UIEdgeInsets(top: 56, left: horizontalPadding, bottom: 48, right: horizontalPadding)
+            let insets = UIEdgeInsets(top: verticalPadding, left: horizontalPadding, bottom: verticalPadding, right: horizontalPadding)
             let moving = PureReadPaginator.renderPageSnapshot(
-                text: frontText,
+                text: movingText,
+                chapterTitle: movingTitle,
                 size: size,
                 fontSize: fontSize,
+                fontName: fontName,
                 lineSpacing: lineSpacing,
+                paragraphSpacing: paragraphSpacing,
+                letterSpacing: letterSpacing,
+                justified: justified,
                 backgroundColor: backgroundColor,
                 textColor: textColor,
                 insets: insets
             )
             let underneath = PureReadPaginator.renderPageSnapshot(
-                text: backText,
+                text: underText,
+                chapterTitle: underTitle,
                 size: size,
                 fontSize: fontSize,
+                fontName: fontName,
                 lineSpacing: lineSpacing,
+                paragraphSpacing: paragraphSpacing,
+                letterSpacing: letterSpacing,
+                justified: justified,
                 backgroundColor: backgroundColor,
                 textColor: textColor,
                 insets: insets
@@ -243,7 +289,7 @@ struct PureReadMetalCurlCanvasView: UIViewRepresentable {
             )
             context.coordinator.lastKey = key
         }
-        context.coordinator.rig?.layout(fraction: fraction, anchorY: anchorY)
+        context.coordinator.rig?.layout(fraction: effectiveFraction, anchorY: anchorY)
     }
 
     static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
@@ -372,37 +418,49 @@ struct PureReadTapZoneOverlayView: View {
                     .position(x: xs[c] + cellW / 2, y: ys[r] + cellH / 2)
                 }
 
-                // 左侧竖向可拖动分界线
-                dividerHandle(vertical: true)
+                // 左侧竖向全线可拖动分界线（28pt 隐形拖轨 + minimumDistance: 0 防误触格子）
+                dividerRail(vertical: true, span: h)
                     .position(x: x1, y: h / 2)
-                    .gesture(DragGesture().onChanged { val in
-                        config.leftSplit = min(max(0.15, Double(val.location.x / w)), config.rightSplit - 0.15)
-                    })
+                    .highPriorityGesture(
+                        DragGesture(minimumDistance: 0, coordinateSpace: .local).onChanged { val in
+                            let newX = x1 + val.translation.width
+                            config.leftSplit = min(max(0.15, Double(newX / w)), config.rightSplit - 0.15)
+                        }
+                    )
 
-                // 右侧竖向可拖动分界线
-                dividerHandle(vertical: true)
+                // 右侧竖向全线可拖动分界线
+                dividerRail(vertical: true, span: h)
                     .position(x: x2, y: h / 2)
-                    .gesture(DragGesture().onChanged { val in
-                        config.rightSplit = max(min(0.85, Double(val.location.x / w)), config.leftSplit + 0.15)
-                    })
+                    .highPriorityGesture(
+                        DragGesture(minimumDistance: 0, coordinateSpace: .local).onChanged { val in
+                            let newX = x2 + val.translation.width
+                            config.rightSplit = max(min(0.85, Double(newX / w)), config.leftSplit + 0.15)
+                        }
+                    )
 
-                // 上侧横向可拖动分界线
-                dividerHandle(vertical: false)
+                // 上侧横向全线可拖动分界线
+                dividerRail(vertical: false, span: w)
                     .position(x: w / 2, y: y1)
-                    .gesture(DragGesture().onChanged { val in
-                        config.topSplit = min(max(0.15, Double(val.location.y / h)), config.bottomSplit - 0.15)
-                    })
+                    .highPriorityGesture(
+                        DragGesture(minimumDistance: 0, coordinateSpace: .local).onChanged { val in
+                            let newY = y1 + val.translation.height
+                            config.topSplit = min(max(0.15, Double(newY / h)), config.bottomSplit - 0.15)
+                        }
+                    )
 
-                // 下侧横向可拖动分界线
-                dividerHandle(vertical: false)
+                // 下侧横向全线可拖动分界线
+                dividerRail(vertical: false, span: w)
                     .position(x: w / 2, y: y2)
-                    .gesture(DragGesture().onChanged { val in
-                        config.bottomSplit = max(min(0.85, Double(val.location.y / h)), config.topSplit + 0.15)
-                    })
+                    .highPriorityGesture(
+                        DragGesture(minimumDistance: 0, coordinateSpace: .local).onChanged { val in
+                            let newY = y2 + val.translation.height
+                            config.bottomSplit = max(min(0.85, Double(newY / h)), config.topSplit + 0.15)
+                        }
+                    )
 
                 VStack {
                     HStack(spacing: 10) {
-                        Text("点击格子切换 · 拖动白点调分界")
+                        Text("点击格子切换 · 拖动任意分界线调节比例")
                             .font(.caption)
                             .foregroundStyle(.white)
                             .padding(.horizontal, 12)
@@ -428,13 +486,17 @@ struct PureReadTapZoneOverlayView: View {
         }
     }
 
-    private func dividerHandle(vertical: Bool) -> some View {
-        Capsule()
-            .fill(Color.white)
-            .frame(width: vertical ? 10 : 44, height: vertical ? 44 : 10)
-            .shadow(radius: 3)
-            .padding(12)
-            .contentShape(Rectangle())
+    private func dividerRail(vertical: Bool, span: CGFloat) -> some View {
+        ZStack {
+            Rectangle()
+                .fill(Color.clear)
+                .frame(width: vertical ? 28 : span, height: vertical ? span : 28)
+            Capsule()
+                .fill(Color.white)
+                .frame(width: vertical ? 8 : 48, height: vertical ? 48 : 8)
+                .shadow(radius: 3)
+        }
+        .contentShape(Rectangle())
     }
 
     private func colorForAction(_ action: PureReadTapAction) -> Color {

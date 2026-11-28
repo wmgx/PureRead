@@ -45,6 +45,8 @@ struct PureReadSourcesView: View {
     @State private var showQRImagePicker = false
     @State private var editingSource: PureReadBookSource? = nil
     @State private var isCreatingNewSource = false
+    @State private var pendingDebugSource: PureReadBookSource? = nil
+    @State private var pendingLoginSource: PureReadBookSource? = nil
     @State private var debuggingSource: PureReadBookSource? = nil
     @State private var loginSource: PureReadBookSource? = nil
     @State private var showExpressionDebuggerSheet = false
@@ -153,6 +155,7 @@ struct PureReadSourcesView: View {
                     }
                 }
                 .listStyle(.insetGrouped)
+                .readingDismissKeyboardOnScroll()
             }
 
             if isSelecting {
@@ -276,7 +279,15 @@ struct PureReadSourcesView: View {
         .sheet(isPresented: $showImportReview) { importReviewSheet }
         .sheet(isPresented: $showExpressionDebuggerSheet) { debuggerSheet }
         .sheet(isPresented: $showBatchGroupSheet) { batchGroupSheet }
-        .sheet(item: $editingSource) { src in
+        .sheet(item: $editingSource, onDismiss: {
+            if let d = pendingDebugSource {
+                pendingDebugSource = nil
+                debuggingSource = d
+            } else if let l = pendingLoginSource {
+                pendingLoginSource = nil
+                loginSource = l
+            }
+        }) { src in
             PureReadSourceEditorSheet(
                 source: src,
                 isNew: isCreatingNewSource,
@@ -288,16 +299,12 @@ struct PureReadSourcesView: View {
                     }
                 },
                 onDebug: { target in
+                    pendingDebugSource = target
                     editingSource = nil
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-                        debuggingSource = target
-                    }
                 },
                 onLogin: { target in
+                    pendingLoginSource = target
                     editingSource = nil
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-                        loginSource = target
-                    }
                 }
             )
         }
@@ -398,46 +405,50 @@ struct PureReadSourcesView: View {
         }
         .padding(.vertical, 2)
         .contextMenu {
-            Button {
-                isCreatingNewSource = false
-                editingSource = source
-            } label: {
-                Label("编辑完整规则", systemImage: "pencil")
-            }
-            Button {
-                debuggingSource = source
-            } label: {
-                Label("4 步端到端调试", systemImage: "ladybug")
-            }
-            Button {
-                loginSource = source
-            } label: {
-                Label("网页登录 / 捕获 Cookie", systemImage: "person.badge.key")
-            }
-            Button {
-                exportSourcesToClipboard([source])
-            } label: {
-                Label("复制书源 JSON", systemImage: "doc.on.doc")
-            }
-            Divider()
-            Button(role: .destructive) {
-                pendingDeleteSource = source
-            } label: {
-                Label("删除", systemImage: "trash")
+            if !isSelecting {
+                Button {
+                    isCreatingNewSource = false
+                    editingSource = source
+                } label: {
+                    Label("编辑完整规则", systemImage: "pencil")
+                }
+                Button {
+                    debuggingSource = source
+                } label: {
+                    Label("4 步端到端调试", systemImage: "ladybug")
+                }
+                Button {
+                    loginSource = source
+                } label: {
+                    Label("网页登录 / 捕获 Cookie", systemImage: "person.badge.key")
+                }
+                Button {
+                    exportSourcesToClipboard([source])
+                } label: {
+                    Label("复制书源 JSON", systemImage: "doc.on.doc")
+                }
+                Divider()
+                Button(role: .destructive) {
+                    pendingDeleteSource = source
+                } label: {
+                    Label("删除", systemImage: "trash")
+                }
             }
         }
         .swipeActions(edge: .trailing) {
-            Button(role: .destructive) {
-                pendingDeleteSource = source
-            } label: {
-                Label("删除", systemImage: "trash")
+            if !isSelecting {
+                Button(role: .destructive) {
+                    pendingDeleteSource = source
+                } label: {
+                    Label("删除", systemImage: "trash")
+                }
+                Button {
+                    debuggingSource = source
+                } label: {
+                    Label("调试", systemImage: "ladybug")
+                }
+                .tint(.indigo)
             }
-            Button {
-                debuggingSource = source
-            } label: {
-                Label("调试", systemImage: "ladybug")
-            }
-            .tint(.indigo)
         }
     }
 

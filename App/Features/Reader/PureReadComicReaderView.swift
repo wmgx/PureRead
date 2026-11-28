@@ -18,6 +18,11 @@ struct PureReadComicReaderView: View {
     @State private var cropWhiteBorders: Bool = false
     @State private var dimOpacity: Double = 0.0
     @State private var zoomScale: CGFloat = 1.0
+    @State private var lastZoomScale: CGFloat = 1.0
+    @State private var panOffset: CGSize = .zero
+    @State private var lastPanOffset: CGSize = .zero
+    @State private var pageDragX: CGFloat = 0
+    @State private var webtoonScrollToken = UUID()
     @State private var currentPanels: [CGRect] = []
     @State private var currentPanelIndex: Int = 0
     @State private var showChrome: Bool = true
@@ -32,24 +37,32 @@ struct PureReadComicReaderView: View {
                     Text("正在加载漫画图包…").font(.caption).foregroundStyle(.white.opacity(0.75))
                 }
             } else if isVerticalWebtoon && !guidedMode {
-                ScrollView {
-                    LazyVStack(spacing: 2) {
-                        ForEach(Array(pageURLs.enumerated()), id: \.offset) { idx, url in
-                            if let img = loadEnhancedImage(at: url) {
-                                Image(uiImage: img)
-                                    .resizable()
-                                    .scaledToFit()
-                                    .frame(maxWidth: .infinity)
-                                    .onAppear { currentPageIndex = idx }
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(spacing: 2) {
+                            ForEach(Array(pageURLs.enumerated()), id: \.offset) { idx, url in
+                                if let img = loadEnhancedImage(at: url) {
+                                    Image(uiImage: img)
+                                        .resizable()
+                                        .scaledToFit()
+                                        .frame(maxWidth: .infinity)
+                                        .id(idx)
+                                        .onAppear { currentPageIndex = idx }
+                                }
                             }
                         }
                     }
-                }
-                .onTapGesture {
-                    withAnimation(.easeInOut(duration: 0.18)) { showChrome.toggle() }
+                    .onChange(of: webtoonScrollToken) { _ in
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            proxy.scrollTo(currentPageIndex, anchor: .top)
+                        }
+                    }
+                    .onTapGesture {
+                        withAnimation(.easeInOut(duration: 0.18)) { showChrome.toggle() }
+                    }
                 }
             } else {
-                // 单页或智能分格导览视图
+                // 单页或智能分格导览视图（支持 RTL/LTR 左右滑动与三分点击、累进缩放 + 放大拖拽）
                 GeometryReader { geo in
                     if pageURLs.indices.contains(currentPageIndex),
                        let rawImg = loadEnhancedImage(at: pageURLs[currentPageIndex]) {
@@ -58,22 +71,93 @@ struct PureReadComicReaderView: View {
                             .resizable()
                             .scaledToFit()
                             .scaleEffect(zoomScale)
+                            .offset(
+                                x: zoomScale > 1.02 ? panOffset.width : pageDragX,
+                                y: zoomScale > 1.02 ? panOffset.height : 0
+                            )
                             .frame(width: geo.size.width, height: geo.size.height)
                             .contentShape(Rectangle())
                             .gesture(
                                 MagnificationGesture()
-                                    .onChanged { val in zoomScale = min(max(1.0, val), 3.5) }
+                                    .onChanged { val in
+                                        zoomScale = min(max(1.0, lastZoomScale * val), 3.5)
+                                    }
+                                    .onEnded { _ in
+                                        if zoomScale <= 1.02 {
+                                            withAnimation(.spring(response: 0.25)) {
+                                                zoomScale = 1.0
+                                                lastZoomScale = 1.0
+                                                panOffset = .zero
+                                                lastPanOffset = .zero
+                                            }
+                                        } else {
+                                            lastZoomScale = zoomScale
+                                        }
+                                    }
+                            )
+                            .simultaneousGesture(
+                                DragGesture(minimumDistance: 12)
+                                    .onChanged { value in
+                                        if zoomScale > 1.02 {
+                                            let maxX = geo.size.width * (zoomScale - 1) * 0.55
+                                            let maxY = geo.size.height * (zoomScale - 1) * 0.55
+                                            panOffset = CGSize(
+                                                width: min(maxX, max(-maxX, lastPanOffset.width + value.translation.width)),
+                                                height: min(maxY, max(-maxY, lastPanOffset.height + value.translation.height))
+                                            )
+                                        } else if abs(value.translation.width) > abs(value.translation.height) * 1.25 {
+                                            pageDragX = value.translation.width * 0.65
+                                        }
+                                    }
+                                    .onEnded { value in
+                                        if zoomScale > 1.02 {
+                                            lastPanOffset = panOffset
+                                        } else {
+                                            let dx = value.translation.width
+                                            let dy = value.translation.height
+                                            let predicted = value.predictedEndTranslation.width
+                                            withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                                                pageDragX = 0
+                                            }
+                                            guard abs(dx) > abs(dy) * 1.25, abs(dx) > 42 || abs(predicted) > 100 else { return }
+                                            let goNext = isRTL ? (dx > 0) : (dx < 0)
+                                            if guidedMode {
+                                                if goNext { advanceGuidedPanel() } else { retreatGuidedPanel() }
+                                            } else {
+                                                goToPage(currentPageIndex + (goNext ? 1 : -1))
+                                            }
+                                        }
+                                    }
                             )
                             .onTapGesture(count: 2) {
                                 withAnimation(.spring(response: 0.25)) {
-                                    zoomScale = zoomScale > 1.1 ? 1.0 : 2.0
+                                    if zoomScale > 1.1 {
+                                        zoomScale = 1.0
+                                        lastZoomScale = 1.0
+                                        panOffset = .zero
+                                        lastPanOffset = .zero
+                                    } else {
+                                        zoomScale = 2.0
+                                        lastZoomScale = 2.0
+                                    }
                                 }
                             }
-                            .onTapGesture {
-                                if guidedMode {
-                                    advanceGuidedPanel()
-                                } else {
+                            .readingSpatialTap { location in
+                                let nx = location.x / max(1, geo.size.width)
+                                if nx > 0.34 && nx < 0.66 {
                                     withAnimation(.easeInOut(duration: 0.18)) { showChrome.toggle() }
+                                    return
+                                }
+                                if showChrome {
+                                    withAnimation(.easeInOut(duration: 0.18)) { showChrome = false }
+                                    return
+                                }
+                                let tappedRight = nx >= 0.66
+                                let goNext = isRTL ? !tappedRight : tappedRight
+                                if guidedMode {
+                                    if goNext { advanceGuidedPanel() } else { retreatGuidedPanel() }
+                                } else {
+                                    goToPage(currentPageIndex + (goNext ? 1 : -1))
                                 }
                             }
                     }
@@ -235,8 +319,27 @@ struct PureReadComicReaderView: View {
         }
     }
 
+    private func retreatGuidedPanel() {
+        if currentPanelIndex > 0 {
+            currentPanelIndex -= 1
+        } else if currentPageIndex > 0 {
+            goToPage(currentPageIndex - 1)
+            currentPanelIndex = max(0, currentPanels.count - 1)
+        } else {
+            Toast.show("已是第一页")
+        }
+    }
+
     private func goToPage(_ target: Int) {
         guard pageURLs.indices.contains(target) else { return }
+        zoomScale = 1.0
+        lastZoomScale = 1.0
+        panOffset = .zero
+        lastPanOffset = .zero
+        pageDragX = 0
         currentPageIndex = target
+        if isVerticalWebtoon && !guidedMode {
+            webtoonScrollToken = UUID()
+        }
     }
 }

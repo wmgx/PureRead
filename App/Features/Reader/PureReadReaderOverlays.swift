@@ -359,8 +359,12 @@ struct PureReadReaderFloatingAudioCapsule: View {
 
     var body: some View {
         GeometryReader { geo in
-            let maxUp = -max(80, geo.size.height * 0.55)
             let baseBottom: CGFloat = liftForBottomChrome ? 210 : 42
+            let maxUp = -max(60, geo.size.height - baseBottom - 120)
+            let clampedVertical = min(0, max(maxUp, verticalOffset + dragDelta.height))
+            let horizontalFollow: CGFloat = isCollapsed
+                ? (dockTrailing ? min(0, max(-36, dragDelta.width)) : max(0, min(36, dragDelta.width)))
+                : dragDelta.width
 
             ZStack(alignment: .bottom) {
                 // 当用户边听边自由翻到其他章节时，底部中央浮出「原进度 | × | 从本页听」胶囊
@@ -420,36 +424,29 @@ struct PureReadReaderFloatingAudioCapsule: View {
                 }
                 .padding(.horizontal, isCollapsed ? 0 : 14)
                 .padding(.bottom, baseBottom)
-                .offset(
-                    x: isCollapsed ? 0 : dragDelta.width * 0.35,
-                    y: min(0, max(maxUp, verticalOffset + dragDelta.height))
-                )
-                .gesture(
+                .offset(x: horizontalFollow, y: clampedVertical)
+                .highPriorityGesture(
                     DragGesture(minimumDistance: 10)
                         .onChanged { value in
                             dragDelta = value.translation
                         }
                         .onEnded { value in
                             let clampedY = min(0, max(maxUp, verticalOffset + value.translation.height))
-                            verticalOffset = clampedY
-                            if isCollapsed {
-                                if (dockTrailing && value.translation.width < -24) || (!dockTrailing && value.translation.width > 24) {
-                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                                verticalOffset = clampedY
+                                if isCollapsed {
+                                    if (dockTrailing && value.translation.width < -22) || (!dockTrailing && value.translation.width > 22) {
                                         isCollapsed = false
                                     }
-                                }
-                            } else {
-                                if (dockTrailing && value.translation.width > 36) || (!dockTrailing && value.translation.width < -36) {
-                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                                } else {
+                                    if (dockTrailing && value.translation.width > 40) || (!dockTrailing && value.translation.width < -40) {
                                         isCollapsed = true
-                                    }
-                                } else if abs(value.translation.width) > geo.size.width * 0.32 {
-                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                                    } else if abs(value.translation.width) > geo.size.width * 0.34 {
                                         dockTrailing = value.translation.width > 0
                                     }
                                 }
+                                dragDelta = .zero
                             }
-                            dragDelta = .zero
                         }
                 )
             }
@@ -657,9 +654,32 @@ struct PureReadQuickTimerHalfSheet: View {
             }
 
             VStack(spacing: 8) {
+                Button {
+                    audio.setSleepTimer(minutes: nil)
+                    audio.stopAfterCurrentChapter = true
+                    dismiss()
+                } label: {
+                    HStack {
+                        Text("播完本章停止")
+                            .font(.subheadline.weight(audio.stopAfterCurrentChapter ? .semibold : .regular))
+                            .foregroundStyle(ReadingTheme.ink)
+                        Spacer()
+                        if audio.stopAfterCurrentChapter {
+                            Image(systemName: "checkmark")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(ReadingTheme.accent)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+                    .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(.plain)
+
                 ForEach(options, id: \.0) { label, mins in
-                    let active = audio.sleepMinutesRemaining == mins
+                    let active = !audio.stopAfterCurrentChapter && audio.sleepMinutesRemaining == mins
                     Button {
+                        audio.stopAfterCurrentChapter = false
                         audio.setSleepTimer(minutes: mins)
                         dismiss()
                     } label: {
@@ -685,7 +705,7 @@ struct PureReadQuickTimerHalfSheet: View {
         }
         .padding(18)
         .background(ReadingTheme.canvas.ignoresSafeArea())
-        .readingScrollableHalfSheet(fraction: 0.52)
+        .readingScrollableHalfSheet(fraction: 0.58)
     }
 }
 

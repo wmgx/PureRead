@@ -27,6 +27,7 @@ struct PureReadStatisticsView: View {
     @State private var snapshot: PureReadReadingStatsSnapshot? = nil
     @State private var period: Period = .week
     @State private var selectedBucketID: String? = nil
+    @State private var selectedHeatmapDay: PureReadHeatmapDay? = nil
     @State private var showShareCardSheet = false
 
     private var shortDateLabel: String {
@@ -490,13 +491,11 @@ struct PureReadStatisticsView: View {
                     .foregroundStyle(ReadingTheme.secondaryInk)
             }
 
-            HStack(alignment: .bottom, spacing: buckets.count > 8 ? 5 : 10) {
-                ForEach(buckets) { bucket in
-                    let isSelected = selectedBucketID == bucket.id || (selectedBucketID == nil && bucket.isHighlight)
-                    let ratio = CGFloat(bucket.seconds) / CGFloat(maxSec)
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.15)) { selectedBucketID = bucket.id }
-                    } label: {
+            GeometryReader { geo in
+                HStack(alignment: .bottom, spacing: buckets.count > 8 ? 5 : 10) {
+                    ForEach(buckets) { bucket in
+                        let isSelected = selectedBucketID == bucket.id || (selectedBucketID == nil && bucket.isHighlight)
+                        let ratio = CGFloat(bucket.seconds) / CGFloat(maxSec)
                         VStack(spacing: 6) {
                             Text(bucket.seconds > 0 ? shortBarValue(bucket.seconds) : "")
                                 .font(.system(size: buckets.count > 8 ? 8 : 10, weight: .medium).monospacedDigit())
@@ -516,11 +515,25 @@ struct PureReadStatisticsView: View {
                                 .lineLimit(1)
                         }
                         .frame(maxWidth: .infinity)
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            withAnimation(.easeInOut(duration: 0.12)) { selectedBucketID = bucket.id }
+                        }
                     }
-                    .buttonStyle(.plain)
                 }
+                .frame(height: 146, alignment: .bottom)
+                .gesture(
+                    DragGesture(minimumDistance: 6)
+                        .onChanged { val in
+                            guard !buckets.isEmpty else { return }
+                            let idx = min(buckets.count - 1, max(0, Int((val.location.x / max(1, geo.size.width)) * CGFloat(buckets.count))))
+                            if selectedBucketID != buckets[idx].id {
+                                selectedBucketID = buckets[idx].id
+                            }
+                        }
+                )
             }
-            .frame(height: 146, alignment: .bottom)
+            .frame(height: 146)
         }
         .padding(18)
         .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
@@ -538,9 +551,15 @@ struct PureReadStatisticsView: View {
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(ReadingTheme.ink)
                 Spacer()
-                Text("最近 84 天")
-                    .font(.caption)
-                    .foregroundStyle(ReadingTheme.secondaryInk)
+                if let picked = selectedHeatmapDay {
+                    Text("\(picked.dayKey) · \(formatDuration(picked.totalSeconds))")
+                        .font(.caption.monospacedDigit().weight(.medium))
+                        .foregroundStyle(ReadingTheme.ink)
+                } else {
+                    Text("最近 84 天（点击格子查看）")
+                        .font(.caption)
+                        .foregroundStyle(ReadingTheme.secondaryInk)
+                }
             }
 
             HStack(spacing: 0) {
@@ -567,10 +586,22 @@ struct PureReadStatisticsView: View {
                     ForEach(Array(weeks.enumerated()), id: \.offset) { _, week in
                         VStack(spacing: 4) {
                             ForEach(week) { day in
+                                let picked = selectedHeatmapDay?.dayKey == day.dayKey
                                 RoundedRectangle(cornerRadius: 3, style: .continuous)
                                     .fill(heatmapColor(level: day.intensityLevel))
+                                    .overlay {
+                                        if picked {
+                                            RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                                .strokeBorder(ReadingTheme.ink, lineWidth: 1.4)
+                                        }
+                                    }
                                     .frame(maxWidth: .infinity)
                                     .frame(height: 15)
+                                    .onTapGesture {
+                                        withAnimation(.easeInOut(duration: 0.12)) {
+                                            selectedHeatmapDay = picked ? nil : day
+                                        }
+                                    }
                             }
                         }
                     }

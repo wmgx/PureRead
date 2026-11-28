@@ -45,10 +45,12 @@ private enum PureReadSidebarDestination: String, CaseIterable, Identifiable, Has
 struct PureReadRootView: View {
     @EnvironmentObject private var container: PureReadAppContainer
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @AppStorage("pureread.defaultLaunchTab") private var defaultLaunchTab: Int = 0
 
     @State private var selectedTab: PureReadTab = .bookshelf
     @State private var sidebarSelection: PureReadSidebarDestination? = .bookshelf
     @State private var showMiniPlayerSheet = false
+    @State private var didApplyLaunchTab = false
 
     var body: some View {
         ZStack(alignment: .bottom) {
@@ -68,6 +70,21 @@ struct PureReadRootView: View {
         .tint(ReadingTheme.accent)
         .toggleStyle(SwitchToggleStyle(tint: ReadingTheme.toggleTint))
         .id(container.useOLEDPureBlack)
+        .onAppear {
+            guard !didApplyLaunchTab else { return }
+            didApplyLaunchTab = true
+            switch defaultLaunchTab {
+            case 1:
+                selectedTab = .search
+                sidebarSelection = .search
+            case 2:
+                selectedTab = .settings
+                sidebarSelection = .settings
+            default:
+                selectedTab = .bookshelf
+                sidebarSelection = .bookshelf
+            }
+        }
         .fullScreenCover(isPresented: $showMiniPlayerSheet) {
             let book = container.audioController.activeBook ?? PureReadBook(
                 bookUrl: "audio://current",
@@ -211,7 +228,19 @@ struct PureReadGlobalMiniAudioBar: View {
             .shadow(color: .black.opacity(0.10), radius: 14, y: 4)
             .padding(.horizontal, 16)
             .padding(.bottom, bottomInset)
+            .contentShape(Rectangle())
             .onTapGesture { onExpand() }
+            .gesture(
+                DragGesture(minimumDistance: 16)
+                    .onEnded { val in
+                        guard abs(val.translation.height) > abs(val.translation.width) * 1.2 else { return }
+                        if val.translation.height < -24 {
+                            onExpand()
+                        } else if val.translation.height > 44 {
+                            audio.stop()
+                        }
+                    }
+            )
             .transition(.move(edge: .bottom).combined(with: .opacity))
             .animation(.easeInOut(duration: 0.2), value: audio.hasActiveSession)
         }

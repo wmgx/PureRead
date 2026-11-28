@@ -6,6 +6,7 @@ import PureReadRuleEngine
 /// 「我的」主页面：极简墨黑纸白卡片式分组布局（iPad 自动居中 760pt 宽）。
 struct PureReadSettingsView: View {
     @EnvironmentObject private var container: PureReadAppContainer
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var highlightCount: Int = 0
     @State private var aiModelLabel: String = "未设置"
 
@@ -170,7 +171,7 @@ struct PureReadSettingsView: View {
                 .padding(.bottom, container.audioController.hasActiveSession ? 104 : 32)
             }
             .background(ReadingTheme.profileCanvas.ignoresSafeArea())
-            .navigationBarHidden(true)
+            .readingHideNavBar(when: horizontalSizeClass != .regular)
             .task {
                 await refreshSummaryBadges()
             }

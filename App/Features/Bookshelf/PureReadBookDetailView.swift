@@ -29,6 +29,9 @@ struct PureReadBookDetailView: View {
     @State private var showFootprintSheet = false
     @State private var audioChapterBody = ""
     @State private var currentBookOverride: PureReadBook? = nil
+    @State private var pendingReaderChapterIndex: Int? = nil
+    @State private var pendingReaderBookTarget: PureReadBook? = nil
+    @State private var pendingOpenFullTOC = false
 
     private var savedBook: PureReadBook? {
         container.books.first { $0.bookUrl == (currentBookOverride?.bookUrl ?? book.bookUrl) }
@@ -141,14 +144,14 @@ struct PureReadBookDetailView: View {
         .sheet(isPresented: $showDownloadOptionsSheet) {
             downloadOptionsSheet
         }
-        .sheet(isPresented: $showFullTOCSheet) {
+        .sheet(isPresented: $showFullTOCSheet, onDismiss: flushPendingModalNavigation) {
             PureReadFullTOCSheet(
                 bookName: displayBook.name,
                 chapters: chapters,
                 currentChapterIndex: displayBook.currentChapterIndex
             ) { idx in
+                pendingReaderChapterIndex = idx
                 showFullTOCSheet = false
-                openAtChapter(idx)
             }
         }
         .sheet(isPresented: $showEditInfoSheet) {
@@ -160,14 +163,14 @@ struct PureReadBookDetailView: View {
                 }
             }
         }
-        .sheet(isPresented: $showAuthorWorksSheet) {
+        .sheet(isPresented: $showAuthorWorksSheet, onDismiss: flushPendingModalNavigation) {
             PureReadAuthorWorksSheet(author: displayBook.author) { picked in
+                pendingReaderBookTarget = picked
                 showAuthorWorksSheet = false
-                openAtBook(picked)
             }
             .environmentObject(container)
         }
-        .sheet(isPresented: $showAICompanionSheet) {
+        .sheet(isPresented: $showAICompanionSheet, onDismiss: flushPendingModalNavigation) {
             PureReadAICompanionSheet(
                 book: displayBook,
                 chapters: chapters,
@@ -176,8 +179,8 @@ struct PureReadBookDetailView: View {
                 chapterBody: "",
                 initialExcerpt: nil,
                 onJumpToChapter: { idx in
+                    pendingReaderChapterIndex = idx
                     showAICompanionSheet = false
-                    openAtChapter(idx)
                 }
             )
             .environmentObject(container)
@@ -185,7 +188,7 @@ struct PureReadBookDetailView: View {
         .sheet(isPresented: $showFootprintSheet) {
             footprintListSheet
         }
-        .fullScreenCover(isPresented: $showAudioSheet) {
+        .fullScreenCover(isPresented: $showAudioSheet, onDismiss: flushPendingModalNavigation) {
             PureReadImmersiveAudioSheet(
                 audio: container.audioController,
                 book: displayBook,
@@ -193,10 +196,8 @@ struct PureReadBookDetailView: View {
                 chapterBody: audioChapterBody,
                 onRequestNextChapter: nil,
                 onOpenTOC: {
+                    pendingOpenFullTOC = true
                     showAudioSheet = false
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                        showFullTOCSheet = true
-                    }
                 }
             )
             .environmentObject(container)
@@ -726,6 +727,19 @@ struct PureReadBookDetailView: View {
             } else {
                 activeReaderBook = target
             }
+        }
+    }
+
+    private func flushPendingModalNavigation() {
+        if let idx = pendingReaderChapterIndex {
+            pendingReaderChapterIndex = nil
+            openAtChapter(idx)
+        } else if let target = pendingReaderBookTarget {
+            pendingReaderBookTarget = nil
+            openAtBook(target)
+        } else if pendingOpenFullTOC {
+            pendingOpenFullTOC = false
+            showFullTOCSheet = true
         }
     }
 
