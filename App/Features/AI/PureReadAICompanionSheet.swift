@@ -403,7 +403,7 @@ struct PureReadAICompanionSheet: View {
                     } label: {
                         Label(activeSection == .recap ? "立即更新前情提要" : "立即同步人物图鉴", systemImage: "arrow.triangle.2.circlepath")
                     }
-                    Section("分析窗口（防剧透）") {
+                    Section("分析范围") {
                         ForEach(AICharacterWindow.allCases) { w in
                             Button {
                                 characterWindow = w
@@ -425,36 +425,6 @@ struct PureReadAICompanionSheet: View {
                     Image(systemName: "ellipsis.circle")
                 }
             }
-        }
-    }
-
-    // MARK: - 公共组件：青绿防剧透护盾横幅
-
-    private var antiSpoilerBanner: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "shield.lefthalf.filled")
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(Color.teal)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("防剧透模式 · 仅基于已读正文")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(ReadingTheme.ink)
-                Text("截至：第 \(chapterIndex + 1) 章 · \(chapterTitle)")
-                    .font(.caption2)
-                    .foregroundStyle(ReadingTheme.secondaryInk)
-                    .lineLimit(1)
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .background(
-            Color.teal.opacity(0.11),
-            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-        )
-        .overlay {
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color.teal.opacity(0.24), lineWidth: 0.75)
         }
     }
 
@@ -518,14 +488,9 @@ struct PureReadAICompanionSheet: View {
                             .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                         }
 
-                        // 空状态推荐问题芯片（3 条全宽精致推荐卡）
+                        // 空状态推荐问题芯片（3 条全宽推荐卡，无需多余说明句）
                         if messages.isEmpty {
                             VStack(alignment: .leading, spacing: 8) {
-                                Text("围绕已读正文随时发问，严格防剧透：")
-                                    .font(.caption)
-                                    .foregroundStyle(ReadingTheme.secondaryInk)
-                                    .padding(.top, 4)
-
                                 ForEach(recommendedPrompts, id: \.self) { prompt in
                                     Button {
                                         inputText = prompt
@@ -738,8 +703,6 @@ struct PureReadAICompanionSheet: View {
     private var recapView: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                antiSpoilerBanner
-
                 // 若已有回顾但落后当前阅读章数，展示进度落后提示条
                 if let synced = recapSyncedChapter, synced < chapterIndex, !recapText.isEmpty {
                     HStack(spacing: 8) {
@@ -806,6 +769,13 @@ struct PureReadAICompanionSheet: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(isGeneratingRecap)
+
+                    if recapText.isEmpty {
+                        Text("仅回顾已读至第 \(chapterIndex + 1) 章的内容")
+                            .font(.caption2)
+                            .foregroundStyle(ReadingTheme.tertiaryInk)
+                            .frame(maxWidth: .infinity, alignment: .center)
+                    }
                 }
 
                 if let errorMessage, activeSection == .recap {
@@ -903,7 +873,7 @@ struct PureReadAICompanionSheet: View {
                         }
                     } label: {
                         HStack {
-                            Label("后台断点增量分析", systemImage: "cpu")
+                            Label("分析已读章节", systemImage: "cpu")
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle(ReadingTheme.ink)
                             Spacer()
@@ -940,7 +910,7 @@ struct PureReadAICompanionSheet: View {
                                     .font(.caption.weight(.medium))
                                     .readingSecondaryButtonStyle()
                                 } else if snap.state == .paused || snap.state == .failed {
-                                    Button("断点继续") {
+                                    Button("继续分析") {
                                         startBackgroundAnalysis(includeUnread: allowSpoilerWholeBook)
                                     }
                                     .font(.caption.weight(.medium))
@@ -1078,7 +1048,7 @@ struct PureReadAICompanionSheet: View {
                     Button {
                         startWindowCharacterAnalysis()
                     } label: {
-                        Label("AI 同步\(characterWindow.rawValue)", systemImage: "sparkles")
+                        Label("更新\(characterWindow.rawValue)", systemImage: "sparkles")
                             .font(.caption.weight(.medium))
                             .foregroundStyle(ReadingTheme.accent)
                             .padding(.horizontal, 10)
@@ -1093,10 +1063,10 @@ struct PureReadAICompanionSheet: View {
                         Image(systemName: "person.2.crop.square.stack")
                             .font(.largeTitle)
                             .foregroundStyle(ReadingTheme.tertiaryInk)
-                        Text(wiki.characters.isEmpty ? "尚未建立人物图鉴" : "未找到匹配的人物")
+                        Text(wiki.characters.isEmpty ? "还没有人物档案" : "未找到匹配的人物")
                             .font(.headline)
                             .foregroundStyle(ReadingTheme.ink)
-                        Text("点击右上角「同步」即可按防剧透窗口在后台提取人物小传与关系胶囊，不阻塞阅读。")
+                        Text("整理已读章节中的人物简介与关系")
                             .font(.caption)
                             .foregroundStyle(ReadingTheme.secondaryInk)
                             .multilineTextAlignment(.center)
@@ -1104,7 +1074,7 @@ struct PureReadAICompanionSheet: View {
                             Button {
                                 startWindowCharacterAnalysis()
                             } label: {
-                                Label("立即同步人物图鉴", systemImage: "sparkles")
+                                Label("整理人物档案", systemImage: "sparkles")
                                     .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(ReadingTheme.onAccent)
                                     .padding(.horizontal, 18)
@@ -1326,7 +1296,7 @@ struct PureReadAICompanionSheet: View {
                 chapters: chapters,
                 targetIndices: target.isEmpty ? [chapterIndex] : target
             )
-            Toast.show("已开始后台同步人物图鉴，可继续阅读")
+            Toast.show("正在后台整理人物，可继续阅读")
         }
     }
 
@@ -1435,17 +1405,17 @@ struct PureReadAICompanionSheet: View {
                 chapters: chapters,
                 targetIndices: targetIndices
             )
-            Toast.show("已启动后台分析，可关闭窗口继续阅读")
+            Toast.show("已开始后台分析，可继续阅读")
         }
     }
 
     private func jobStateLabel(_ state: PureReadAIJobState) -> String {
         switch state {
         case .idle: return "未开始"
-        case .running: return "后台分析中"
+        case .running: return "分析中"
         case .paused: return "已暂停"
         case .completed: return "已完成"
-        case .failed: return "遇到错误（已保留断点）"
+        case .failed: return "分析中断"
         }
     }
 
@@ -1749,7 +1719,7 @@ struct PureReadCharacterDetailView: View {
             }
 
             if character.summary.isEmpty {
-                Text("暂无人物小传，点击上方「AI 补全」即可基于已读正文生成防剧透档案。")
+                Text("暂无简介，点上方「AI 补全」生成。")
                     .font(.subheadline)
                     .foregroundStyle(ReadingTheme.secondaryInk)
                     .lineSpacing(5)
@@ -1776,9 +1746,6 @@ struct PureReadCharacterDetailView: View {
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(ReadingTheme.secondaryInk)
                     Spacer()
-                    Text("点任意人物直达")
-                        .font(.caption2)
-                        .foregroundStyle(ReadingTheme.tertiaryInk)
                 }
 
                 PureReadFlowWrap(spacing: 6) {
@@ -1876,7 +1843,7 @@ struct PureReadCharacterDetailView: View {
                 .buttonStyle(.plain)
 
                 if chapters.indices.contains(currentChapterIndex) {
-                    Text("防剧透至：\(chapters[currentChapterIndex].title)")
+                    Text("截至：\(chapters[currentChapterIndex].title)")
                         .font(.caption2)
                         .foregroundStyle(ReadingTheme.secondaryInk)
                         .lineLimit(1)

@@ -445,7 +445,7 @@ struct PureReadBookDetailView: View {
                     Label("AI 人物与前情", systemImage: "sparkles")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(ReadingTheme.ink)
-                    Text("防剧透小传与问答")
+                    Text("人物小传与问答")
                         .font(.caption2)
                         .foregroundStyle(ReadingTheme.secondaryInk)
                 }

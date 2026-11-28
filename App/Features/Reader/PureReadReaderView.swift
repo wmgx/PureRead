@@ -3789,7 +3789,7 @@ struct PureReadReaderView: View {
                         PureReadLabeledRow("任务状态", value: downloadStateText(snap.state))
                         PureReadLabeledRow("成功 / 目标", value: "\(snap.completedCount) / \(snap.totalTargetCount) 章")
                         if snap.promotedFromCacheCount > 0 {
-                            PureReadLabeledRow("缓存直转永久", value: "\(snap.promotedFromCacheCount) 章（零网络请求）")
+                            PureReadLabeledRow("复用已缓存", value: "\(snap.promotedFromCacheCount) 章")
                         }
                         if snap.failedCount > 0 {
                             PureReadLabeledRow("失败章节", value: "\(snap.failedCount) 章（未计入成功数）")
@@ -3873,7 +3873,7 @@ struct PureReadReaderView: View {
         ReadingNavigationStack {
             VStack {
                 HStack {
-                    TextField("全文搜索（支持防剧透与繁简）…", text: $ftsQuery)
+                    TextField("搜索本书内容…", text: $ftsQuery)
                         .textFieldStyle(.roundedBorder)
                     Button("搜索") {
                         Task { await runFTSSearch() }

@@ -200,7 +200,7 @@ final class PureReadE2EUITests: XCTestCase {
         saveScreenshot(named: "04c-ai-companion-chat")
 
         recapTab.tap()
-        XCTAssertTrue(app.staticTexts["防剧透模式 · 仅基于已读正文"].waitForExistence(timeout: 5), "AI 伴读缺少防剧透提示横幅")
+        XCTAssertTrue(app.buttons["生成前情提要"].waitForExistence(timeout: 5), "AI 伴读回顾页缺少生成前情提要按钮")
         saveScreenshot(named: "04-ai-companion-recap")
 
         let charTab = app.buttons["图鉴"].firstMatch

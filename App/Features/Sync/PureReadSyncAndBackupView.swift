@@ -89,7 +89,7 @@ struct PureReadSyncAndBackupView: View {
         } header: {
             Text("常用预设").textCase(nil)
         } footer: {
-            Text("兼容标准 WebDAV 服务（坚果云、AList、群晖、Nextcloud 等），支持标准 JSON 备份包互通。")
+            Text("支持坚果云、AList、群晖、Nextcloud 等标准 WebDAV 服务。")
         }
     }
 
@@ -118,7 +118,7 @@ struct PureReadSyncAndBackupView: View {
             TextField("用户名 / 邮箱", text: $webdavUser)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
-            SecureField("应用密码（保存在本机配置）", text: $webdavPassword)
+            SecureField("应用密码", text: $webdavPassword)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
             HStack {
@@ -154,7 +154,7 @@ struct PureReadSyncAndBackupView: View {
             Text("WebDAV 服务器配置")
                 .textCase(nil)
         } footer: {
-            Text("应用密码仅保存在本机应用配置，导出备份时自动脱敏。")
+            Text("密码仅存本地，导出备份时默认不包含。")
         }
     }
 
@@ -208,7 +208,7 @@ struct PureReadSyncAndBackupView: View {
             Text("iCloud 跨设备进度同步")
                 .textCase(nil)
         } footer: {
-            Text("按每本书最新阅读时间戳自动合并进度，避免多设备覆盖冲突。")
+            Text("自动保留最新阅读进度。")
         }
     }
 
@@ -218,7 +218,7 @@ struct PureReadSyncAndBackupView: View {
             Toggle("导出包含服务凭据（默认脱敏）", isOn: $includeSecrets).tint(ReadingTheme.toggleTint)
             Toggle("云端仅保留最近 10 份备份", isOn: $keepRecent10).tint(ReadingTheme.toggleTint)
             Toggle("开启 WebDAV 自动增量备份", isOn: $autoBackupWebDAV).tint(ReadingTheme.toggleTint)
-            Toggle("恢复时覆盖同名配置（关闭则智能合并）", isOn: $restoreOverwrite).tint(ReadingTheme.toggleTint)
+            Toggle("恢复时覆盖同名配置", isOn: $restoreOverwrite).tint(ReadingTheme.toggleTint)
 
             Button("导出本地完整备份（.zip）") {
                 Task {
@@ -245,7 +245,7 @@ struct PureReadSyncAndBackupView: View {
             Text("本地 ZIP 完整备份与恢复")
                 .textCase(nil)
         } footer: {
-            Text("备份包含：书架书籍与阅读进度、书源规则、正文净化规则、TTS 引擎配置、知识库划线批注及阅读统计会话。")
+            Text("包含书架进度、书源、净化规则、朗读配置与划线笔记。")
         }
     }
 

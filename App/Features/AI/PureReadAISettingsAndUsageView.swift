@@ -172,7 +172,7 @@ struct PureReadAISettingsAndUsageView: View {
         } header: {
             Text("接口").textCase(nil)
         } footer: {
-            Text("兼容 OpenAI Chat Completions 协议（如 DeepSeek、OpenAI、自建中转等），密钥仅保存在本机应用配置内。")
+            Text("支持 OpenAI 兼容接口（如 DeepSeek、OpenAI 等），密钥仅存本地。")
         }
     }
 
@@ -212,7 +212,7 @@ struct PureReadAISettingsAndUsageView: View {
         } header: {
             Text("按功能").textCase(nil)
         } footer: {
-            Text("每个 AI 功能均可单独指定模型与思考深度，留空则跟随上方全局默认配置。")
+            Text("可为各项功能单独指定模型，留空则使用默认配置。")
         }
     }
 
@@ -224,10 +224,10 @@ struct PureReadAISettingsAndUsageView: View {
                 .tint(ReadingTheme.toggleTint)
             Toggle("正文中点击人名与设定词查看卡片", isOn: $inlineEntityTap)
                 .tint(ReadingTheme.toggleTint)
-            Toggle("后台静默增量更新人物与设定", isOn: $silentAutoUpdate)
+            Toggle("阅读时自动更新人物与设定", isOn: $silentAutoUpdate)
                 .tint(ReadingTheme.toggleTint)
             if silentAutoUpdate {
-                Picker("静默更新频率", selection: $silentUpdateInterval) {
+                Picker("更新频率", selection: $silentUpdateInterval) {
                     Text("每 3 章").tag(3)
                     Text("每 5 章").tag(5)
                     Text("每 10 章").tag(10)
@@ -236,7 +236,7 @@ struct PureReadAISettingsAndUsageView: View {
         } header: {
             Text("阅读联动").textCase(nil)
         } footer: {
-            Text("开启后台静默更新后，将在阅读推进时低功耗增量整理人物档案与伏笔（不扫描私密书籍）。")
+            Text("阅读时按章节间隔自动更新人物档案，不涉及私密书架。")
         }
     }
 

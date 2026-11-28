@@ -177,7 +177,7 @@ struct PureReadTTSSettingsView: View {
         } header: {
             Text("对话配音").textCase(nil)
         } footer: {
-            Text("优先复用已生成的人物小传角色信息（零额外 Token 消耗），同音色开启音高微调后可自动区分旁白与角色对话。")
+            Text("优先使用已有的人物信息区分角色；开启音高微调可区分旁白与对话。")
         }
     }
 
@@ -559,7 +559,7 @@ struct PureReadPlaybackSettingsView: View {
             } header: {
                 Text("音质与节奏").textCase(nil)
             } footer: {
-                Text("\(eqPreset.subtitle)。段间停顿用于控制自然段之间的呼吸间隔。")
+                Text(eqPreset.subtitle)
             }
 
             Section {

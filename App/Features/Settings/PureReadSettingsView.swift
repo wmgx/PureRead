@@ -256,7 +256,7 @@ struct PureReadReplaceRulesView: View {
                         VStack(spacing: 8) {
                             Text("暂无替换净化规则")
                                 .font(.subheadline.weight(.medium))
-                            Text("可在阅读正文选中文字后一键添加净化规则，或点击右上角「+」新建或导入。")
+                            Text("可在正文中选中文字添加净化，或点右上角「+」新建。")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .multilineTextAlignment(.center)
@@ -617,16 +617,13 @@ struct PureReadStorageMaintenanceView: View {
             } header: {
                 Text("缓存与维护")
             } footer: {
-                Text("临时阅读缓存保存在可回收目录，主动离线下载保存在独立持久化目录，常规清理互不影响。")
+                Text("清理缓存不会删除已主动离线下载的章节。")
             }
 
             if let health = storageHealth {
-                Section("存储与数据库状态") {
-                    PureReadLabeledRow("本地与在线书籍", value: "\(container.books.count + container.privateBooks.count) 本")
-                    PureReadLabeledRow("WAL 读写分离", value: health.walEnabled ? "已开启" : "未开启")
-                    PureReadLabeledRow("并发读连接池", value: "\(health.readerPoolSize) 条")
-                    PureReadLabeledRow("数据结构版本", value: "v\(health.schemaVersion)")
-                    PureReadLabeledRow("主库 / WAL 占用", value: "\(formatBytes(health.databaseBytes)) / \(formatBytes(health.walBytes))")
+                Section("本地数据") {
+                    PureReadLabeledRow("书架与私密书籍", value: "\(container.books.count + container.privateBooks.count) 本")
+                    PureReadLabeledRow("数据库占用", value: formatBytes(health.databaseBytes + health.walBytes))
                 }
             }
         }
@@ -1100,7 +1097,7 @@ private struct PureReadStartupSettingsView: View {
             } header: {
                 Text("全局返回手势")
             } footer: {
-                Text("开启后从屏幕侧边向内轻滑可拉出带阻尼与轻震反馈的返回指示器，松手即可平滑返回上一页；关闭则恢复系统默认左滑返回。")
+                Text("从屏幕边缘向内轻滑即可返回上一页。")
             }
             Section("启动行为") {
                 Picker("默认启动页面", selection: $defaultTab) {
