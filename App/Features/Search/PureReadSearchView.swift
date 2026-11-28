@@ -1,7 +1,7 @@
 import SwiftUI
 import PureReadModels
 
-/// 「找书」发现与聚合搜索页：搜索历史、快捷发现入口、真封面卡片、排序切换与直达书籍详情页。
+/// 「找书」发现与聚合搜索页：与原版对齐的极简大标题、54pt 扁平大搜索卡、双扁平发现卡片（按书源浏览 + OPDS 书库）与发丝线次级行。
 struct PureReadSearchView: View {
     enum ResultSort: String, CaseIterable, Identifiable {
         case relevance = "综合"
@@ -14,11 +14,13 @@ struct PureReadSearchView: View {
     @AppStorage("pureread.searchHistoryJSON") private var historyJSON: String = "[]"
 
     @State private var keyword = ""
+    @State private var isSearchActive = false
     @State private var results: [PureReadSearchResult] = []
     @State private var hasSearched = false
     @State private var isSearching = false
     @State private var sortMode: ResultSort = .relevance
     @State private var searchTask: Task<Void, Never>? = nil
+    @FocusState private var searchFocused: Bool
 
     private var enabledSources: [PureReadBookSource] {
         container.sources.filter(\.enabled)
@@ -47,15 +49,14 @@ struct PureReadSearchView: View {
         ReadingNavigationStack {
             VStack(spacing: 0) {
                 PureReadPageHeader(title: "找书") {
-                    NavigationLink {
-                        PureReadSourcesView()
-                    } label: {
-                        PureReadToolbarIcon(systemName: "globe")
-                    }
-                    .buttonStyle(.plain)
+                    EmptyView()
                 }
 
-                searchInputBar
+                if isSearchActive || hasSearched {
+                    activeSearchBar
+                } else {
+                    idleSearchEntryCard
+                }
 
                 if isSearching {
                     HStack(spacing: 10) {
@@ -86,12 +87,39 @@ struct PureReadSearchView: View {
         }
     }
 
-    private var searchInputBar: some View {
+    private var idleSearchEntryCard: some View {
+        Button {
+            isSearchActive = true
+            searchFocused = true
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 18, weight: .medium))
+                    .foregroundStyle(ReadingTheme.ink)
+                Text("搜索书名或作者")
+                    .font(.body)
+                    .foregroundStyle(ReadingTheme.ink)
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(ReadingTheme.secondaryInk.opacity(0.65))
+            }
+            .padding(.horizontal, 18)
+            .frame(height: 54)
+            .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 20)
+        .padding(.bottom, 16)
+    }
+
+    private var activeSearchBar: some View {
         HStack(spacing: 10) {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
                     .foregroundStyle(ReadingTheme.secondaryInk)
                 TextField("搜索书名或作者", text: $keyword)
+                    .focused($searchFocused)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .submitLabel(.search)
@@ -108,29 +136,34 @@ struct PureReadSearchView: View {
                     .buttonStyle(.plain)
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            .background(ReadingTheme.groupedCanvas, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .padding(.horizontal, 14)
+            .frame(height: 44)
+            .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
-            Button("搜索") {
-                triggerSearch()
+            Button("取消") {
+                searchTask?.cancel()
+                isSearching = false
+                isSearchActive = false
+                hasSearched = false
+                keyword = ""
+                results = []
+                searchFocused = false
             }
             .font(.subheadline.weight(.medium))
-            .readingProminentButtonStyle()
-            .disabled(isSearching || keyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || enabledSources.isEmpty)
+            .foregroundStyle(ReadingTheme.ink)
         }
         .padding(.horizontal, 20)
-        .padding(.bottom, 12)
+        .padding(.bottom, 14)
     }
 
     private var discoveryHomeBody: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 22) {
+            VStack(alignment: .leading, spacing: 14) {
                 if !searchHistory.isEmpty {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
                             Text("最近搜索")
-                                .font(.subheadline.weight(.medium))
+                                .font(.footnote.weight(.medium))
                                 .foregroundStyle(ReadingTheme.secondaryInk)
                             Spacer()
                             Button("清空") { historyJSON = "[]" }
@@ -142,6 +175,7 @@ struct PureReadSearchView: View {
                                 ForEach(searchHistory, id: \.self) { term in
                                     Button {
                                         keyword = term
+                                        isSearchActive = true
                                         triggerSearch()
                                     } label: {
                                         Text(term)
@@ -149,69 +183,120 @@ struct PureReadSearchView: View {
                                             .foregroundStyle(ReadingTheme.ink)
                                             .padding(.horizontal, 12)
                                             .padding(.vertical, 6)
-                                            .background(ReadingTheme.accentSoft, in: Capsule())
+                                            .background(ReadingTheme.flatCard, in: Capsule())
                                     }
                                     .buttonStyle(.plain)
                                 }
                             }
                         }
                     }
+                    .padding(.bottom, 4)
                 }
 
-                PureReadSettingsSection(title: "发现与扩展书库") {
-                    NavigationLink {
-                        PureReadSourcesView()
-                    } label: {
-                        PureReadSettingsRow(
-                            title: "书源管理",
-                            icon: "globe",
-                            value: enabledSources.isEmpty ? "未配置" : "\(enabledSources.count) 条已启用"
-                        )
+                // 扁平主发现卡 1：按书源浏览
+                NavigationLink {
+                    PureReadSourcesView()
+                } label: {
+                    HStack(spacing: 14) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("按书源浏览")
+                                .font(.system(size: 17, weight: .semibold))
+                                .foregroundStyle(ReadingTheme.ink)
+                            Text(enabledSources.isEmpty ? "尚未启用书源 · 点击导入与管理书源规则" : "\(enabledSources.count) 个已启用来源 · 查看与管理各书源规则")
+                                .font(.footnote)
+                                .foregroundStyle(ReadingTheme.secondaryInk)
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(ReadingTheme.secondaryInk.opacity(0.65))
                     }
-                    .buttonStyle(.plain)
-
-                    NavigationLink {
-                        PureReadOPDSBrowserView()
-                    } label: {
-                        PureReadSettingsRow(title: "OPDS 在线书库", icon: "books.vertical")
-                    }
-                    .buttonStyle(.plain)
-
-                    NavigationLink {
-                        PureReadWiFiTransferView()
-                    } label: {
-                        PureReadSettingsRow(title: "Wi-Fi 局域网传书", icon: "wifi", showsSeparator: false)
-                    }
-                    .buttonStyle(.plain)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 18)
+                    .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                 }
+                .buttonStyle(.plain)
 
-                if enabledSources.isEmpty {
-                    VStack(spacing: 10) {
-                        Image(systemName: "magnifyingglass")
-                            .font(.title2)
-                            .foregroundStyle(ReadingTheme.secondaryInk)
-                        Text("尚未启用任何书源")
-                            .font(.subheadline.weight(.semibold))
+                // 扁平主发现卡 2：OPDS 书库
+                NavigationLink {
+                    PureReadOPDSBrowserView()
+                } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: "server.rack")
+                            .font(.system(size: 18, weight: .regular))
                             .foregroundStyle(ReadingTheme.ink)
-                        Text("点击上方「书源管理」通过链接、JSON 或本地文件导入书源后即可搜索全网书籍。")
-                            .font(.caption)
-                            .foregroundStyle(ReadingTheme.secondaryInk)
-                            .multilineTextAlignment(.center)
+                            .frame(width: 40, height: 40)
+                            .background(Color(uiColor: .tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("OPDS 书库")
+                                .font(.system(size: 17, weight: .semibold))
+                                .foregroundStyle(ReadingTheme.ink)
+                            Text("连接 Calibre、Komga、Kavita 或公版书库")
+                                .font(.caption)
+                                .foregroundStyle(ReadingTheme.secondaryInk)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                        }
+                        Spacer(minLength: 4)
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(ReadingTheme.secondaryInk.opacity(0.65))
                     }
-                    .frame(maxWidth: .infinity)
-                    .padding(24)
-                    .background(ReadingTheme.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 18, style: .continuous)
-                            .strokeBorder(ReadingTheme.separator.opacity(0.45), lineWidth: 0.5)
-                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 16)
+                    .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                 }
+                .buttonStyle(.plain)
+
+                Rectangle()
+                    .fill(ReadingTheme.separator)
+                    .frame(height: 0.5)
+                    .padding(.vertical, 6)
+
+                // 无框极简次级功能行（匹配原版风格）
+                NavigationLink {
+                    PureReadSourcesView()
+                } label: {
+                    flatSecondaryRow(title: "管理书源", icon: "globe", value: enabledSources.isEmpty ? nil : "\(container.sources.count) 条")
+                }
+                .buttonStyle(.plain)
+
+                NavigationLink {
+                    PureReadWiFiTransferView()
+                } label: {
+                    flatSecondaryRow(title: "Wi-Fi 局域网传书", icon: "wifi", value: nil)
+                }
+                .buttonStyle(.plain)
             }
             .padding(.horizontal, 20)
             .frame(maxWidth: 760)
             .frame(maxWidth: .infinity)
             .padding(.bottom, container.audioController.hasActiveSession ? 96 : 24)
         }
+    }
+
+    private func flatSecondaryRow(title: String, icon: String, value: String?) -> some View {
+        HStack(spacing: 14) {
+            Image(systemName: icon)
+                .font(.system(size: 18, weight: .regular))
+                .foregroundStyle(ReadingTheme.ink)
+                .frame(width: 24)
+            Text(title)
+                .font(.body)
+                .foregroundStyle(ReadingTheme.ink)
+            Spacer()
+            if let value {
+                Text(value)
+                    .font(.subheadline)
+                    .foregroundStyle(ReadingTheme.secondaryInk)
+            }
+            Image(systemName: "chevron.right")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(ReadingTheme.secondaryInk.opacity(0.65))
+        }
+        .padding(.vertical, 10)
+        .contentShape(Rectangle())
     }
 
     private var resultsBody: some View {
@@ -239,11 +324,13 @@ struct PureReadSearchView: View {
                     Image(systemName: "doc.text.magnifyingglass")
                         .font(.title2)
                         .foregroundStyle(ReadingTheme.secondaryInk)
-                    Text("未找到与「\(keyword)」相关的书籍")
+                    Text(enabledSources.isEmpty ? "请先导入并启用书源后再搜索" : "未找到与「\(keyword)」相关的书籍")
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(ReadingTheme.ink)
-                    Button("重新搜索") { triggerSearch() }
-                        .readingSecondaryButtonStyle()
+                    if !enabledSources.isEmpty {
+                        Button("重新搜索") { triggerSearch() }
+                            .readingSecondaryButtonStyle()
+                    }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -259,7 +346,7 @@ struct PureReadSearchView: View {
                                         title: hit.title,
                                         author: hit.author,
                                         coverURL: hit.coverURL,
-                                        cornerRadius: 7
+                                        cornerRadius: 5
                                     )
                                     .frame(width: 56, height: 78)
 
@@ -283,7 +370,7 @@ struct PureReadSearchView: View {
                                                 .foregroundStyle(ReadingTheme.secondaryInk)
                                                 .padding(.horizontal, 7)
                                                 .padding(.vertical, 2)
-                                                .background(ReadingTheme.accentSoft, in: Capsule())
+                                                .background(ReadingTheme.flatCard, in: Capsule())
                                         }
 
                                         Text("\(hit.author.isEmpty ? "未知作者" : hit.author) · \(hit.sourceName)")

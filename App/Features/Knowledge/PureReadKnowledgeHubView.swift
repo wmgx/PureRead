@@ -2,11 +2,12 @@ import PureReadFoundation
 import SwiftUI
 import UIKit
 
-/// 笔记与摘录中心：4 项指标概览条、全部/想法/每日回顾分栏、按书与颜色筛选、暗色自适应划线色与真图片金句卡片分享。
+/// 笔记与摘录中心：严格对齐原版视觉信息流（顶部搜索框 → 通栏 4 指标概览条 → 4 分栏控制 → 按书筛选胶囊 → 快捷筛选 + 5 枚纯圆点色标）。
 struct PureReadKnowledgeHubView: View {
     enum HubTab: String, CaseIterable, Identifiable {
-        case all = "全部"
-        case notes = "想法"
+        case all = "全部摘录"
+        case notes = "有想法"
+        case bookmarks = "书签"
         case review = "每日回顾"
         var id: String { rawValue }
     }
@@ -19,6 +20,9 @@ struct PureReadKnowledgeHubView: View {
     @State private var searchText = ""
     @State private var selectedColor: HighlightColor? = nil
     @State private var selectedBookName: String? = nil
+    @State private var quickOnlyNotes = false
+    @State private var isSelecting = false
+    @State private var selectedIDs: Set<String> = []
     @State private var selectedForCard: ReadingHighlight? = nil
     @State private var reviewIndex: Int = 0
 
@@ -28,7 +32,7 @@ struct PureReadKnowledgeHubView: View {
 
     private var filtered: [ReadingHighlight] {
         highlights.filter { item in
-            if activeTab == .notes && !item.hasNote { return false }
+            if (activeTab == .notes || quickOnlyNotes) && !item.hasNote { return false }
             if let selectedColor, item.color != selectedColor { return false }
             if let selectedBookName, item.bookName != selectedBookName { return false }
             let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -42,7 +46,8 @@ struct PureReadKnowledgeHubView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            metricsStrip
+            topSearchBar
+            fullBleedMetricsStrip
 
             Picker("视图", selection: $activeTab) {
                 ForEach(HubTab.allCases) { tab in
@@ -51,13 +56,20 @@ struct PureReadKnowledgeHubView: View {
             }
             .pickerStyle(.segmented)
             .padding(.horizontal, 20)
+            .padding(.top, 12)
             .padding(.bottom, 10)
 
             if activeTab == .review {
                 dailyReviewDeck
+            } else if activeTab == .bookmarks {
+                bookmarksPlaceholder
             } else {
-                filterControlsBar
+                bookAndColorFilterRows
                 highlightListBody
+            }
+
+            if isSelecting {
+                batchSelectBar
             }
         }
         .background(ReadingTheme.canvas.ignoresSafeArea())
@@ -65,24 +77,12 @@ struct PureReadKnowledgeHubView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .navigationBarTrailing) {
-                if !distinctBooks.isEmpty {
-                    Menu {
-                        Button("全部书籍") { selectedBookName = nil }
-                        Divider()
-                        ForEach(distinctBooks, id: \.self) { name in
-                            Button {
-                                selectedBookName = name
-                            } label: {
-                                HStack {
-                                    Text(name)
-                                    if selectedBookName == name { Image(systemName: "checkmark") }
-                                }
-                            }
-                        }
-                    } label: {
-                        Image(systemName: selectedBookName == nil ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill")
-                    }
+                Button(isSelecting ? "完成" : "多选") {
+                    isSelecting.toggle()
+                    if !isSelecting { selectedIDs.removeAll() }
                 }
+                .font(.subheadline)
+
                 Button {
                     Task {
                         let md = await container.highlightStore.exportMarkdown(for: filtered)
@@ -105,26 +105,44 @@ struct PureReadKnowledgeHubView: View {
         }
     }
 
-    private var metricsStrip: some View {
+    private var topSearchBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(ReadingTheme.secondaryInk)
+            TextField("搜索摘录、想法、标签或书名", text: $searchText)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            if !searchText.isEmpty {
+                Button { searchText = "" } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(ReadingTheme.secondaryInk)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 38)
+        .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .padding(.horizontal, 20)
+        .padding(.top, 8)
+        .padding(.bottom, 10)
+    }
+
+    private var fullBleedMetricsStrip: some View {
         let noteCount = highlights.filter(\.hasNote).count
-        let tagCount = Set(highlights.flatMap(\.tags)).count
         return HStack(spacing: 0) {
             metricCell(value: "\(highlights.count)", label: "摘录")
             metricDivider
             metricCell(value: "\(noteCount)", label: "想法")
             metricDivider
-            metricCell(value: "\(distinctBooks.count)", label: "书籍")
+            metricCell(value: "0", label: "书签")
             metricDivider
-            metricCell(value: "\(tagCount)", label: "标签")
+            metricCell(value: "\(distinctBooks.count)", label: "书籍")
         }
         .padding(.vertical, 10)
-        .background(ReadingTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(ReadingTheme.separator.opacity(0.45), lineWidth: 0.5)
-        }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 12)
+        .background(ReadingTheme.flatCard.opacity(0.85))
+        .overlay(alignment: .top) { Rectangle().fill(ReadingTheme.separator.opacity(0.6)).frame(height: 0.5) }
+        .overlay(alignment: .bottom) { Rectangle().fill(ReadingTheme.separator.opacity(0.6)).frame(height: 0.5) }
     }
 
     private func metricCell(value: String, label: String) -> some View {
@@ -145,56 +163,108 @@ struct PureReadKnowledgeHubView: View {
             .frame(width: 0.5, height: 22)
     }
 
-    private var filterControlsBar: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass")
-                    .foregroundStyle(ReadingTheme.secondaryInk)
-                TextField("搜索摘录、批注或书名", text: $searchText)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                if !searchText.isEmpty {
-                    Button { searchText = "" } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(ReadingTheme.secondaryInk)
+    private var bookAndColorFilterRows: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Menu {
+                    Button("全部书籍") { selectedBookName = nil }
+                    Divider()
+                    ForEach(distinctBooks, id: \.self) { name in
+                        Button {
+                            selectedBookName = name
+                        } label: {
+                            HStack {
+                                Text(name)
+                                if selectedBookName == name { Image(systemName: "checkmark") }
+                            }
+                        }
                     }
-                    .buttonStyle(.plain)
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "books.vertical")
+                            .font(.caption)
+                        Text("按书筛选：\(selectedBookName ?? "全部书籍")")
+                            .font(.caption.weight(.medium))
+                            .lineLimit(1)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                    .foregroundStyle(ReadingTheme.ink)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(ReadingTheme.flatCard, in: Capsule())
                 }
+                Spacer()
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(ReadingTheme.groupedCanvas, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
             .padding(.horizontal, 20)
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    if let book = selectedBookName {
+            HStack(spacing: 8) {
+                compactPill("全部", active: !quickOnlyNotes && selectedColor == nil) {
+                    quickOnlyNotes = false
+                    selectedColor = nil
+                }
+                compactPill("有想法", active: quickOnlyNotes) {
+                    quickOnlyNotes.toggle()
+                }
+                Rectangle()
+                    .fill(ReadingTheme.separator)
+                    .frame(width: 0.5, height: 18)
+                    .padding(.horizontal, 2)
+
+                // 5 枚紧凑纯色圆点（一屏完整展示，零裁切）
+                HStack(spacing: 10) {
+                    ForEach(HighlightColor.allCases, id: \.self) { color in
+                        let active = selectedColor == color
                         Button {
-                            selectedBookName = nil
+                            selectedColor = (selectedColor == color) ? nil : color
                         } label: {
-                            Label(book, systemImage: "xmark")
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(ReadingTheme.onAccent)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(ReadingTheme.accentFill, in: Capsule())
+                            ZStack {
+                                Circle()
+                                    .fill(swiftColor(color))
+                                    .frame(width: 22, height: 22)
+                                    .overlay {
+                                        Circle()
+                                            .strokeBorder(active ? ReadingTheme.accent : Color.black.opacity(0.08), lineWidth: active ? 2 : 0.5)
+                                    }
+                                if active {
+                                    Image(systemName: "checkmark")
+                                        .font(.system(size: 9, weight: .bold))
+                                        .foregroundStyle(.white)
+                                }
+                            }
                         }
                         .buttonStyle(.plain)
                     }
-                    filterChip(title: "全部颜色", active: selectedColor == nil) {
-                        selectedColor = nil
-                    }
-                    ForEach(HighlightColor.allCases, id: \.self) { color in
-                        filterChip(title: color.displayName, dotColor: swiftColor(color), active: selectedColor == color) {
-                            selectedColor = (selectedColor == color) ? nil : color
-                        }
-                    }
                 }
-                .padding(.horizontal, 20)
-                .padding(.vertical, 2)
+                Spacer()
             }
+            .padding(.horizontal, 20)
         }
-        .padding(.bottom, 8)
+        .padding(.bottom, 10)
+    }
+
+    private func compactPill(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(title, action: action)
+            .font(.caption.weight(active ? .semibold : .regular))
+            .foregroundStyle(active ? ReadingTheme.canvas : ReadingTheme.ink)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 6)
+            .background(active ? ReadingTheme.accent : ReadingTheme.flatCard, in: Capsule())
+    }
+
+    private var bookmarksPlaceholder: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "bookmark")
+                .font(.largeTitle)
+                .foregroundStyle(ReadingTheme.secondaryInk)
+            Text("暂无书签")
+                .font(.headline)
+                .foregroundStyle(ReadingTheme.ink)
+            Text("在阅读器菜单中收藏关键页码后将汇总于此。")
+                .font(.caption)
+                .foregroundStyle(ReadingTheme.secondaryInk)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var highlightListBody: some View {
@@ -232,8 +302,13 @@ struct PureReadKnowledgeHubView: View {
     }
 
     private func highlightCard(_ item: ReadingHighlight) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 6) {
+        let picked = selectedIDs.contains(item.id)
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                if isSelecting {
+                    Image(systemName: picked ? "checkmark.circle.fill" : "circle")
+                        .foregroundStyle(ReadingTheme.accent)
+                }
                 Circle()
                     .fill(swiftColor(item.color))
                     .frame(width: 9, height: 9)
@@ -272,14 +347,14 @@ struct PureReadKnowledgeHubView: View {
                     .foregroundStyle(ReadingTheme.secondaryInk)
                     .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(ReadingTheme.groupedCanvas, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .background(ReadingTheme.canvas, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
         }
         .padding(14)
-        .background(ReadingTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(ReadingTheme.separator.opacity(0.45), lineWidth: 0.5)
+        .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .onTapGesture {
+            guard isSelecting else { return }
+            if picked { selectedIDs.remove(item.id) } else { selectedIDs.insert(item.id) }
         }
         .contextMenu {
             Button {
@@ -302,6 +377,33 @@ struct PureReadKnowledgeHubView: View {
                 Label("删除", systemImage: "trash")
             }
         }
+    }
+
+    private var batchSelectBar: some View {
+        HStack {
+            Text("已选 \(selectedIDs.count) 条")
+                .font(.subheadline)
+                .foregroundStyle(ReadingTheme.secondaryInk)
+            Spacer()
+            Button(role: .destructive) {
+                let targets = highlights.filter { selectedIDs.contains($0.id) }
+                Task {
+                    for item in targets {
+                        try? await container.highlightStore.delete(id: item.id, bookUrl: item.bookUrl)
+                    }
+                    isSelecting = false
+                    selectedIDs.removeAll()
+                    await load()
+                }
+            } label: {
+                Label("删除所选", systemImage: "trash")
+            }
+            .disabled(selectedIDs.isEmpty)
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 12)
+        .background(.ultraThinMaterial)
+        .overlay(alignment: .top) { Rectangle().fill(ReadingTheme.separator).frame(height: 0.5) }
     }
 
     private var dailyReviewDeck: some View {
@@ -335,12 +437,7 @@ struct PureReadKnowledgeHubView: View {
                 }
                 .padding(24)
                 .frame(maxWidth: 640, alignment: .leading)
-                .background(ReadingTheme.surface, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 22, style: .continuous)
-                        .strokeBorder(ReadingTheme.separator.opacity(0.5), lineWidth: 0.6)
-                }
-                .shadow(color: .black.opacity(0.06), radius: 18, y: 6)
+                .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
                 .padding(.horizontal, 20)
 
                 HStack(spacing: 14) {
@@ -362,23 +459,6 @@ struct PureReadKnowledgeHubView: View {
                 Spacer()
             }
         }
-    }
-
-    private func filterChip(title: String, dotColor: Color? = nil, active: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 5) {
-                if let dotColor {
-                    Circle().fill(dotColor).frame(width: 7, height: 7)
-                }
-                Text(title)
-            }
-            .font(.caption.weight(active ? .semibold : .regular))
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .background(active ? ReadingTheme.accentFill : ReadingTheme.accentSoft, in: Capsule())
-            .foregroundStyle(active ? ReadingTheme.onAccent : ReadingTheme.ink)
-        }
-        .buttonStyle(.plain)
     }
 
     private func swiftColor(_ color: HighlightColor) -> Color {

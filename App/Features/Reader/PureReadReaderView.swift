@@ -78,6 +78,51 @@ private enum TOCOfflineFilter: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+private enum TOCDrawerTab: String, CaseIterable, Identifiable {
+    case catalog = "目录"
+    case bookmarks = "书签"
+    case highlights = "划线"
+    var id: String { rawValue }
+}
+
+private enum PureReadPaperTexture: String, CaseIterable, Identifiable {
+    case none = "无"
+    case xuan = "宣纸"
+    case kraft = "牛皮纸"
+    case parchment = "羊皮纸"
+    var id: String { rawValue }
+
+    var tintColor: Color {
+        switch self {
+        case .none: return Color(uiColor: .secondarySystemGroupedBackground)
+        case .xuan: return Color(red: 0.96, green: 0.94, blue: 0.89)
+        case .kraft: return Color(red: 0.89, green: 0.84, blue: 0.74)
+        case .parchment: return Color(red: 0.95, green: 0.91, blue: 0.81)
+        }
+    }
+
+    var overlayOpacity: Double {
+        switch self {
+        case .none: return 0
+        case .xuan: return 0.14
+        case .kraft: return 0.18
+        case .parchment: return 0.16
+        }
+    }
+}
+
+private struct PureReadTrailingRoundedRect: Shape {
+    var radius: CGFloat = 18
+    func path(in rect: CGRect) -> Path {
+        let bezier = UIBezierPath(
+            roundedRect: rect,
+            byRoundingCorners: [.topRight, .bottomRight],
+            cornerRadii: CGSize(width: radius, height: radius)
+        )
+        return Path(bezier.cgPath)
+    }
+}
+
 @MainActor
 final class PureReadSpeechHelper: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     @Published var isSpeaking = false
@@ -118,6 +163,7 @@ final class PureReadSpeechHelper: NSObject, ObservableObject, AVSpeechSynthesize
 struct PureReadReaderView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.colorScheme) private var colorScheme
     @EnvironmentObject private var container: PureReadAppContainer
 
     let book: PureReadBook
@@ -157,8 +203,11 @@ struct PureReadReaderView: View {
     @State private var lastDragEndedAt: Date = .distantPast
     @State private var sessionStartedAt: Date = Date()
     @State private var settingsTab: ReaderSettingsTab = .text
+    @State private var showMoreSettings: Bool = false
 
     // 目录搜索、排序、独立阅读/离线状态筛选与抽屉跟手位移
+    @State private var tocActiveTab: TOCDrawerTab = .catalog
+    @State private var tocHighlights: [ReadingHighlight] = []
     @State private var tocSearch = ""
     @State private var tocReversed = false
     @State private var tocReadFilter: TOCReadFilter = .all
@@ -190,6 +239,7 @@ struct PureReadReaderView: View {
     @AppStorage("pureread.showHeader") private var showHeader: Bool = true
     @AppStorage("pureread.showFooter") private var showFooter: Bool = true
     @AppStorage("pureread.theme") private var themeRaw: String = PureReadTheme.system.rawValue
+    @AppStorage("pureread.paperTexture") private var paperTextureRaw: String = PureReadPaperTexture.none.rawValue
     @AppStorage("pureread.pageMode") private var pageModeRaw: String = PureReadPageMode.cover.rawValue
     @AppStorage("pureread.returnToChapterStart") private var returnToChapterStart: Bool = false
     @AppStorage("pureread.useSystemBrightness") private var useSystemBrightness: Bool = true
@@ -204,6 +254,36 @@ struct PureReadReaderView: View {
 
     private var theme: PureReadTheme {
         PureReadTheme(rawValue: themeRaw) ?? .system
+    }
+
+    private var paperTexture: PureReadPaperTexture {
+        PureReadPaperTexture(rawValue: paperTextureRaw) ?? .none
+    }
+
+    private static let footerTimeFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.dateFormat = "HH:mm"
+        return df
+    }()
+
+    private static var windowSafeAreaInsets: UIEdgeInsets {
+        UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows)
+            .first(where: \.isKeyWindow)?
+            .safeAreaInsets ?? UIEdgeInsets(top: 54, left: 0, bottom: 20, right: 0)
+    }
+
+    private var batteryIconName: String {
+        UIDevice.current.isBatteryMonitoringEnabled = true
+        let level = UIDevice.current.batteryLevel
+        if level < 0 { return "battery.100" }
+        switch level {
+        case ..<0.2: return "battery.25"
+        case ..<0.55: return "battery.50"
+        case ..<0.85: return "battery.75"
+        default: return "battery.100"
+        }
     }
 
     private var pageMode: PureReadPageMode {
@@ -231,6 +311,12 @@ struct PureReadReaderView: View {
     var body: some View {
         ZStack {
             theme.backgroundColor.ignoresSafeArea()
+            if paperTexture != .none && theme != .slate && theme != .oled {
+                paperTexture.tintColor
+                    .opacity(paperTexture.overlayOpacity)
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+            }
 
             VStack(spacing: 0) {
                 if showHeader {
@@ -389,7 +475,7 @@ struct PureReadReaderView: View {
             )
             .environmentObject(container)
         }
-        .sheet(isPresented: $showAudioSheet) {
+        .fullScreenCover(isPresented: $showAudioSheet) {
             PureReadImmersiveAudioSheet(
                 audio: container.audioController,
                 book: book,
@@ -402,9 +488,22 @@ struct PureReadReaderView: View {
                     guard errorMessage == nil else { return nil }
                     let title = chapters.indices.contains(nextIdx) ? chapters[nextIdx].title : book.name
                     return (title: title, body: chapterBody)
+                },
+                onOpenTOC: {
+                    showAudioSheet = false
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                        withAnimation(.easeInOut(duration: 0.22)) {
+                            showTOCDrawer = true
+                        }
+                    }
                 }
             )
             .environmentObject(container)
+        }
+        .onChange(of: showTOCDrawer) { opened in
+            if opened {
+                Task { await reloadTOCHighlights() }
+            }
         }
         .sheet(isPresented: $showKnowledgeHub) {
             ReadingNavigationStack {
@@ -421,10 +520,11 @@ struct PureReadReaderView: View {
     // MARK: - 页眉与页脚
 
     private var readerHeaderBar: some View {
-        HStack(spacing: 8) {
-            Text(currentChapter?.title ?? book.name)
+        let hideDuplicateTitle = pageMode.isPaginated && currentPageIndex == 0
+        return HStack(spacing: 8) {
+            Text(hideDuplicateTitle ? book.name : (currentChapter?.title ?? book.name))
                 .font(.caption2)
-                .foregroundStyle(theme.textColor.opacity(0.6))
+                .foregroundStyle(theme.textColor.opacity(0.52))
                 .lineLimit(1)
             Spacer()
             if let snap = container.aiJobSnapshots[book.bookUrl], snap.state == .running {
@@ -450,7 +550,7 @@ struct PureReadReaderView: View {
                 } label: {
                     Label("章首", systemImage: "arrow.up.to.line")
                         .font(.caption2)
-                        .foregroundStyle(theme.textColor.opacity(0.7))
+                        .foregroundStyle(theme.textColor.opacity(0.65))
                 }
                 .buttonStyle(.plain)
             }
@@ -461,24 +561,37 @@ struct PureReadReaderView: View {
     }
 
     private var readerFooterBar: some View {
-        HStack {
-            Text(book.name)
-                .font(.caption2)
-                .foregroundStyle(theme.textColor.opacity(0.55))
-                .lineLimit(1)
-            Spacer()
-            if pageMode.isPaginated && !pages.isEmpty {
-                Text("第 \(currentPageIndex + 1)/\(pages.count) 页 · \(currentIndex + 1)/\(max(1, chapters.count)) 章")
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(theme.textColor.opacity(0.55))
-            } else {
-                Text("\(currentIndex + 1) / \(max(1, chapters.count)) 章")
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(theme.textColor.opacity(0.55))
+        VStack(spacing: 0) {
+            Rectangle()
+                .fill(theme.textColor.opacity(0.08))
+                .frame(height: 0.5)
+                .padding(.horizontal, horizontalPadding)
+
+            HStack(spacing: 8) {
+                Text(currentChapter?.title ?? book.name)
+                    .font(.system(size: 11))
+                    .foregroundStyle(theme.textColor.opacity(0.5))
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                if pageMode.isPaginated && !pages.isEmpty {
+                    Text("\(currentPageIndex + 1)/\(pages.count)")
+                        .font(.system(size: 11).monospacedDigit())
+                        .foregroundStyle(theme.textColor.opacity(0.52))
+                } else {
+                    Text("\(currentIndex + 1)/\(max(1, chapters.count))")
+                        .font(.system(size: 11).monospacedDigit())
+                        .foregroundStyle(theme.textColor.opacity(0.52))
+                }
+                Text(Self.footerTimeFormatter.string(from: Date()))
+                    .font(.system(size: 11).monospacedDigit())
+                    .foregroundStyle(theme.textColor.opacity(0.52))
+                Image(systemName: batteryIconName)
+                    .font(.system(size: 11))
+                    .foregroundStyle(theme.textColor.opacity(0.52))
             }
+            .padding(.horizontal, horizontalPadding)
+            .padding(.vertical, 7)
         }
-        .padding(.horizontal, horizontalPadding)
-        .padding(.vertical, 6)
     }
 
     // MARK: - 正文视口（滚动 / 覆盖 / 平滑 / 仿真 3D）
@@ -599,6 +712,7 @@ struct PureReadReaderView: View {
                         }
                         PureReadSelectableTextCanvas(
                             text: slice.text,
+                            chapterTitle: currentPageIndex == 0 ? currentChapter?.title : nil,
                             fontSize: fontSize,
                             lineSpacing: lineSpacing,
                             paragraphSpacing: paragraphSpacing,
@@ -750,7 +864,8 @@ struct PureReadReaderView: View {
     }
 
     private func paragraphView(_ paragraph: String) -> some View {
-        Text(paragraph)
+        let displayParagraph = paragraph.hasPrefix("\u{3000}") ? paragraph : "\u{3000}\u{3000}\(paragraph)"
+        return Text(displayParagraph)
             .font(.system(size: fontSize))
             .lineSpacing(lineSpacing)
             .foregroundStyle(theme.textColor)
@@ -793,42 +908,46 @@ struct PureReadReaderView: View {
     private var chromeOverlay: some View {
         let totalCh = max(1, chapters.count)
         let wholePct = Int((Double(currentIndex + 1) / Double(totalCh) * 100).rounded())
-        let isDarkReading = (theme == .slate || theme == .oled)
+        let isDarkReading = (theme == .slate || theme == .oled || (theme == .system && colorScheme == .dark))
 
         return VStack(spacing: 0) {
-            HStack(spacing: 12) {
+            HStack(spacing: 6) {
                 Button { dismiss() } label: {
                     Image(systemName: "chevron.left")
                         .font(.title3.weight(.semibold))
-                        .frame(width: 36, height: 36)
+                        .frame(width: 32, height: 34)
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     Text(book.name)
                         .font(.headline)
                         .lineLimit(1)
-                    Text("\(currentChapter?.title ?? "") · 全书 \(wholePct)%")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                    HStack(spacing: 4) {
+                        Text(currentChapter?.title ?? "")
+                            .lineLimit(1)
+                        Text("· 全书 \(wholePct)%")
+                            .fixedSize()
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 4)
                 Button {
                     themeRaw = isDarkReading ? PureReadTheme.paper.rawValue : PureReadTheme.slate.rawValue
                 } label: {
                     Image(systemName: isDarkReading ? "sun.max" : "moon")
-                        .frame(width: 34, height: 34)
+                        .frame(width: 32, height: 34)
                 }
                 Button {
                     aiExcerptDraft = nil
                     showAICompanion = true
                 } label: {
                     Image(systemName: "sparkles")
-                        .frame(width: 34, height: 34)
+                        .frame(width: 32, height: 34)
                 }
                 .accessibilityIdentifier("reader.aiButton")
                 Button { showSearchSheet = true } label: {
                     Image(systemName: "magnifyingglass")
-                        .frame(width: 34, height: 34)
+                        .frame(width: 32, height: 34)
                 }
                 Menu {
                     Button { showKnowledgeHub = true } label: {
@@ -844,7 +963,7 @@ struct PureReadReaderView: View {
                     }
                 } label: {
                     Image(systemName: "ellipsis.circle")
-                        .frame(width: 34, height: 34)
+                        .frame(width: 32, height: 34)
                 }
             }
             .foregroundStyle(ReadingTheme.ink)
@@ -942,6 +1061,8 @@ struct PureReadReaderView: View {
                         showDownloadSheet = true
                     }
                     toolbarButton(title: "设置", icon: "textformat.size") {
+                        showChrome = false
+                        showMoreSettings = false
                         showSettingsSheet = true
                     }
                 }
@@ -971,13 +1092,16 @@ struct PureReadReaderView: View {
         .buttonStyle(.plain)
     }
 
-    // MARK: - 左侧抽屉目录（跟手左滑收起 + 独立阅读/离线状态筛选 + 快速定位）
+    // MARK: - 左侧全高边缘抽屉目录（目录 / 书签 / 划线 + 筛选菜单 + 离线下载）
 
     private var tocDrawerOverlay: some View {
-        GeometryReader { geo in
+        let safeInsets = Self.windowSafeAreaInsets
+        return GeometryReader { geo in
             let drawerWidth: CGFloat = horizontalSizeClass == .regular
                 ? min(420, geo.size.width * 0.52)
-                : geo.size.width * 0.85
+                : geo.size.width * 0.84
+            let topInset = max(16, safeInsets.top + 8)
+            let bottomInset = max(16, safeInsets.bottom + 8)
 
             ZStack(alignment: .leading) {
                 Color.black.opacity(max(0.0, 0.36 * (1.0 + Double(tocDragOffset / max(1, drawerWidth)))))
@@ -991,146 +1115,287 @@ struct PureReadReaderView: View {
 
                 ScrollViewReader { proxy in
                     VStack(spacing: 0) {
+                        // 顶部三标签分栏 + 圆形关闭按钮
                         HStack(spacing: 10) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(book.name)
-                                    .font(.headline)
-                                    .foregroundStyle(ReadingTheme.ink)
-                                    .lineLimit(1)
-                                Text("共 \(chapters.count) 章 · 已读 \(readIndices.count) · 已下载 \(downloadedIndices.count)")
-                                    .font(.caption2)
-                                    .foregroundStyle(ReadingTheme.secondaryInk)
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.82)
+                            Picker("抽屉标签", selection: $tocActiveTab) {
+                                ForEach(TOCDrawerTab.allCases) { tab in
+                                    Text(tab.rawValue).tag(tab)
+                                }
                             }
-                            Spacer()
-                            Button {
-                                proxy.scrollTo(currentIndex, anchor: .center)
-                            } label: {
-                                Image(systemName: "location")
-                                    .frame(width: 32, height: 32)
-                            }
-                            Button {
-                                tocReversed.toggle()
-                            } label: {
-                                Image(systemName: "arrow.up.arrow.down")
-                                    .frame(width: 32, height: 32)
-                            }
-                            Button {
-                                showDownloadSheet = true
-                            } label: {
-                                Image(systemName: "arrow.down.circle")
-                                    .frame(width: 32, height: 32)
-                            }
+                            .pickerStyle(.segmented)
+
                             Button {
                                 withAnimation(.easeInOut(duration: 0.2)) { showTOCDrawer = false }
                             } label: {
                                 Image(systemName: "xmark")
-                                    .font(.subheadline.weight(.semibold))
-                                    .frame(width: 32, height: 32)
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(ReadingTheme.secondaryInk)
+                                    .frame(width: 30, height: 30)
+                                    .background(ReadingTheme.flatCard, in: Circle())
                             }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("关闭目录")
                         }
-                        .foregroundStyle(ReadingTheme.ink)
                         .padding(.horizontal, 16)
-                        .padding(.top, 16)
+                        .padding(.top, topInset)
+                        .padding(.bottom, 12)
+
+                        // 书名与章数概览
+                        HStack(alignment: .firstTextBaseline) {
+                            Text(book.name)
+                                .font(.system(size: 17, weight: .semibold))
+                                .foregroundStyle(ReadingTheme.ink)
+                                .lineLimit(1)
+                            Spacer(minLength: 8)
+                            Text("共 \(chapters.count) 章")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(ReadingTheme.secondaryInk)
+                        }
+                        .padding(.horizontal, 16)
                         .padding(.bottom, 10)
 
-                        HStack(spacing: 8) {
-                            Image(systemName: "magnifyingglass")
-                                .foregroundStyle(ReadingTheme.secondaryInk)
-                            TextField("搜索章节标题", text: $tocSearch)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                            if !tocSearch.isEmpty {
-                                Button { tocSearch = "" } label: {
-                                    Image(systemName: "xmark.circle.fill")
-                                        .foregroundStyle(ReadingTheme.secondaryInk)
+                        if tocActiveTab == .catalog {
+                            // 全宽胶囊搜索栏
+                            HStack(spacing: 8) {
+                                Image(systemName: "magnifyingglass")
+                                    .font(.subheadline)
+                                    .foregroundStyle(ReadingTheme.secondaryInk)
+                                TextField("搜索章节标题", text: $tocSearch)
+                                    .font(.subheadline)
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                                if !tocSearch.isEmpty {
+                                    Button { tocSearch = "" } label: {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .foregroundStyle(ReadingTheme.secondaryInk)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(ReadingTheme.flatCard, in: Capsule())
+                            .padding(.horizontal, 16)
+                            .padding(.bottom, 10)
+
+                            // 单行紧凑工具条：定位、状态筛选菜单、正倒序、离线下载
+                            HStack(spacing: 8) {
+                                Button {
+                                    proxy.scrollTo(currentIndex, anchor: .center)
+                                } label: {
+                                    Label("当前", systemImage: "location")
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(ReadingTheme.ink)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(ReadingTheme.flatCard, in: Capsule())
                                 }
                                 .buttonStyle(.plain)
-                            }
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 8)
-                        .background(ReadingTheme.groupedCanvas, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, 10)
 
-                        VStack(alignment: .leading, spacing: 6) {
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 6) {
-                                    Text("阅读")
-                                        .font(.caption2)
-                                        .foregroundStyle(ReadingTheme.secondaryInk)
-                                    ForEach(TOCReadFilter.allCases) { f in
-                                        chipButton(f.rawValue, active: tocReadFilter == f) { tocReadFilter = f }
-                                    }
-                                }
-                                .padding(.horizontal, 16)
-                            }
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 6) {
-                                    Text("离线")
-                                        .font(.caption2)
-                                        .foregroundStyle(ReadingTheme.secondaryInk)
-                                    ForEach(TOCOfflineFilter.allCases) { f in
-                                        chipButton(f.rawValue, active: tocOfflineFilter == f) { tocOfflineFilter = f }
-                                    }
-                                }
-                                .padding(.horizontal, 16)
-                            }
-                        }
-                        .padding(.bottom, 8)
-
-                        Rectangle().fill(ReadingTheme.separator).frame(height: 0.5)
-
-                        List(filteredTOCChapters) { chapter in
-                            let isCurrent = chapter.index == currentIndex
-                            let isRead = readIndices.contains(chapter.index)
-                            let isDownloaded = downloadedIndices.contains(chapter.index)
-                            Button {
-                                withAnimation(.easeInOut(duration: 0.2)) { showTOCDrawer = false }
-                                Task { await loadChapter(at: chapter.index) }
-                            } label: {
-                                HStack(spacing: 8) {
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        Text(chapter.title)
-                                            .font(chapter.isVolume ? .caption.weight(.bold) : (isCurrent ? .subheadline.weight(.semibold) : .subheadline))
-                                            .foregroundStyle(isCurrent ? ReadingTheme.ink : (isRead ? ReadingTheme.secondaryInk : ReadingTheme.ink.opacity(0.88)))
-                                            .lineLimit(2)
-                                        HStack(spacing: 6) {
-                                            Text(readBadgeLabel(for: chapter.index))
-                                                .font(.caption2)
-                                                .foregroundStyle(isCurrent ? ReadingTheme.ink : ReadingTheme.secondaryInk)
-                                            if !chapter.isVolume {
-                                                Text(isDownloaded ? "已下载" : "可下载")
-                                                    .font(.caption2)
-                                                    .padding(.horizontal, 6)
-                                                    .padding(.vertical, 1.5)
-                                                    .background(
-                                                        isDownloaded ? ReadingTheme.accentFill : ReadingTheme.accentSoft,
-                                                        in: Capsule()
-                                                    )
-                                                    .foregroundStyle(isDownloaded ? ReadingTheme.onAccent : ReadingTheme.secondaryInk)
+                                Menu {
+                                    Section("阅读状态") {
+                                        ForEach(TOCReadFilter.allCases) { f in
+                                            Button {
+                                                tocReadFilter = f
+                                            } label: {
+                                                if tocReadFilter == f {
+                                                    Label(f.rawValue, systemImage: "checkmark")
+                                                } else {
+                                                    Text(f.rawValue)
+                                                }
                                             }
                                         }
                                     }
+                                    Section("离线状态") {
+                                        ForEach(TOCOfflineFilter.allCases) { f in
+                                            Button {
+                                                tocOfflineFilter = f
+                                            } label: {
+                                                if tocOfflineFilter == f {
+                                                    Label(f.rawValue, systemImage: "checkmark")
+                                                } else {
+                                                    Text(f.rawValue)
+                                                }
+                                            }
+                                        }
+                                    }
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Text(tocFilterMenuTitle)
+                                            .font(.caption.weight(.medium))
+                                            .lineLimit(1)
+                                        Image(systemName: "chevron.down")
+                                            .font(.system(size: 9, weight: .semibold))
+                                    }
+                                    .foregroundStyle(ReadingTheme.ink)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(ReadingTheme.flatCard, in: Capsule())
+                                }
+                                .accessibilityIdentifier("toc.filterMenu")
+
+                                Spacer(minLength: 4)
+
+                                Button {
+                                    tocReversed.toggle()
+                                } label: {
+                                    Image(systemName: "arrow.up.arrow.down")
+                                        .font(.system(size: 13, weight: .medium))
+                                        .foregroundStyle(ReadingTheme.ink)
+                                        .frame(width: 30, height: 30)
+                                        .background(ReadingTheme.flatCard, in: Circle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(tocReversed ? "正序排列" : "倒序排列")
+
+                                Button {
+                                    showDownloadSheet = true
+                                } label: {
+                                    Image(systemName: "arrow.down.circle")
+                                        .font(.system(size: 14, weight: .medium))
+                                        .foregroundStyle(ReadingTheme.ink)
+                                        .frame(width: 30, height: 30)
+                                        .background(ReadingTheme.flatCard, in: Circle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("离线下载")
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.bottom, 10)
+
+                            Rectangle().fill(ReadingTheme.separator).frame(height: 0.5)
+
+                            List(filteredTOCChapters) { chapter in
+                                let isCurrent = chapter.index == currentIndex
+                                let isRead = readIndices.contains(chapter.index)
+                                let isDownloaded = downloadedIndices.contains(chapter.index)
+                                Button {
+                                    withAnimation(.easeInOut(duration: 0.2)) { showTOCDrawer = false }
+                                    Task { await loadChapter(at: chapter.index) }
+                                } label: {
+                                    HStack(spacing: 10) {
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            Text(chapter.title)
+                                                .font(chapter.isVolume ? .caption.weight(.bold) : (isCurrent ? .subheadline.weight(.semibold) : .subheadline))
+                                                .foregroundStyle(isCurrent ? ReadingTheme.accent : (isRead ? ReadingTheme.secondaryInk : ReadingTheme.ink))
+                                                .lineLimit(1)
+                                            Text(readBadgeLabel(for: chapter.index))
+                                                .font(.caption2)
+                                                .foregroundStyle(isCurrent ? ReadingTheme.accent : ReadingTheme.tertiaryInk)
+                                        }
+                                        Spacer(minLength: 8)
+                                        if !chapter.isVolume {
+                                            HStack(spacing: 3) {
+                                                if isDownloaded {
+                                                    Image(systemName: "checkmark")
+                                                        .font(.system(size: 9, weight: .bold))
+                                                }
+                                                Text(isDownloaded ? "已下载" : "可下载")
+                                                    .font(.caption2)
+                                            }
+                                            .foregroundStyle(isDownloaded ? ReadingTheme.secondaryInk : ReadingTheme.tertiaryInk)
+                                        }
+                                    }
+                                    .padding(.vertical, 3)
+                                }
+                                .listRowBackground(isCurrent ? ReadingTheme.flatCard : Color.clear)
+                                .id(chapter.index)
+                            }
+                            .listStyle(.plain)
+                            .onAppear {
+                                proxy.scrollTo(currentIndex, anchor: .center)
+                            }
+                        } else if tocActiveTab == .bookmarks {
+                            Rectangle().fill(ReadingTheme.separator).frame(height: 0.5)
+                            let bookmarked = tocHighlights.filter { $0.note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                            if bookmarked.isEmpty {
+                                VStack(spacing: 10) {
+                                    Spacer()
+                                    Image(systemName: "bookmark")
+                                        .font(.title2)
+                                        .foregroundStyle(ReadingTheme.tertiaryInk)
+                                    Text("暂无书签")
+                                        .font(.subheadline)
+                                        .foregroundStyle(ReadingTheme.secondaryInk)
+                                    Text("在正文中选中文字并点击「划线」即可快速收藏位置")
+                                        .font(.caption)
+                                        .foregroundStyle(ReadingTheme.tertiaryInk)
+                                        .multilineTextAlignment(.center)
+                                        .padding(.horizontal, 24)
                                     Spacer()
                                 }
-                                .padding(.vertical, 2)
+                            } else {
+                                List(bookmarked) { item in
+                                    Button {
+                                        withAnimation(.easeInOut(duration: 0.2)) { showTOCDrawer = false }
+                                        Task { await loadChapter(at: item.chapterIndex) }
+                                    } label: {
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            Text(item.chapterTitle)
+                                                .font(.caption.weight(.medium))
+                                                .foregroundStyle(ReadingTheme.secondaryInk)
+                                            Text(item.quote)
+                                                .font(.subheadline)
+                                                .foregroundStyle(ReadingTheme.ink)
+                                                .lineLimit(2)
+                                        }
+                                        .padding(.vertical, 3)
+                                    }
+                                }
+                                .listStyle(.plain)
                             }
-                            .listRowBackground(isCurrent ? ReadingTheme.accentSoft.opacity(0.75) : Color.clear)
-                            .id(chapter.index)
-                        }
-                        .listStyle(.plain)
-                        .onAppear {
-                            proxy.scrollTo(currentIndex, anchor: .center)
+                        } else {
+                            Rectangle().fill(ReadingTheme.separator).frame(height: 0.5)
+                            if tocHighlights.isEmpty {
+                                VStack(spacing: 10) {
+                                    Spacer()
+                                    Image(systemName: "highlighter")
+                                        .font(.title2)
+                                        .foregroundStyle(ReadingTheme.tertiaryInk)
+                                    Text("暂无划线与笔记")
+                                        .font(.subheadline)
+                                        .foregroundStyle(ReadingTheme.secondaryInk)
+                                    Text("长按或拖动选中正文即可添加彩色划线与想法")
+                                        .font(.caption)
+                                        .foregroundStyle(ReadingTheme.tertiaryInk)
+                                        .multilineTextAlignment(.center)
+                                        .padding(.horizontal, 24)
+                                    Spacer()
+                                }
+                            } else {
+                                List(tocHighlights) { item in
+                                    Button {
+                                        withAnimation(.easeInOut(duration: 0.2)) { showTOCDrawer = false }
+                                        Task { await loadChapter(at: item.chapterIndex) }
+                                    } label: {
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            Text(item.chapterTitle)
+                                                .font(.caption.weight(.medium))
+                                                .foregroundStyle(ReadingTheme.secondaryInk)
+                                            Text(item.quote)
+                                                .font(.subheadline)
+                                                .foregroundStyle(ReadingTheme.ink)
+                                                .lineLimit(2)
+                                            if !item.note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                                Text(item.note)
+                                                    .font(.caption)
+                                                    .foregroundStyle(ReadingTheme.secondaryInk)
+                                                    .lineLimit(2)
+                                            }
+                                        }
+                                        .padding(.vertical, 3)
+                                    }
+                                }
+                                .listStyle(.plain)
+                            }
                         }
                     }
+                    .padding(.bottom, bottomInset)
                 }
-                .frame(width: drawerWidth)
-                .background(ReadingTheme.surface)
-                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .shadow(color: .black.opacity(0.18), radius: 22, x: 4, y: 0)
+                .frame(width: drawerWidth, height: geo.size.height)
+                .background(ReadingTheme.canvas)
+                .clipShape(PureReadTrailingRoundedRect(radius: 18))
+                .shadow(color: .black.opacity(0.16), radius: 18, x: 4, y: 0)
                 .offset(x: min(0, tocDragOffset))
                 .gesture(
                     DragGesture(minimumDistance: 14)
@@ -1153,16 +1418,22 @@ struct PureReadReaderView: View {
                         }
                 )
             }
+            .ignoresSafeArea(edges: .vertical)
         }
+        .ignoresSafeArea(edges: .vertical)
     }
 
-    private func chipButton(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
-        Button(title, action: action)
-            .font(.caption2.weight(active ? .semibold : .regular))
-            .padding(.horizontal, 9)
-            .padding(.vertical, 4)
-            .background(active ? ReadingTheme.accentFill : ReadingTheme.accentSoft, in: Capsule())
-            .foregroundStyle(active ? ReadingTheme.onAccent : ReadingTheme.ink)
+    private var tocFilterMenuTitle: String {
+        if tocReadFilter == .all && tocOfflineFilter == .all { return "全部章节" }
+        var parts: [String] = []
+        if tocReadFilter != .all { parts.append(tocReadFilter.rawValue) }
+        if tocOfflineFilter != .all { parts.append(tocOfflineFilter.rawValue) }
+        return parts.joined(separator: " · ")
+    }
+
+    private func reloadTOCHighlights() async {
+        let all = (try? await container.highlightStore.allHighlights()) ?? []
+        tocHighlights = all.filter { $0.bookUrl == book.bookUrl }
     }
 
     private func readBadgeLabel(for index: Int) -> String {
@@ -1191,127 +1462,362 @@ struct PureReadReaderView: View {
         return list
     }
 
-    // MARK: - 阅读设置（半屏保留预览 + 圆形主题色板 + 始终可调亮度 + 4 分类）
+    // MARK: - 阅读设置（两级面板：快捷设置 -> 更多设置 4 分类）
 
     private var settingsSheet: some View {
-        ReadingNavigationStack {
-            VStack(spacing: 0) {
-                Picker("设置分类", selection: $settingsTab) {
-                    ForEach(ReaderSettingsTab.allCases) { tab in
-                        Text(tab.rawValue).tag(tab)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
+        Group {
+            if showMoreSettings {
+                moreSettingsContent
+            } else {
+                quickSettingsContent
+            }
+        }
+        .background(ReadingTheme.canvas.ignoresSafeArea())
+        .readingScrollableHalfSheet(fraction: showMoreSettings ? 0.66 : 0.56)
+    }
 
-                Form {
+    private var quickSettingsContent: some View {
+        VStack(spacing: 0) {
+            // 顶部拖拽指示条 + 标题/完成
+            HStack {
+                Text("阅读设置")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(ReadingTheme.ink)
+                Spacer()
+                Button("完成") {
+                    showSettingsSheet = false
+                }
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(ReadingTheme.ink)
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 22)
+            .padding(.bottom, 10)
+
+            ScrollView(showsIndicators: false) {
+                VStack(spacing: 14) {
+                    // 1. 亮度调节 + 内联跟随系统开关
+                    HStack(spacing: 10) {
+                        Image(systemName: "sun.min")
+                            .font(.subheadline)
+                            .foregroundStyle(ReadingTheme.secondaryInk)
+                        Slider(
+                            value: Binding(
+                                get: { manualBrightness },
+                                set: { val in
+                                    if useSystemBrightness { useSystemBrightness = false }
+                                    manualBrightness = val
+                                }
+                            ),
+                            in: 0.05...1.0
+                        )
+                        .tint(ReadingTheme.accent)
+                        Image(systemName: "sun.max")
+                            .font(.subheadline)
+                            .foregroundStyle(ReadingTheme.secondaryInk)
+
+                        Button {
+                            useSystemBrightness.toggle()
+                        } label: {
+                            HStack(spacing: 4) {
+                                if useSystemBrightness {
+                                    Image(systemName: "checkmark")
+                                        .font(.system(size: 10, weight: .bold))
+                                }
+                                Text("系统")
+                                    .font(.caption.weight(.medium))
+                            }
+                            .foregroundStyle(useSystemBrightness ? ReadingTheme.onAccent : ReadingTheme.ink)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(
+                                useSystemBrightness ? ReadingTheme.accentFill : ReadingTheme.canvas,
+                                in: Capsule()
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+                    // 2. 字号快捷调节
+                    HStack(spacing: 10) {
+                        Text("字号")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(ReadingTheme.ink)
+                            .frame(width: 40, alignment: .leading)
+
+                        Button {
+                            fontSize = max(13, fontSize - 1)
+                        } label: {
+                            Text("A−")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(ReadingTheme.ink)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                                .background(ReadingTheme.canvas, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+
+                        Text("\(Int(fontSize))")
+                            .font(.subheadline.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(ReadingTheme.ink)
+                            .frame(width: 34)
+
+                        Button {
+                            fontSize = min(32, fontSize + 1)
+                        } label: {
+                            Text("A+")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(ReadingTheme.ink)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                                .background(ReadingTheme.canvas, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+                    // 3. 圆形主题色板
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 4) {
+                            ForEach(PureReadTheme.allCases) { item in
+                                let selected = theme == item
+                                Button {
+                                    themeRaw = item.rawValue
+                                } label: {
+                                    VStack(spacing: 5) {
+                                        ZStack {
+                                            Circle()
+                                                .fill(item.backgroundColor)
+                                                .frame(width: 38, height: 38)
+                                                .overlay {
+                                                    Circle().strokeBorder(
+                                                        selected ? ReadingTheme.accent : Color.primary.opacity(0.24),
+                                                        lineWidth: selected ? 2.2 : 0.9
+                                                    )
+                                                }
+                                            if item == .system {
+                                                Image(systemName: "circle.lefthalf.filled")
+                                                    .font(.footnote)
+                                                    .foregroundStyle(item.textColor)
+                                            } else if selected {
+                                                Image(systemName: "checkmark")
+                                                    .font(.caption2.weight(.bold))
+                                                    .foregroundStyle(item.textColor)
+                                            }
+                                        }
+                                        Text(item == .oled ? "纯黑" : (item == .system ? "自动" : item.rawValue))
+                                            .font(.system(size: 11, weight: selected ? .semibold : .regular))
+                                            .foregroundStyle(selected ? ReadingTheme.ink : ReadingTheme.secondaryInk)
+                                            .lineLimit(1)
+                                    }
+                                    .frame(maxWidth: .infinity)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+
+                        // 纸张纹理 4 卡（亮色纸面固定深墨字，避免暗色模式对比度丢失）
+                        HStack(spacing: 8) {
+                            ForEach(PureReadPaperTexture.allCases) { tex in
+                                let active = paperTexture == tex
+                                let chipTextColor: Color = tex == .none
+                                    ? (active ? ReadingTheme.ink : ReadingTheme.secondaryInk)
+                                    : Color(red: 0.16, green: 0.14, blue: 0.12)
+                                Button {
+                                    paperTextureRaw = tex.rawValue
+                                } label: {
+                                    Text(tex.rawValue)
+                                        .font(.caption.weight(active ? .semibold : .medium))
+                                        .foregroundStyle(chipTextColor)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 7)
+                                        .background(
+                                            tex == .none ? ReadingTheme.canvas : tex.tintColor,
+                                            in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                        )
+                                        .overlay {
+                                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                                .strokeBorder(
+                                                    active ? ReadingTheme.accent : Color.primary.opacity(0.16),
+                                                    lineWidth: active ? 1.8 : 0.7
+                                                )
+                                        }
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                    .padding(14)
+                    .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+                    // 4. 翻页方式分段条
+                    HStack(spacing: 10) {
+                        Text("翻页")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(ReadingTheme.ink)
+                        Picker("翻页方式", selection: $pageModeRaw) {
+                            ForEach(PureReadPageMode.allCases) { mode in
+                                Text(mode.rawValue).tag(mode.rawValue)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+                    // 5. 更多设置入口
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            showMoreSettings = true
+                        }
+                    } label: {
+                        HStack {
+                            Text("更多设置")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(ReadingTheme.ink)
+                            Spacer()
+                            Text("排版 · 页眉页脚 · 亮度 · 点击区域")
+                                .font(.caption)
+                                .foregroundStyle(ReadingTheme.secondaryInk)
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(ReadingTheme.tertiaryInk)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 13)
+                        .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("reader.moreSettingsButton")
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 18)
+            }
+        }
+    }
+
+    private var moreSettingsContent: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        showMoreSettings = false
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "chevron.left")
+                            .font(.subheadline.weight(.semibold))
+                        Text("返回")
+                            .font(.subheadline)
+                    }
+                    .foregroundStyle(ReadingTheme.ink)
+                }
+                .buttonStyle(.plain)
+
+                Spacer()
+                Text("更多设置")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(ReadingTheme.ink)
+                Spacer()
+
+                Button("重置") {
+                    fontSize = 19
+                    lineSpacing = 10
+                    paragraphSpacing = 12
+                    horizontalPadding = 22
+                    paperTextureRaw = PureReadPaperTexture.none.rawValue
+                    Toast.show("已恢复默认排版设置")
+                }
+                .font(.subheadline)
+                .foregroundStyle(ReadingTheme.secondaryInk)
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 22)
+            .padding(.bottom, 10)
+
+            Picker("设置分类", selection: $settingsTab) {
+                ForEach(ReaderSettingsTab.allCases) { tab in
+                    Text(tab.rawValue).tag(tab)
+                }
+            }
+            .pickerStyle(.segmented)
+            .padding(.horizontal, 16)
+            .padding(.bottom, 12)
+
+            ScrollView(showsIndicators: false) {
+                VStack(spacing: 12) {
                     switch settingsTab {
                     case .text:
-                        Section("字体与字号") {
-                            HStack(spacing: 12) {
+                        VStack(spacing: 14) {
+                            HStack(spacing: 10) {
                                 Text("字号")
+                                    .font(.subheadline)
                                     .frame(width: 56, alignment: .leading)
-                                Button {
-                                    fontSize = max(13, fontSize - 1)
-                                } label: {
+                                Button { fontSize = max(13, fontSize - 1) } label: {
                                     Text("A−")
                                         .font(.subheadline.weight(.semibold))
                                         .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 6)
-                                        .background(ReadingTheme.accentSoft, in: Capsule())
+                                        .padding(.vertical, 7)
+                                        .background(ReadingTheme.canvas, in: Capsule())
                                 }
                                 .buttonStyle(.plain)
-
                                 Text("\(Int(fontSize))")
                                     .font(.subheadline.weight(.semibold).monospacedDigit())
                                     .frame(width: 34)
-
-                                Button {
-                                    fontSize = min(32, fontSize + 1)
-                                } label: {
+                                Button { fontSize = min(32, fontSize + 1) } label: {
                                     Text("A+")
                                         .font(.subheadline.weight(.semibold))
                                         .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 6)
-                                        .background(ReadingTheme.accentSoft, in: Capsule())
+                                        .padding(.vertical, 7)
+                                        .background(ReadingTheme.canvas, in: Capsule())
                                 }
                                 .buttonStyle(.plain)
                             }
+                            Divider()
                             HStack {
-                                Text("行间距").frame(width: 56, alignment: .leading)
+                                Text("行间距").font(.subheadline).frame(width: 56, alignment: .leading)
                                 Slider(value: $lineSpacing, in: 4...24, step: 1).tint(ReadingTheme.accent)
-                                Text("\(Int(lineSpacing))").monospacedDigit().foregroundStyle(.secondary).frame(width: 28, alignment: .trailing)
+                                Text("\(Int(lineSpacing))").font(.caption.monospacedDigit()).foregroundStyle(ReadingTheme.secondaryInk).frame(width: 28, alignment: .trailing)
                             }
+                            Divider()
                             HStack {
-                                Text("段间距").frame(width: 56, alignment: .leading)
+                                Text("段间距").font(.subheadline).frame(width: 56, alignment: .leading)
                                 Slider(value: $paragraphSpacing, in: 4...28, step: 2).tint(ReadingTheme.accent)
-                                Text("\(Int(paragraphSpacing))").monospacedDigit().foregroundStyle(.secondary).frame(width: 28, alignment: .trailing)
+                                Text("\(Int(paragraphSpacing))").font(.caption.monospacedDigit()).foregroundStyle(ReadingTheme.secondaryInk).frame(width: 28, alignment: .trailing)
                             }
-                            Button("恢复默认字号与间距") {
-                                fontSize = 19
-                                lineSpacing = 10
-                                paragraphSpacing = 12
-                            }
-                            .font(.footnote)
-                            .foregroundStyle(ReadingTheme.secondaryInk)
                         }
+                        .padding(14)
+                        .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
 
                     case .layout:
-                        Section("页边距与页眉页脚") {
+                        VStack(spacing: 14) {
                             HStack {
-                                Text("左右边距").frame(width: 68, alignment: .leading)
+                                Text("左右边距").font(.subheadline).frame(width: 68, alignment: .leading)
                                 Slider(value: $horizontalPadding, in: 10...44, step: 2).tint(ReadingTheme.accent)
-                                Text("\(Int(horizontalPadding))").monospacedDigit().foregroundStyle(.secondary).frame(width: 28, alignment: .trailing)
+                                Text("\(Int(horizontalPadding))").font(.caption.monospacedDigit()).foregroundStyle(ReadingTheme.secondaryInk).frame(width: 28, alignment: .trailing)
                             }
+                            Divider()
                             Toggle("显示页眉（章节名）", isOn: $showHeader)
-                            Toggle("显示页脚（书名与页码）", isOn: $showFooter)
+                                .font(.subheadline)
+                                .tint(ReadingTheme.toggleTint)
+                            Divider()
+                            Toggle("显示页脚（页码与时钟电量）", isOn: $showFooter)
+                                .font(.subheadline)
+                                .tint(ReadingTheme.toggleTint)
                         }
+                        .padding(14)
+                        .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
 
                     case .appearance:
-                        Section("阅读纸色主题") {
-                            HStack(spacing: 4) {
-                                ForEach(PureReadTheme.allCases) { item in
-                                    let selected = theme == item
-                                    Button {
-                                        themeRaw = item.rawValue
-                                    } label: {
-                                        VStack(spacing: 5) {
-                                            ZStack {
-                                                Circle()
-                                                    .fill(item.backgroundColor)
-                                                    .frame(width: 36, height: 36)
-                                                    .overlay {
-                                                        Circle().strokeBorder(
-                                                            selected ? ReadingTheme.accent : Color.primary.opacity(0.22),
-                                                            lineWidth: selected ? 2.2 : 0.8
-                                                        )
-                                                    }
-                                                if item == .system {
-                                                    Image(systemName: "circle.lefthalf.filled")
-                                                        .font(.footnote)
-                                                        .foregroundStyle(item.textColor)
-                                                } else if selected {
-                                                    Image(systemName: "checkmark")
-                                                        .font(.caption2.weight(.bold))
-                                                        .foregroundStyle(item.textColor)
-                                                }
-                                            }
-                                            Text(item == .oled ? "纯黑" : (item == .system ? "自动" : item.rawValue))
-                                                .font(.system(size: 10, weight: selected ? .semibold : .regular))
-                                                .foregroundStyle(selected ? ReadingTheme.ink : ReadingTheme.secondaryInk)
-                                                .lineLimit(1)
-                                        }
-                                        .frame(maxWidth: .infinity)
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                            .padding(.vertical, 6)
-                        }
-                        Section {
+                        VStack(spacing: 14) {
                             HStack(spacing: 10) {
-                                Image(systemName: "sun.min").font(.caption).foregroundStyle(.secondary)
+                                Image(systemName: "sun.min").font(.caption).foregroundStyle(ReadingTheme.secondaryInk)
                                 Slider(
                                     value: Binding(
                                         get: { manualBrightness },
@@ -1323,47 +1829,70 @@ struct PureReadReaderView: View {
                                     in: 0.05...1.0
                                 )
                                 .tint(ReadingTheme.accent)
-                                Image(systemName: "sun.max").font(.caption).foregroundStyle(.secondary)
+                                Image(systemName: "sun.max").font(.caption).foregroundStyle(ReadingTheme.secondaryInk)
                             }
-                            Toggle("跟随系统亮度", isOn: $useSystemBrightness)
-                        } header: {
-                            Text("屏幕与亮度")
-                        } footer: {
-                            Text("手动拖动亮度仅作用于阅读期间，退出阅读自动恢复系统亮度。")
+                            Divider()
+                            Toggle("使用系统亮度", isOn: $useSystemBrightness)
+                                .font(.subheadline)
+                                .tint(ReadingTheme.toggleTint)
                         }
+                        .padding(14)
+                        .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+                        Text("手动拖动亮度仅作用于阅读期间，退出阅读自动恢复系统亮度。")
+                            .font(.caption)
+                            .foregroundStyle(ReadingTheme.secondaryInk)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 4)
 
                     case .paging:
-                        Section("翻页方式与手势") {
+                        VStack(spacing: 14) {
                             Picker("翻页方式", selection: $pageModeRaw) {
                                 ForEach(PureReadPageMode.allCases) { mode in
                                     Text(mode.rawValue).tag(mode.rawValue)
                                 }
                             }
                             .pickerStyle(.segmented)
-
+                            Divider()
                             Toggle("顶部返回章首按钮", isOn: $returnToChapterStart)
+                                .font(.subheadline)
+                                .tint(ReadingTheme.toggleTint)
+                            Divider()
                             Toggle("音量键翻页", isOn: $volumeKeyEnabled)
+                                .font(.subheadline)
+                                .tint(ReadingTheme.toggleTint)
                             if volumeKeyEnabled {
+                                Divider()
                                 Toggle("反转音量键翻页方向", isOn: $volumeKeyInvert)
+                                    .font(.subheadline)
+                                    .tint(ReadingTheme.toggleTint)
                             }
-                            Button("自定义点击区域（正文九宫格）") {
+                            Divider()
+                            Button {
                                 showSettingsSheet = false
                                 showChrome = false
                                 showTapZoneEditor = true
+                            } label: {
+                                HStack {
+                                    Text("自定义点击区域（正文九宫格）")
+                                        .font(.subheadline)
+                                        .foregroundStyle(ReadingTheme.ink)
+                                    Spacer()
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(ReadingTheme.tertiaryInk)
+                                }
                             }
+                            .buttonStyle(.plain)
                         }
+                        .padding(14)
+                        .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                     }
                 }
-            }
-            .navigationTitle("阅读设置")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { showSettingsSheet = false }
-                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 18)
             }
         }
-        .readingScrollableHalfSheet(fraction: 0.56)
     }
 
     // MARK: - 离线下载面板
@@ -1642,9 +2171,15 @@ struct PureReadReaderView: View {
             width: max(60, viewportSize.width - horizontalPadding * 2),
             height: max(80, viewportSize.height - 24)
         )
+        let indentedBody = chapterBody
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .map { $0.hasPrefix("\u{3000}") ? $0 : "\u{3000}\u{3000}\($0)" }
+            .joined(separator: "\n")
         pages = PureReadPaginator.paginate(
             title: currentChapter?.title ?? "",
-            body: chapterBody,
+            body: indentedBody.isEmpty ? chapterBody : indentedBody,
             fontSize: fontSize,
             lineSpacing: lineSpacing,
             paragraphSpacing: paragraphSpacing,

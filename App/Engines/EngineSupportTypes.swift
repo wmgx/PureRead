@@ -26,13 +26,16 @@ enum ReadingTheme {
         dark: UIColor(red: 0.16, green: 0.16, blue: 0.18, alpha: 1),
         oledDark: UIColor.black
     )
-    static let canvas = adaptive(0xFCFCFC, dark: 0x111113, oledDark: 0x000000)
-    static let groupedCanvas = adaptive(0xF3F3F4, dark: 0x1C1C1F, oledDark: 0x111111)
-    static let surface = adaptive(0xFFFFFF, dark: 0x232326, oledDark: 0x000000)
-    static let elevatedSurface = adaptive(0xFFFFFF, dark: 0x232326, oledDark: 0x111111)
+    static let canvas = adaptive(0xFFFFFF, dark: 0x111113, oledDark: 0x000000)
+    static let profileCanvas = adaptive(0xF7F7F7, dark: 0x111113, oledDark: 0x000000)
+    static let flatCard = adaptive(0xF4F4F5, dark: 0x1C1C1F, oledDark: 0x141416)
+    static let groupedCanvas = adaptive(0xF2F2F4, dark: 0x1C1C1F, oledDark: 0x111111)
+    static let surface = adaptive(0xFFFFFF, dark: 0x232326, oledDark: 0x121214)
+    static let elevatedSurface = adaptive(0xFFFFFF, dark: 0x26262A, oledDark: 0x161618)
     static let separator = adaptive(0xE6E6E8, dark: 0x363639, oledDark: 0x2C2C30)
     static let ink = Color.primary
     static let secondaryInk = Color.secondary
+    static let tertiaryInk = Color(uiColor: .tertiaryLabel)
     #else
     static let accent = Color(red: 0.09, green: 0.09, blue: 0.09)
     static let accentFill = Color(red: 0.09, green: 0.09, blue: 0.09)
@@ -43,12 +46,15 @@ enum ReadingTheme {
     static let coral = Color(red: 0.76, green: 0.48, blue: 0.27)
     static let paper = Color(red: 0.965, green: 0.945, blue: 0.895)
     static let canvas = Color.white
+    static let profileCanvas = Color(white: 0.97)
+    static let flatCard = Color(white: 0.96)
     static let groupedCanvas = Color.gray.opacity(0.08)
     static let surface = Color.white
     static let elevatedSurface = Color.white
     static let separator = Color.gray.opacity(0.25)
     static let ink = Color.primary
     static let secondaryInk = Color.secondary
+    static let tertiaryInk = Color.secondary.opacity(0.7)
     #endif
     static let onAccent = Color.white
 
@@ -119,7 +125,7 @@ struct PureReadToolbarIcon: View {
     }
 }
 
-/// 卡片式设置分组容器（18pt 圆角 + 柔和微阴影）。
+/// 卡片式设置分组容器（18pt 圆角白卡，轻微自然阴影，标题与卡片左缘齐平）。
 struct PureReadSettingsSection<Content: View>: View {
     let title: String
     @ViewBuilder var content: () -> Content
@@ -127,24 +133,19 @@ struct PureReadSettingsSection<Content: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(title)
-                .font(.subheadline.weight(.medium))
+                .font(.system(size: 15, weight: .regular))
                 .foregroundStyle(ReadingTheme.secondaryInk)
-                .padding(.leading, 4)
                 .accessibilityAddTraits(.isHeader)
             VStack(spacing: 0) {
                 content()
             }
             .background(ReadingTheme.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .strokeBorder(ReadingTheme.separator.opacity(0.45), lineWidth: 0.5)
-            }
-            .shadow(color: .black.opacity(0.025), radius: 18, x: 0, y: 6)
+            .shadow(color: .black.opacity(0.025), radius: 12, x: 0, y: 4)
         }
     }
 }
 
-/// 卡片式设置标准行（单色 SF Symbol + 52pt 舒适点击高度 + 左侧缩进发丝分割线）。
+/// 卡片式设置标准行（单色 SF Symbol + 54pt 舒展行高 + 左侧缩进发丝分割线）。
 struct PureReadSettingsRow: View {
     let title: String
     let icon: String
@@ -153,7 +154,7 @@ struct PureReadSettingsRow: View {
     var showsChevron: Bool = true
     var showsSeparator: Bool = true
 
-    @ScaledMetric(relativeTo: .body) private var rowHeight: CGFloat = 52
+    @ScaledMetric(relativeTo: .body) private var rowHeight: CGFloat = 54
 
     var body: some View {
         HStack(spacing: 16) {
@@ -269,31 +270,28 @@ extension View {
     }
 }
 
-/// 统一书籍封面组件：优先加载 `customCoverUrl` / `coverUrl` 真封面图，缺失或加载失败时呈现克制的书脊质感排印封面。
+/// 统一书籍封面组件：优先加载真封面图，缺失时呈现深沉细腻的出版级纵渐变书脊封面（无灰白线框与重复杂乱排版）。
 struct PureReadBookCoverView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     let title: String
     let author: String
     let coverURL: String?
-    var cornerRadius: CGFloat = 8
+    var cornerRadius: CGFloat = 6
+    var showsTitleOverlay: Bool = false
 
-    private static let lightPalettes: [(bg: Color, ink: Color)] = [
-        (Color(red: 0.96, green: 0.94, blue: 0.90), Color(red: 0.16, green: 0.15, blue: 0.14)),
-        (Color(red: 0.93, green: 0.94, blue: 0.93), Color(red: 0.15, green: 0.18, blue: 0.17)),
-        (Color(red: 0.94, green: 0.93, blue: 0.95), Color(red: 0.18, green: 0.16, blue: 0.20))
+    private static let editorialGradients: [(top: Color, bottom: Color)] = [
+        (Color(red: 0.25, green: 0.43, blue: 0.43), Color(red: 0.14, green: 0.25, blue: 0.28)),
+        (Color(red: 0.27, green: 0.34, blue: 0.44), Color(red: 0.15, green: 0.20, blue: 0.28)),
+        (Color(red: 0.45, green: 0.33, blue: 0.26), Color(red: 0.28, green: 0.19, blue: 0.15)),
+        (Color(red: 0.32, green: 0.38, blue: 0.31), Color(red: 0.18, green: 0.23, blue: 0.19)),
+        (Color(red: 0.42, green: 0.27, blue: 0.30), Color(red: 0.25, green: 0.15, blue: 0.18)),
+        (Color(red: 0.28, green: 0.29, blue: 0.32), Color(red: 0.16, green: 0.17, blue: 0.19))
     ]
 
-    private static let darkPalettes: [(bg: Color, ink: Color)] = [
-        (Color(red: 0.17, green: 0.17, blue: 0.19), Color(red: 0.88, green: 0.87, blue: 0.85)),
-        (Color(red: 0.15, green: 0.18, blue: 0.18), Color(red: 0.86, green: 0.89, blue: 0.88)),
-        (Color(red: 0.18, green: 0.16, blue: 0.20), Color(red: 0.89, green: 0.87, blue: 0.91))
-    ]
-
-    private var palette: (bg: Color, ink: Color) {
+    private var gradientPair: (top: Color, bottom: Color) {
         let hash = abs(title.unicodeScalars.reduce(0) { $0 * 31 + Int($1.value) })
-        let list = colorScheme == .dark ? Self.darkPalettes : Self.lightPalettes
-        return list[hash % list.count]
+        return Self.editorialGradients[hash % Self.editorialGradients.count]
     }
 
     private var resolvedURL: URL? {
@@ -317,54 +315,70 @@ struct PureReadBookCoverView: View {
                             .resizable()
                             .scaledToFill()
                     default:
-                        editorialPlaceholder
+                        editorialGradientCover
                     }
                 }
             } else {
-                editorialPlaceholder
+                editorialGradientCover
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         .overlay {
-            // 左侧微妙书脊光影 + 极细外边框
             ZStack(alignment: .leading) {
                 LinearGradient(
-                    colors: [.black.opacity(0.10), .clear],
+                    colors: [.black.opacity(0.18), .white.opacity(0.08), .clear],
                     startPoint: .leading,
                     endPoint: .trailing
                 )
-                .frame(width: 5)
+                .frame(width: 7)
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(ReadingTheme.separator.opacity(0.75), lineWidth: 0.5)
+                    .strokeBorder(Color.black.opacity(colorScheme == .dark ? 0.35 : 0.08), lineWidth: 0.5)
             }
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
             .allowsHitTesting(false)
         }
-        .shadow(color: .black.opacity(0.08), radius: 5, x: 0, y: 2)
+        .shadow(color: .black.opacity(colorScheme == .dark ? 0.22 : 0.06), radius: 3, x: 0, y: 1.5)
     }
 
-    private var editorialPlaceholder: some View {
+    private var editorialGradientCover: some View {
         ZStack(alignment: .topLeading) {
-            palette.bg
-            VStack(alignment: .leading, spacing: 4) {
-                Rectangle()
-                    .fill(palette.ink.opacity(0.22))
-                    .frame(width: 14, height: 1.5)
-                    .padding(.bottom, 2)
-                Text(title.isEmpty ? "无题" : title)
-                    .font(.system(size: 12, weight: .semibold, design: .serif))
-                    .foregroundStyle(palette.ink)
-                    .lineLimit(3)
-                    .multilineTextAlignment(.leading)
-                Spacer(minLength: 0)
-                if !author.isEmpty {
-                    Text(author)
-                        .font(.system(size: 9, weight: .regular))
-                        .foregroundStyle(palette.ink.opacity(0.62))
-                        .lineLimit(1)
+            LinearGradient(
+                colors: [gradientPair.top, gradientPair.bottom],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            RoundedRectangle(cornerRadius: max(2, cornerRadius - 2), style: .continuous)
+                .strokeBorder(.white.opacity(0.14), lineWidth: 0.6)
+                .padding(6)
+
+            if showsTitleOverlay {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(title.isEmpty ? "无题" : title)
+                        .font(.system(size: 13, weight: .semibold, design: .serif))
+                        .foregroundStyle(.white.opacity(0.92))
+                        .lineLimit(3)
+                    Spacer(minLength: 0)
+                    if !author.isEmpty {
+                        Text(author)
+                            .font(.system(size: 9))
+                            .foregroundStyle(.white.opacity(0.68))
+                            .lineLimit(1)
+                    }
+                }
+                .padding(11)
+            } else {
+                VStack {
+                    Spacer()
+                    HStack {
+                        Spacer()
+                        Text(String(title.prefix(1)))
+                            .font(.system(size: 28, weight: .regular, design: .serif))
+                            .foregroundStyle(.white.opacity(0.24))
+                            .padding(.trailing, 10)
+                            .padding(.bottom, 8)
+                    }
                 }
             }
-            .padding(8)
         }
     }
 }

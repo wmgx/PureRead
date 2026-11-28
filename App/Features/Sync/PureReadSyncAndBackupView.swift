@@ -10,6 +10,8 @@ struct PureReadSyncAndBackupView: View {
     @State private var webdavUser = ""
     @State private var webdavPassword = ""
     @State private var webdavSubDir = "pureread"
+    @AppStorage("pureread.webdavAllowSelfSigned") private var allowSelfSigned = false
+    @AppStorage("pureread.backupIncludeLocalBooks") private var includeLocalBooks = true
 
     @State private var remoteBackups: [WebDAVEntry] = []
     @State private var isBusy = false
@@ -25,6 +27,7 @@ struct PureReadSyncAndBackupView: View {
 
     var body: some View {
         Form {
+            webdavPresetSection
             webdavConfigSection
             webdavRemoteSection
             iCloudSection
@@ -68,6 +71,34 @@ struct PureReadSyncAndBackupView: View {
         }
     }
 
+    private var webdavPresetSection: some View {
+        Section {
+            HStack(spacing: 10) {
+                presetButton("坚果云", url: "https://dav.jianguoyun.com/dav/")
+                presetButton("AList", url: "http://127.0.0.1:5244/dav/")
+                presetButton("自定义", url: "")
+            }
+            .padding(.vertical, 2)
+        } header: {
+            Text("常用预设").textCase(nil)
+        } footer: {
+            Text("兼容标准 WebDAV 服务（坚果云、AList、群晖、Nextcloud 等），支持标准 JSON 备份包互通。")
+        }
+    }
+
+    private func presetButton(_ title: String, url: String) -> some View {
+        let selected = !url.isEmpty && webdavURL.lowercased().hasPrefix(url.lowercased())
+        return Button(title) {
+            if !url.isEmpty { webdavURL = url }
+        }
+        .font(.footnote.weight(selected ? .semibold : .medium))
+        .foregroundStyle(selected ? ReadingTheme.onAccent : ReadingTheme.ink)
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 8)
+        .background(selected ? ReadingTheme.accentFill : Color(uiColor: .tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .buttonStyle(.plain)
+    }
+
     private var webdavConfigSection: some View {
         Section {
             TextField(text: $webdavURL, prompt: Text(verbatim: "服务器地址（如 dav.jianguoyun.com/dav/）")) {
@@ -80,7 +111,7 @@ struct PureReadSyncAndBackupView: View {
             TextField("用户名 / 邮箱", text: $webdavUser)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
-            SecureField("应用密码（仅保存在本机）", text: $webdavPassword)
+            SecureField("应用密码（仅保存在本机钥匙串）", text: $webdavPassword)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
             HStack {
@@ -91,20 +122,21 @@ struct PureReadSyncAndBackupView: View {
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
             }
+            Toggle("允许自签名 HTTPS 证书（仅限可信内网）", isOn: $allowSelfSigned)
 
-            HStack {
-                Button("保存并测试连接") {
-                    Task { await saveAndTestWebDAV() }
-                }
-                .disabled(isBusy || webdavURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
-                Spacer()
-
-                Button("立即上传备份") {
-                    Task { await uploadBackupToWebDAV() }
-                }
-                .disabled(isBusy || webdavURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            Button {
+                Task { await saveAndTestWebDAV() }
+            } label: {
+                Label("保存并测试连接", systemImage: "globe")
             }
+            .disabled(isBusy || webdavURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+            Button {
+                Task { await uploadBackupToWebDAV() }
+            } label: {
+                Label("立即上传备份到 WebDAV", systemImage: "icloud.and.arrow.up")
+            }
+            .disabled(isBusy || webdavURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
             if let statusMessage {
                 Text(statusMessage)
@@ -112,8 +144,10 @@ struct PureReadSyncAndBackupView: View {
                     .foregroundStyle(.secondary)
             }
         } header: {
-            Text("WebDAV 网盘配置（坚果云 / AList / 自建）")
+            Text("WebDAV 服务器配置")
                 .textCase(nil)
+        } footer: {
+            Text("应用密码仅加密保存于本机系统钥匙串，导出备份时自动脱敏。")
         }
     }
 

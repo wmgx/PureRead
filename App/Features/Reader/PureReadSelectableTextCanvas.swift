@@ -6,6 +6,7 @@ import UIKit
 /// - 通过 `selectedText` 实时回传选区内容，供外层阅读器自动锁定翻页手势并弹出跟手操作浮条（复制 / 划线 / 净化 / AI 轻解）。
 struct PureReadSelectableTextCanvas: UIViewRepresentable {
     let text: String
+    var chapterTitle: String? = nil
     let fontSize: CGFloat
     let lineSpacing: CGFloat
     let paragraphSpacing: CGFloat
@@ -109,7 +110,7 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
 
         var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
         textColor.getRed(&r, green: &g, blue: &b, alpha: &a)
-        let signature = "\(text.hashValue)|\(text.count)|\(Int(fontSize * 10))|\(Int(lineSpacing * 10))|\(Int(paragraphSpacing * 10))|\(Int(r * 255))-\(Int(g * 255))-\(Int(b * 255))"
+        let signature = "\(text.hashValue)|\(text.count)|\(chapterTitle ?? "")|\(Int(fontSize * 10))|\(Int(lineSpacing * 10))|\(Int(paragraphSpacing * 10))|\(Int(r * 255))-\(Int(g * 255))-\(Int(b * 255))"
 
         // 拖动选择期间若正文和排版未变，严禁重写 attributedText，保证选区手柄 100% 跟手不丢失
         guard context.coordinator.lastRenderSignature != signature else { return }
@@ -121,7 +122,7 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
         style.alignment = .justified
         style.lineBreakMode = .byWordWrapping
 
-        uiView.attributedText = NSAttributedString(
+        let attributed = NSMutableAttributedString(
             string: text,
             attributes: [
                 .font: UIFont.systemFont(ofSize: fontSize),
@@ -129,6 +130,18 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
                 .paragraphStyle: style
             ]
         )
+        if let title = chapterTitle, !title.isEmpty, text.hasPrefix(title) {
+            let titleRange = NSRange(location: 0, length: (title as NSString).length)
+            let titleStyle = NSMutableParagraphStyle()
+            titleStyle.lineSpacing = max(4, lineSpacing * 0.5)
+            titleStyle.paragraphSpacing = paragraphSpacing + 10
+            titleStyle.alignment = .left
+            attributed.addAttributes([
+                .font: UIFont.boldSystemFont(ofSize: fontSize + 5),
+                .paragraphStyle: titleStyle
+            ], range: titleRange)
+        }
+        uiView.attributedText = attributed
     }
 }
 

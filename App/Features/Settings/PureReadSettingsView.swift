@@ -25,8 +25,15 @@ struct PureReadSettingsView: View {
                         EmptyView()
                     }
 
-                    VStack(alignment: .leading, spacing: 22) {
+                    VStack(alignment: .leading, spacing: 24) {
                         PureReadSettingsSection(title: "我的阅读") {
+                            NavigationLink {
+                                PureReadReadingHistoryView()
+                            } label: {
+                                PureReadSettingsRow(title: "阅读记录", icon: "clock")
+                            }
+                            .buttonStyle(.plain)
+
                             NavigationLink {
                                 PureReadStatisticsView()
                             } label: {
@@ -49,6 +56,13 @@ struct PureReadSettingsView: View {
 
                         PureReadSettingsSection(title: "阅读偏好") {
                             NavigationLink {
+                                PureReadGlobalReadingPreferencesView()
+                            } label: {
+                                PureReadSettingsRow(title: "阅读设置", icon: "textformat.size")
+                            }
+                            .buttonStyle(.plain)
+
+                            NavigationLink {
                                 PureReadTTSSettingsView()
                             } label: {
                                 PureReadSettingsRow(
@@ -63,7 +77,7 @@ struct PureReadSettingsView: View {
                                 PureReadAISettingsAndUsageView()
                             } label: {
                                 PureReadSettingsRow(
-                                    title: "AI 伴读",
+                                    title: "AI",
                                     icon: "sparkles",
                                     value: aiModelLabel,
                                     showsSeparator: false
@@ -85,27 +99,13 @@ struct PureReadSettingsView: View {
                             .buttonStyle(.plain)
 
                             NavigationLink {
-                                PureReadReplaceRulesView()
+                                PureReadAdvancedSettingsView()
                             } label: {
                                 PureReadSettingsRow(
-                                    title: "替换净化",
-                                    icon: "wand.and.stars",
-                                    value: container.replaceRules.isEmpty ? nil : "\(container.replaceRules.count) 条"
+                                    title: "高级设置",
+                                    icon: "slider.horizontal.3",
+                                    showsSeparator: false
                                 )
-                            }
-                            .buttonStyle(.plain)
-
-                            NavigationLink {
-                                PureReadWiFiTransferView()
-                            } label: {
-                                PureReadSettingsRow(title: "Wi-Fi 传书", icon: "wifi")
-                            }
-                            .buttonStyle(.plain)
-
-                            NavigationLink {
-                                PureReadOPDSBrowserView()
-                            } label: {
-                                PureReadSettingsRow(title: "OPDS 书库", icon: "books.vertical", showsSeparator: false)
                             }
                             .buttonStyle(.plain)
                         }
@@ -158,7 +158,7 @@ struct PureReadSettingsView: View {
                 .frame(maxWidth: .infinity)
                 .padding(.bottom, container.audioController.hasActiveSession ? 104 : 32)
             }
-            .background(ReadingTheme.canvas.ignoresSafeArea())
+            .background(ReadingTheme.profileCanvas.ignoresSafeArea())
             .navigationBarHidden(true)
             .task {
                 await refreshSummaryBadges()
@@ -414,6 +414,148 @@ struct PureReadDiagnosticsAndAboutView: View {
             }
         }
         .navigationTitle("帮助与关于")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+// MARK: - 二级页：阅读记录 / 全局阅读设置 / 高级设置
+
+struct PureReadReadingHistoryView: View {
+    @EnvironmentObject private var container: PureReadAppContainer
+    @State private var activeBook: PureReadBook? = nil
+
+    private var recentBooks: [PureReadBook] {
+        container.books
+            .filter { $0.lastReadAt != nil || $0.currentChapterIndex > 0 }
+            .sorted { ($0.lastReadAt ?? $0.addedAt) > ($1.lastReadAt ?? $1.addedAt) }
+    }
+
+    var body: some View {
+        List {
+            if recentBooks.isEmpty {
+                Text("暂无阅读记录，打开任意书籍开始阅读后将在此展示。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(recentBooks) { book in
+                    Button {
+                        activeBook = book
+                    } label: {
+                        HStack(spacing: 12) {
+                            PureReadBookCoverView(
+                                title: book.name,
+                                author: book.author,
+                                coverURL: book.customCoverUrl ?? book.coverUrl,
+                                cornerRadius: 5
+                            )
+                            .frame(width: 40, height: 56)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(book.name).font(.body.weight(.medium)).foregroundStyle(ReadingTheme.ink)
+                                Text(book.currentChapterTitle ?? "第 \(book.currentChapterIndex + 1) 章")
+                                    .font(.caption)
+                                    .foregroundStyle(ReadingTheme.secondaryInk)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            if let dt = book.lastReadAt {
+                                Text(dt, style: .relative)
+                                    .font(.caption2)
+                                    .foregroundStyle(ReadingTheme.secondaryInk)
+                            }
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .navigationTitle("阅读记录")
+        .navigationBarTitleDisplayMode(.inline)
+        .fullScreenCover(item: $activeBook) { book in
+            PureReadReaderView(book: book).environmentObject(container)
+        }
+    }
+}
+
+struct PureReadGlobalReadingPreferencesView: View {
+    @AppStorage("pureread.fontSize") private var fontSize: Double = 19
+    @AppStorage("pureread.lineSpacing") private var lineSpacing: Double = 10
+    @AppStorage("pureread.paragraphSpacing") private var paragraphSpacing: Double = 12
+    @AppStorage("pureread.horizontalPadding") private var horizontalPadding: Double = 22
+    @AppStorage("pureread.theme") private var themeRaw: String = PureReadTheme.system.rawValue
+    @AppStorage("pureread.pageMode") private var pageModeRaw: String = PureReadPageMode.cover.rawValue
+    @AppStorage("pureread.returnToChapterStart") private var returnToChapterStart: Bool = false
+
+    var body: some View {
+        Form {
+            Section("排版预览") {
+                VStack(alignment: .leading, spacing: paragraphSpacing) {
+                    Text("\u{3000}\u{3000}秦末天下大乱，沛县风起云涌。阅读排版更改会立即应用到所有书籍正文。")
+                        .font(.system(size: fontSize))
+                        .lineSpacing(lineSpacing)
+                }
+                .padding(.vertical, 8)
+            }
+            Section("文字与间距") {
+                Stepper("字号：\(Int(fontSize)) pt", value: $fontSize, in: 13...32, step: 1)
+                HStack {
+                    Text("行间距")
+                    Slider(value: $lineSpacing, in: 4...24, step: 1).tint(ReadingTheme.accent)
+                    Text("\(Int(lineSpacing))").monospacedDigit().foregroundStyle(.secondary)
+                }
+                HStack {
+                    Text("段间距")
+                    Slider(value: $paragraphSpacing, in: 4...28, step: 2).tint(ReadingTheme.accent)
+                    Text("\(Int(paragraphSpacing))").monospacedDigit().foregroundStyle(.secondary)
+                }
+                HStack {
+                    Text("左右边距")
+                    Slider(value: $horizontalPadding, in: 10...44, step: 2).tint(ReadingTheme.accent)
+                    Text("\(Int(horizontalPadding))").monospacedDigit().foregroundStyle(.secondary)
+                }
+            }
+            Section("主题与翻页") {
+                Picker("阅读主题", selection: $themeRaw) {
+                    ForEach(PureReadTheme.allCases) { item in
+                        Text(item.rawValue).tag(item.rawValue)
+                    }
+                }
+                Picker("翻页方式", selection: $pageModeRaw) {
+                    ForEach(PureReadPageMode.allCases) { mode in
+                        Text(mode.rawValue).tag(mode.rawValue)
+                    }
+                }
+                Toggle("顶部返回章首按钮", isOn: $returnToChapterStart)
+            }
+        }
+        .navigationTitle("阅读设置")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+struct PureReadAdvancedSettingsView: View {
+    @EnvironmentObject private var container: PureReadAppContainer
+
+    var body: some View {
+        Form {
+            Section("正文净化") {
+                NavigationLink {
+                    PureReadReplaceRulesView()
+                } label: {
+                    HStack {
+                        Text("替换净化")
+                        Spacer()
+                        Text("\(container.replaceRules.count) 条")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            Section("扩展传书与书库") {
+                NavigationLink("Wi-Fi 局域网传书") { PureReadWiFiTransferView() }
+                NavigationLink("OPDS 在线书库") { PureReadOPDSBrowserView() }
+            }
+        }
+        .navigationTitle("高级设置")
         .navigationBarTitleDisplayMode(.inline)
     }
 }

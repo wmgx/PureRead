@@ -68,7 +68,7 @@ struct PureReadRootView: View {
         .tint(ReadingTheme.accent)
         .toggleStyle(SwitchToggleStyle(tint: ReadingTheme.toggleTint))
         .id(container.useOLEDPureBlack)
-        .sheet(isPresented: $showMiniPlayerSheet) {
+        .fullScreenCover(isPresented: $showMiniPlayerSheet) {
             let book = container.audioController.activeBook ?? PureReadBook(
                 bookUrl: "audio://current",
                 name: container.audioController.currentBookTitle

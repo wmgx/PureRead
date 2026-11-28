@@ -31,7 +31,7 @@ enum PureReadPaginator {
         paragraphSpacing: CGFloat,
         contentSize: CGSize
     ) -> [PureReadPageSlice] {
-        let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = body.trimmingCharacters(in: .newlines)
         guard !trimmed.isEmpty, contentSize.width > 40, contentSize.height > 40 else {
             return [PureReadPageSlice(index: 0, range: NSRange(location: 0, length: 0), text: trimmed)]
         }
