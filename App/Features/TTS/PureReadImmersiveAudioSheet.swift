@@ -325,6 +325,7 @@ struct PureReadImmersiveAudioSheet: View {
                 }
             }
             .buttonStyle(.plain)
+            .accessibilityIdentifier("audio.playPauseButton")
 
             Button {
                 audio.nextSegment()

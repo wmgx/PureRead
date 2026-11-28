@@ -46,15 +46,29 @@ public actor PureReadHttpTTSService {
         self.session = session
     }
 
-    /// 规范化服务地址：仅填域名时默认补全 HTTPS。
+    /// 规范化服务地址：仅填域名时默认补全 HTTPS；自动兼容 `@js:` 或 `url,{json}` 脚本模板。
     public nonisolated static func normalizeEndpoint(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
-        let lower = trimmed.lowercased()
-        if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
-            return trimmed.hasSuffix("/") ? String(trimmed.dropLast()) : trimmed
+
+        let unescaped = trimmed.replacingOccurrences(of: "\\/", with: "/")
+        if unescaped.lowercased().hasPrefix("@js:") || unescaped.contains(",{") || unescaped.contains("\n") {
+            if let regex = try? NSRegularExpression(pattern: #"https?://[^\s"',}\]]+"#),
+               let match = regex.firstMatch(in: unescaped, range: NSRange(unescaped.startIndex..., in: unescaped)),
+               let range = Range(match.range, in: unescaped) {
+                var extracted = String(unescaped[range])
+                while extracted.hasSuffix("/") || extracted.hasSuffix(",") {
+                    extracted.removeLast()
+                }
+                return extracted
+            }
         }
-        let cleaned = trimmed.hasSuffix("/") ? String(trimmed.dropLast()) : trimmed
+
+        let lower = unescaped.lowercased()
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+            return unescaped.hasSuffix("/") ? String(unescaped.dropLast()) : unescaped
+        }
+        let cleaned = unescaped.hasSuffix("/") ? String(unescaped.dropLast()) : unescaped
         return "https://\(cleaned)"
     }
 
@@ -138,8 +152,19 @@ public actor PureReadHttpTTSService {
 
     /// 获取远端自建服务音色列表（支持中文显示名提取）。
     public func fetchVoices(endpoint: String, apiKey: String?) async throws -> [PureReadTTSVoiceOption] {
-        let base = Self.normalizeEndpoint(endpoint)
-        guard !base.isEmpty else { throw PureReadTTSError.invalidEndpoint("地址为空") }
+        let normalized = Self.normalizeEndpoint(endpoint)
+        guard !normalized.isEmpty else { throw PureReadTTSError.invalidEndpoint("地址为空") }
+
+        let base: String
+        if let url = URL(string: normalized),
+           let scheme = url.scheme,
+           let host = url.host,
+           (normalized.hasSuffix("/v1/audio/speech") || normalized.hasSuffix("/audio/speech") || normalized.hasSuffix("/speech") || normalized.hasSuffix("/tts") || normalized.hasSuffix("/synthesize")) {
+            let portSuffix = url.port.map { ":\($0)" } ?? ""
+            base = "\(scheme)://\(host)\(portSuffix)"
+        } else {
+            base = normalized
+        }
 
         let candidatePaths = ["/v1/voices", "/api/voices", "/voices", "/api/tts/voices"]
         var lastError: Error = PureReadTTSError.invalidEndpoint("无法获取音色列表")

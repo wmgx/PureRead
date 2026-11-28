@@ -125,7 +125,7 @@ final class OPDSCatalogStore: ObservableObject {
     private let useKeychain: Bool
     private var inMemoryPasswords: [String: String] = [:]
 
-    init(defaults: UserDefaults = .standard, useKeychain: Bool = true) {
+    init(defaults: UserDefaults = .standard, useKeychain: Bool = false) {
         self.defaults = defaults
         self.useKeychain = useKeychain
         self.catalogs = Self.loadCatalogs(from: defaults)

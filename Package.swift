@@ -127,7 +127,11 @@ let package = Package(
                 "PureReadStorage",
                 "PureReadModels",
                 "PureReadLibrary",
-                "PureReadLocalBook"
+                "PureReadLocalBook",
+                "PureReadAI"
+            ],
+            linkerSettings: [
+                .linkedFramework("CryptoKit")
             ]
         ),
         .testTarget(
@@ -138,6 +142,7 @@ let package = Package(
                 "PureReadModels",
                 "PureReadLibrary",
                 "PureReadLocalBook",
+                "PureReadAI",
                 "PureReadSync"
             ]
         ),

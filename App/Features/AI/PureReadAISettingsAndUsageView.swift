@@ -92,7 +92,7 @@ struct PureReadAISettingsAndUsageView: View {
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
 
-            SecureField("API Key（仅保存在本机钥匙串）", text: $apiKey)
+            SecureField("API Key（保存在本机应用配置）", text: $apiKey)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
 

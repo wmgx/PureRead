@@ -73,6 +73,20 @@ public final class PureReadZipArchive: Sendable {
         }
     }
 
+    /// 返回压缩包中所有匹配该文件名（含根路径及任意子目录）的非目录条目。
+    public func entries(named fileName: String) -> [PureReadZipEntry] {
+        let normalized = fileName
+            .replacingOccurrences(of: "\\", with: "/")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            .lowercased()
+        guard !normalized.isEmpty else { return [] }
+        return entries.filter { entry in
+            guard !entry.isDirectory, !entry.path.contains("__MACOSX") else { return false }
+            let lower = entry.path.replacingOccurrences(of: "\\", with: "/").lowercased()
+            return lower == normalized || lower.hasSuffix("/" + normalized)
+        }
+    }
+
     public func data(forPath path: String) throws -> Data {
         guard let found = entry(named: path) else {
             throw PureReadZipError.entryNotFound(path)

@@ -111,7 +111,7 @@ struct PureReadSyncAndBackupView: View {
             TextField("用户名 / 邮箱", text: $webdavUser)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
-            SecureField("应用密码（仅保存在本机钥匙串）", text: $webdavPassword)
+            SecureField("应用密码（保存在本机配置）", text: $webdavPassword)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
             HStack {
@@ -147,7 +147,7 @@ struct PureReadSyncAndBackupView: View {
             Text("WebDAV 服务器配置")
                 .textCase(nil)
         } footer: {
-            Text("应用密码仅加密保存于本机系统钥匙串，导出备份时自动脱敏。")
+            Text("应用密码仅保存在本机应用配置，导出备份时自动脱敏。")
         }
     }
 
@@ -307,8 +307,7 @@ struct PureReadSyncAndBackupView: View {
         do {
             let data = try PureReadLocalBookStore.readCoordinatedData(from: url)
             let payload = try PureReadBackupArchiver.importZIP(data)
-            await container.restoreBackupPayload(payload)
-            let msg = "已恢复 \(payload.books.count) 本书、\(payload.sources.count) 条书源、\(payload.replaceRules.count) 条净化规则"
+            let msg = await container.restoreBackupPayload(payload)
             localBackupStatus = msg
             Toast.show(msg)
         } catch {

@@ -109,6 +109,9 @@ final class PureReadE2EUITests: XCTestCase {
         let centerCoord = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
         centerCoord.tap()
         sleep(1)
+        let bookmarkBtn = app.buttons["reader.bookmarkButton"].firstMatch
+        XCTAssertTrue(bookmarkBtn.waitForExistence(timeout: 5), "阅读器顶栏缺少一键书签按钮")
+        bookmarkBtn.tap()
         saveScreenshot(named: "02a-reader-menu")
 
         // 4. 验证左侧全高三标签目录抽屉（目录 / 书签 / 划线 + 筛选菜单）
@@ -140,7 +143,7 @@ final class PureReadE2EUITests: XCTestCase {
         sleep(1)
         centerCoord.tap()
 
-        // 6. 验证全屏沉浸听书（6 键底部工具栏：倍速 / 定时 / 氛围 / 声源 / 目录 / 设置）
+        // 6. 验证全屏沉浸听书（6 键底部工具栏 + 点击播放后收起出现页内悬浮听书胶囊与底栏 5 键快捷朗读条）
         let audioBtn = app.buttons["reader.audioButton"].firstMatch
         XCTAssertTrue(audioBtn.waitForExistence(timeout: 6), "阅读器菜单未展示「朗读」按钮")
         audioBtn.tap()
@@ -148,9 +151,27 @@ final class PureReadE2EUITests: XCTestCase {
             XCTAssertTrue(app.staticTexts[label].waitForExistence(timeout: 5), "听书底部缺少统一文字标签：\(label)")
         }
         saveScreenshot(named: "03-audio-fullscreen")
+
+        let playBtn = app.buttons["audio.playPauseButton"].firstMatch
+        if playBtn.waitForExistence(timeout: 3) {
+            playBtn.tap()
+            sleep(1)
+        }
         let collapseAudio = app.buttons["收起"].firstMatch
         XCTAssertTrue(collapseAudio.waitForExistence(timeout: 4), "全屏听书缺少顶部收起按钮")
         collapseAudio.tap()
+        sleep(1)
+
+        // 收起后验证底栏 5 键快捷朗读条 & 关闭菜单后验证页内悬浮听书胶囊
+        XCTAssertTrue(app.staticTexts["沉浸听书"].waitForExistence(timeout: 5), "朗读激活时阅读底栏缺少 5 键快捷朗读条")
+        saveScreenshot(named: "03b-reader-chrome-speech-row")
+        centerCoord.tap()
+        sleep(1)
+        XCTAssertTrue(app.buttons["展开沉浸听书"].waitForExistence(timeout: 5), "阅读页内缺少朗读悬浮胶囊")
+        saveScreenshot(named: "03c-reader-floating-audio-capsule")
+        app.buttons["停止朗读"].firstMatch.tap()
+        sleep(1)
+        centerCoord.tap()
 
         // 7. 验证面向读者的 AI 伴读（前情提要 / 人物小传 / AI 问书）
         let aiBtn = app.buttons["reader.aiButton"].firstMatch
@@ -238,5 +259,23 @@ final class PureReadE2EUITests: XCTestCase {
         let restoredText = app.staticTexts.matching(NSPredicate(format: "label CONTAINS '已恢复'")).firstMatch
         XCTAssertTrue(restoredText.waitForExistence(timeout: 10), "ZIP 备份恢复后未显示成功结果")
         saveScreenshot(named: "10b-backup-zip-restored")
+
+        // 6. 返回「我的」顶层后切回书架，打开刚恢复的在线书籍，验证底栏「换源」按钮与换源半浮窗
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        sleep(1)
+        app.tabBars.buttons["书架"].tap()
+        let onlineBook = app.staticTexts["备份恢复测试书"].firstMatch
+        if onlineBook.waitForExistence(timeout: 6) {
+            onlineBook.tap()
+            sleep(1)
+            let center = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+            center.tap()
+            let changeSourceBtn = app.buttons["reader.changeSourceButton"].firstMatch
+            XCTAssertTrue(changeSourceBtn.waitForExistence(timeout: 5), "在线书籍阅读器底栏缺少「换源」按钮")
+            changeSourceBtn.tap()
+            XCTAssertTrue(app.staticTexts["当前书源"].waitForExistence(timeout: 5), "换源面板未正常弹出")
+            saveScreenshot(named: "11-reader-change-source")
+            app.buttons["取消"].firstMatch.tap()
+        }
     }
 }

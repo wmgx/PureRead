@@ -275,7 +275,7 @@ struct PureReadTTSEditorSheet: View {
                             .buttonStyle(.plain)
                         }
                     }
-                    SecureField(hasSavedKey ? "访问密钥（已保存，留空保持不变）" : "访问密钥（仅保存在本机钥匙串）", text: $apiKey)
+                    SecureField(hasSavedKey ? "访问密钥（已保存，留空保持不变）" : "访问密钥（保存在本机配置）", text: $apiKey)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
 

@@ -1,9 +1,6 @@
 import Foundation
-#if canImport(Security)
-import Security
-#endif
 
-/// 纯阅统一敏感凭据存储（iOS / macOS 优先写入系统 Keychain，非签名无头测试环境自动回退到进程内内存存储，绝不向 SQLite 明文落盘）。
+/// 纯阅统一本机凭据存储（直接持久化在本机应用配置内，不依赖系统 Keychain 权限）。
 public final class PureReadKeychainStore: @unchecked Sendable {
     public static let shared = PureReadKeychainStore(service: "top.wmgx.purereader.secrets")
 
@@ -26,20 +23,7 @@ public final class PureReadKeychainStore: @unchecked Sendable {
         }
         fallbackLock.withLock { $0[key] = trimmed }
         guard !useMemoryOnly else { return }
-
-        #if canImport(Security)
-        let data = Data(trimmed.utf8)
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: key
-        ]
-        SecItemDelete(query as CFDictionary)
-        var addQuery = query
-        addQuery[kSecValueData as String] = data
-        addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        SecItemAdd(addQuery as CFDictionary, nil)
-        #endif
+        UserDefaults.standard.set(trimmed, forKey: storageKey(for: key))
     }
 
     public func loadSecret(namespace: String, account: String) -> String? {
@@ -48,46 +32,26 @@ public final class PureReadKeychainStore: @unchecked Sendable {
             return cached
         }
         guard !useMemoryOnly else { return nil }
-
-        #if canImport(Security)
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: key,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne
-        ]
-        var result: AnyObject?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        guard status == errSecSuccess,
-              let data = result as? Data,
-              let decoded = String(data: data, encoding: .utf8),
-              !decoded.isEmpty else {
+        guard let stored = UserDefaults.standard.string(forKey: storageKey(for: key)),
+              !stored.isEmpty else {
             return nil
         }
-        fallbackLock.withLock { $0[key] = decoded }
-        return decoded
-        #else
-        return nil
-        #endif
+        fallbackLock.withLock { $0[key] = stored }
+        return stored
     }
 
     public func deleteSecret(namespace: String, account: String) {
         let key = compositeKey(namespace: namespace, account: account)
         _ = fallbackLock.withLock { $0.removeValue(forKey: key) }
         guard !useMemoryOnly else { return }
-
-        #if canImport(Security)
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: key
-        ]
-        SecItemDelete(query as CFDictionary)
-        #endif
+        UserDefaults.standard.removeObject(forKey: storageKey(for: key))
     }
 
     private func compositeKey(namespace: String, account: String) -> String {
         "\(namespace)::\(account)"
+    }
+
+    private func storageKey(for compositeKey: String) -> String {
+        "pureread.localSecret.\(service).\(compositeKey)"
     }
 }

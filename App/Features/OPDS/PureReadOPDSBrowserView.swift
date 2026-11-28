@@ -75,7 +75,7 @@ struct PureReadOPDSBrowserView: View {
                             .autocorrectionDisabled()
                         TextField("用户名（可选）", text: $draftUser)
                             .textInputAutocapitalization(.never)
-                        SecureField("密码（可选，存入系统钥匙串）", text: $draftPass)
+                        SecureField("密码（可选，保存在本机配置）", text: $draftPass)
                     }
                 }
                 .navigationTitle("添加 OPDS 书库")

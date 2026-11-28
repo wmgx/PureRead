@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import SwiftUI
 import PureReadFoundation
@@ -155,6 +156,7 @@ final class PureReadAppContainer: ObservableObject {
     let statsStore: PureReadReadingStatsStore
     let syncCoordinator: PureReadSyncCoordinator
     var audioController: PureReadAudioPlaybackController
+    private var cancellables: Set<AnyCancellable> = []
 
     @Published var books: [PureReadBook] = []
     @Published var sources: [PureReadBookSource] = []
@@ -236,6 +238,17 @@ final class PureReadAppContainer: ObservableObject {
         self.statsStore = stats
         self.syncCoordinator = sync
         self.audioController = audio
+
+        audio.objectWillChange
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
+            .store(in: &cancellables)
+        AmbientNoisePlayer.shared.objectWillChange
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
+            .store(in: &cancellables)
 
         Task { [weak self] in
             guard let self else { return }
@@ -336,7 +349,8 @@ final class PureReadAppContainer: ObservableObject {
         )
     }
 
-    func restoreBackupPayload(_ payload: PureReadBackupPayload) async {
+    @discardableResult
+    func restoreBackupPayload(_ payload: PureReadBackupPayload) async -> String {
         for book in payload.books {
             try? await libraryStore.upsertBook(book)
         }
@@ -348,14 +362,54 @@ final class PureReadAppContainer: ObservableObject {
         }
         for engine in payload.ttsEngines {
             try? await ttsConfigStore.saveEngine(engine, setAsDefault: engine.isDefault)
+            if let secret = payload.ttsSecrets[engine.id], !secret.isEmpty {
+                try? await ttsConfigStore.saveAPIKey(secret, forEngineId: engine.id)
+            }
         }
         for hl in payload.highlights {
             try? await highlightStore.upsert(hl)
         }
-        for session in payload.readingSessions {
-            await statsStore.recordSession(session)
+        if !payload.readingSessions.isEmpty {
+            await statsStore.mergeImportedSessions(payload.readingSessions)
+        }
+        for wiki in payload.bookWikis {
+            await aiService.saveWiki(wiki)
+        }
+        if !payload.bookWikis.isEmpty {
+            aiWikiRevision += 1
+        }
+        if let s = payload.restoredSettings {
+            let defaults = UserDefaults.standard
+            if let v = s.fontSize { defaults.set(v, forKey: "pureread.fontSize") }
+            if let v = s.lineSpacing { defaults.set(v, forKey: "pureread.lineSpacing") }
+            if let v = s.paragraphSpacing { defaults.set(v, forKey: "pureread.paragraphSpacing") }
+            if let v = s.horizontalPadding { defaults.set(v, forKey: "pureread.horizontalPadding") }
+            if let v = s.showHeader { defaults.set(v, forKey: "pureread.showHeader") }
+            if let v = s.showFooter { defaults.set(v, forKey: "pureread.showFooter") }
+            if let v = s.readerTheme { defaults.set(v, forKey: "pureread.theme") }
+            if let v = s.paperTexture { defaults.set(v, forKey: "pureread.paperTexture") }
+            if let v = s.pageMode { defaults.set(v, forKey: "pureread.pageMode") }
+            if let v = s.volumeKeyEnabled { defaults.set(v, forKey: ReaderVolumeKeyController.enabledStorageKey) }
+
+            if s.aiBaseURL != nil || s.aiModel != nil {
+                var aiCfg = await aiService.loadConfig()
+                if let url = s.aiBaseURL { aiCfg.baseURL = url }
+                if let model = s.aiModel { aiCfg.model = model }
+                try? await aiService.saveConfig(aiCfg)
+            }
         }
         await reloadAll()
+
+        var parts: [String] = []
+        if !payload.books.isEmpty { parts.append("\(payload.books.count) 本书") }
+        if !payload.sources.isEmpty { parts.append("\(payload.sources.count) 条书源") }
+        if !payload.replaceRules.isEmpty { parts.append("\(payload.replaceRules.count) 条净化规则") }
+        if !payload.highlights.isEmpty { parts.append("\(payload.highlights.count) 条书签/划线") }
+        if !payload.ttsEngines.isEmpty { parts.append("\(payload.ttsEngines.count) 个朗读服务") }
+        if !payload.readingSessions.isEmpty { parts.append("\(payload.readingSessions.count) 条按日阅读记录") }
+        let charCount = payload.bookWikis.reduce(0) { $0 + $1.characters.count }
+        if charCount > 0 { parts.append("\(charCount) 个人物档案") }
+        return parts.isEmpty ? "已恢复备份数据" : "已恢复 " + parts.joined(separator: "、")
     }
 
     func upsertBook(_ book: PureReadBook) async {
@@ -406,8 +460,7 @@ final class PureReadAppContainer: ObservableObject {
             if ext == "zip" || (ext.isEmpty && isPKZip) {
                 if PureReadBackupArchiver.isBackupArchive(data) {
                     let payload = try PureReadBackupArchiver.importZIP(data)
-                    await restoreBackupPayload(payload)
-                    let summary = "已从 ZIP 备份恢复：\(payload.books.count) 本书、\(payload.sources.count) 条书源、\(payload.replaceRules.count) 条净化规则"
+                    let summary = await restoreBackupPayload(payload)
                     PureReadDiagnostics.shared.record(.info, category: "import", message: summary)
                     statusBanner = summary
                     Toast.show(summary)

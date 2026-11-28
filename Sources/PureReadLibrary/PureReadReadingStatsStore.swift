@@ -97,6 +97,32 @@ public actor PureReadReadingStatsStore {
         }
     }
 
+    /// 幂等合并备份恢复的阅读记录（相同 `id` 原地更新，重复导入不会翻倍）。
+    public func mergeImportedSessions(_ sessions: [PureReadReadingSession]) async {
+        let valid = sessions.filter { $0.durationSeconds >= 1 }
+        guard !valid.isEmpty else { return }
+        var list = await loadSessions()
+        var indexByID: [UUID: Int] = [:]
+        for (idx, item) in list.enumerated() {
+            indexByID[item.id] = idx
+        }
+        for item in valid {
+            if let existingIdx = indexByID[item.id] {
+                list[existingIdx] = item
+            } else {
+                indexByID[item.id] = list.count
+                list.append(item)
+            }
+        }
+        list.sort { $0.startedAt < $1.startedAt }
+        if list.count > 5000 {
+            list = Array(list.suffix(5000))
+        }
+        if let data = try? encoder.encode(list) {
+            try? await kvStore.writeValue(data, forKey: "sessions", namespace: namespace)
+        }
+    }
+
     public func snapshot(asOf now: Date = Date(), calendar: Calendar = .current) async -> PureReadReadingStatsSnapshot {
         let sessions = await loadSessions()
         return Self.computeSnapshot(sessions: sessions, asOf: now, calendar: calendar)

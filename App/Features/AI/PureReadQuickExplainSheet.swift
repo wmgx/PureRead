@@ -4,7 +4,12 @@ import PureReadModels
 import SwiftUI
 import UIKit
 
-/// 划词 / 长按选段触发的轻量半屏精解浮卡（38% 高度，不打断阅读心流，支持流式输出与按需一键联网查历史原型）。
+enum PureReadQuickExplainMode: String, Sendable {
+    case explain = "AI 释义"
+    case translate = "AI 翻译"
+}
+
+/// 划词 / 长按选段触发的轻量半屏精解/翻译浮卡（42% 高度，不打断阅读心流，支持流式输出与按需一键联网查历史原型）。
 struct PureReadQuickExplainSheet: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var container: PureReadAppContainer
@@ -14,6 +19,7 @@ struct PureReadQuickExplainSheet: View {
     let chapterIndex: Int
     let chapterBody: String
     let selectedText: String
+    var mode: PureReadQuickExplainMode = .explain
 
     @State private var answerText: String = ""
     @State private var citations: [PureReadWebCitation] = []
@@ -25,7 +31,7 @@ struct PureReadQuickExplainSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("「\(selectedText)」")
+                Text("\(mode.rawValue) · 「\(selectedText)」")
                     .font(.subheadline.weight(.semibold))
                     .lineLimit(1)
                 Spacer()
@@ -133,13 +139,16 @@ struct PureReadQuickExplainSheet: View {
                     await MainActor.run { self.citations = webHits }
                 }
 
+                let prompt = mode == .translate
+                    ? "请将以下原文精准流畅地翻译为现代自然中文：\n「\(selectedText)」"
+                    : selectedText
                 let stream = try await container.aiService.streamRequest(
                     bookTitle: book.name,
                     chapterTitle: chapterTitle,
                     chapterIndex: chapterIndex,
                     chapterText: chapterBody,
                     task: .explain,
-                    userQuestion: selectedText,
+                    userQuestion: prompt,
                     webCitations: webHits,
                     useFastModel: true
                 )

@@ -167,6 +167,8 @@ struct PureReadReaderView: View {
     @EnvironmentObject private var container: PureReadAppContainer
 
     let book: PureReadBook
+    @State private var currentBookOverride: PureReadBook? = nil
+    private var activeBook: PureReadBook { currentBookOverride ?? book }
 
     @State private var chapters: [PureReadChapter] = []
     @State private var currentIndex: Int = 0
@@ -193,17 +195,29 @@ struct PureReadReaderView: View {
     @State private var showTapZoneEditor = false
     @State private var showKnowledgeHub = false
     @State private var showAudioSheet = false
+    @State private var showChangeSourceSheet = false
+    @State private var showQuickRateSheet = false
+    @State private var showQuickTimerSheet = false
+    @State private var showQuickAmbientSheet = false
+    @State private var showQuickTTSSettingsSheet = false
     @State private var showAICompanion = false
     @State private var aiExcerptDraft: String? = nil
     @State private var showQuickExplain = false
     @State private var quickExplainText = ""
+    @State private var quickExplainMode: PureReadQuickExplainMode = .explain
+    @State private var dictionaryTerm: String? = nil
+    @State private var quoteCardText: String? = nil
     @State private var activeSelectedText: String? = nil
+    @State private var activeSelectedRect: CGRect? = nil
     @State private var clearSelectionToken = UUID()
     @State private var isDraggingPage = false
+    @State private var isScrubbingSlider = false
     @State private var lastDragEndedAt: Date = .distantPast
     @State private var sessionStartedAt: Date = Date()
     @State private var settingsTab: ReaderSettingsTab = .text
     @State private var showMoreSettings: Bool = false
+    @AppStorage("pureread.lastHighlightColor") private var lastHighlightColorRaw: String = HighlightColor.amber.rawValue
+    @AppStorage("pureread.lastHighlightStyle") private var lastHighlightStyleRaw: String = HighlightStyle.marker.rawValue
 
     // 目录搜索、排序、独立阅读/离线状态筛选与抽屉跟手位移
     @State private var tocActiveTab: TOCDrawerTab = .catalog
@@ -230,6 +244,7 @@ struct PureReadReaderView: View {
     @State private var showHighlightSheet = false
     @State private var highlightDraftNote = ""
     @State private var highlightDraftColor: HighlightColor = .amber
+    @State private var highlightDraftStyle: HighlightStyle = .marker
 
     // 排版、外观、翻页持久化设置
     @AppStorage("pureread.fontSize") private var fontSize: Double = 19
@@ -308,7 +323,88 @@ struct PureReadReaderView: View {
         return trimmed.count < 60 || trimmed == "（本章暂无正文内容）"
     }
 
+    private var rememberedHighlightColor: HighlightColor {
+        HighlightColor(rawValue: lastHighlightColorRaw) ?? .amber
+    }
+
+    private var rememberedHighlightStyle: HighlightStyle {
+        HighlightStyle(rawValue: lastHighlightStyleRaw) ?? .marker
+    }
+
+    private var isCurrentChapterBookmarked: Bool {
+        tocHighlights.contains {
+            $0.bookUrl == activeBook.bookUrl
+                && $0.chapterIndex == currentIndex
+                && $0.note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
+
+    private var hasAudioOverlayForThisBook: Bool {
+        let audio = container.audioController
+        let active = audio.isPlaying || audio.isSynthesizing || !audio.segments.isEmpty
+        guard active else { return false }
+        return audio.activeBook?.bookUrl == activeBook.bookUrl || audio.currentBookTitle == activeBook.name
+    }
+
     var body: some View {
+        attachSecondarySheets(
+            to: attachPrimarySheets(
+                to: readerMainStage
+                    .statusBar(hidden: !showChrome && !showTOCDrawer)
+                    .task {
+                        sessionStartedAt = Date()
+                        savedSystemBrightness = UIScreen.main.brightness
+                        applyBrightnessIfNeeded()
+                        volumeKeyController.onTurnPage = { delta in
+                            turnPage(delta: delta)
+                        }
+                        syncVolumeKeyState()
+                        await bootstrap()
+                    }
+                    .onChange(of: volumeKeyEnabled) { _ in syncVolumeKeyState() }
+                    .onChange(of: volumeKeyInvert) { _ in syncVolumeKeyState() }
+                    .onChange(of: showChrome) { _ in syncVolumeKeyState() }
+                    .onChange(of: showTOCDrawer) { _ in syncVolumeKeyState() }
+                    .onChange(of: showSettingsSheet) { _ in syncVolumeKeyState() }
+                    .onChange(of: useSystemBrightness) { _ in applyBrightnessIfNeeded() }
+                    .onChange(of: manualBrightness) { _ in applyBrightnessIfNeeded() }
+                    .onChange(of: fontSize) { _ in repaginate() }
+                    .onChange(of: lineSpacing) { _ in repaginate() }
+                    .onChange(of: paragraphSpacing) { _ in repaginate() }
+                    .onChange(of: horizontalPadding) { _ in repaginate() }
+                    .onChange(of: currentIndex) { _ in clearSelection() }
+                    .onChange(of: currentPageIndex) { _ in clearSelection() }
+                    .onChange(of: showTOCDrawer) { opened in
+                        if opened {
+                            Task { await reloadTOCHighlights() }
+                        }
+                    }
+                    .onDisappear { handleReaderDisappear() }
+            )
+        )
+    }
+
+    private func handleReaderDisappear() {
+        let elapsed = Int(Date().timeIntervalSince(sessionStartedAt))
+        if elapsed >= 5 {
+            let session = PureReadReadingSession(
+                bookUrl: activeBook.bookUrl,
+                bookTitle: activeBook.name,
+                startedAt: sessionStartedAt,
+                durationSeconds: elapsed,
+                wordsRead: chapterBody.count
+            )
+            let stats = container.statsStore
+            Task { await stats.recordSession(session) }
+        }
+        speechHelper.stop()
+        volumeKeyController.update(enabled: false, suspended: true, invertDirection: volumeKeyInvert)
+        if let original = savedSystemBrightness {
+            UIScreen.main.brightness = original
+        }
+    }
+
+    private var readerMainStage: some View {
         ZStack {
             theme.backgroundColor.ignoresSafeArea()
             if paperTexture != .none && theme != .slate && theme != .oled {
@@ -337,44 +433,33 @@ struct PureReadReaderView: View {
                     readerFooterBar
                 }
             }
+            .ignoresSafeArea(.keyboard)
 
+            // 锚定在选区正上方/下方的完整跟手浮窗菜单（5 色圆点 + 3 样式 + 10 项操作）
             if let picked = activeSelectedText, !picked.isEmpty, !showChrome, !showTOCDrawer {
-                VStack {
-                    Spacer()
-                    PureReadSelectionActionBar(
-                        selectedText: picked,
-                        onCopy: {
-                            UIPasteboard.general.string = picked
-                            clearSelection()
-                            Toast.show("已复制选中内容")
-                        },
-                        onHighlight: {
-                            selectedParagraph = picked
-                            highlightDraftNote = ""
-                            highlightDraftColor = .amber
-                            clearSelection()
-                            showHighlightSheet = true
-                        },
-                        onReplaceRule: {
-                            selectedParagraph = picked
-                            replaceDraftName = "净化：\(picked.prefix(12))"
-                            replaceDraftPattern = NSRegularExpression.escapedPattern(for: picked)
-                            replaceDraftReplacement = ""
-                            clearSelection()
-                            showReplaceRuleSheet = true
-                        },
-                        onAIExplain: {
-                            quickExplainText = picked
-                            clearSelection()
-                            showQuickExplain = true
-                        },
-                        onCancel: {
-                            clearSelection()
+                anchoredSelectionOverlay(picked: picked)
+                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                    .animation(.easeOut(duration: 0.16), value: activeSelectedText != nil)
+            }
+
+            // 阅读页内悬浮朗读胶囊（菜单收起时显示，避免与底栏 5 键朗读条重复；可上下拖动、贴边收起耳标）
+            if hasAudioOverlayForThisBook && !showChrome && !showTOCDrawer && !showSettingsSheet && !showAudioSheet && activeSelectedText == nil {
+                PureReadReaderFloatingAudioCapsule(
+                    audio: container.audioController,
+                    book: activeBook,
+                    currentChapterTitle: currentChapter?.title,
+                    liftForBottomChrome: showChrome,
+                    onExpandFullScreen: { showAudioSheet = true },
+                    onReturnToSpokenChapter: {
+                        let spokenTitle = container.audioController.currentChapterTitle
+                        if let idx = chapters.firstIndex(where: { $0.title == spokenTitle }) {
+                            Task { await goChapter(idx) }
                         }
-                    )
-                    .padding(.bottom, showFooter ? 36 : 16)
-                }
-                .animation(.easeOut(duration: 0.16), value: activeSelectedText != nil)
+                    },
+                    onSpeakFromCurrentPage: {
+                        startSpeakingCurrentChapter(fromExcerpt: nil)
+                    }
+                )
             }
 
             if showChrome {
@@ -392,129 +477,137 @@ struct PureReadReaderView: View {
                 }
             }
         }
-        .statusBar(hidden: !showChrome && !showTOCDrawer)
-        .task {
-            sessionStartedAt = Date()
-            savedSystemBrightness = UIScreen.main.brightness
-            applyBrightnessIfNeeded()
-            volumeKeyController.onTurnPage = { delta in
-                turnPage(delta: delta)
-            }
-            syncVolumeKeyState()
-            await bootstrap()
-        }
-        .onChange(of: volumeKeyEnabled) { _ in syncVolumeKeyState() }
-        .onChange(of: volumeKeyInvert) { _ in syncVolumeKeyState() }
-        .onChange(of: showChrome) { _ in syncVolumeKeyState() }
-        .onChange(of: showTOCDrawer) { _ in syncVolumeKeyState() }
-        .onChange(of: showSettingsSheet) { _ in syncVolumeKeyState() }
-        .onChange(of: useSystemBrightness) { _ in applyBrightnessIfNeeded() }
-        .onChange(of: manualBrightness) { _ in applyBrightnessIfNeeded() }
-        .onChange(of: fontSize) { _ in repaginate() }
-        .onChange(of: lineSpacing) { _ in repaginate() }
-        .onChange(of: paragraphSpacing) { _ in repaginate() }
-        .onChange(of: horizontalPadding) { _ in repaginate() }
-        .onDisappear {
-            let elapsed = Int(Date().timeIntervalSince(sessionStartedAt))
-            if elapsed >= 5 {
-                let session = PureReadReadingSession(
-                    bookUrl: book.bookUrl,
-                    bookTitle: book.name,
-                    startedAt: sessionStartedAt,
-                    durationSeconds: elapsed,
-                    wordsRead: chapterBody.count
+    }
+
+    private func attachPrimarySheets<V: View>(to base: V) -> some View {
+        base
+            .sheet(isPresented: $showSettingsSheet) { settingsSheet }
+            .sheet(isPresented: $showSearchSheet) { searchSheet }
+            .sheet(isPresented: $showDownloadSheet) { downloadSheet }
+            .sheet(isPresented: $showReplaceRuleSheet) { replaceRuleSheet }
+            .sheet(isPresented: $showHighlightSheet) { highlightSheet }
+            .sheet(isPresented: $showQuickExplain) {
+                PureReadQuickExplainSheet(
+                    book: activeBook,
+                    chapterTitle: currentChapter?.title ?? activeBook.name,
+                    chapterIndex: currentIndex,
+                    chapterBody: chapterBody,
+                    selectedText: quickExplainText,
+                    mode: quickExplainMode
                 )
-                let stats = container.statsStore
-                Task { await stats.recordSession(session) }
+                .environmentObject(container)
             }
-            speechHelper.stop()
-            volumeKeyController.update(enabled: false, suspended: true, invertDirection: volumeKeyInvert)
-            if let original = savedSystemBrightness {
-                UIScreen.main.brightness = original
+            .sheet(isPresented: $showAICompanion) {
+                PureReadAICompanionSheet(
+                    book: activeBook,
+                    chapters: chapters,
+                    chapterTitle: currentChapter?.title ?? activeBook.name,
+                    chapterIndex: currentIndex,
+                    chapterBody: chapterBody,
+                    initialExcerpt: aiExcerptDraft,
+                    onJumpToChapter: { idx in
+                        showAICompanion = false
+                        Task { await goChapter(idx) }
+                    }
+                )
+                .environmentObject(container)
             }
-        }
-        .sheet(isPresented: $showSettingsSheet) {
-            settingsSheet
-        }
-        .sheet(isPresented: $showSearchSheet) {
-            searchSheet
-        }
-        .sheet(isPresented: $showDownloadSheet) {
-            downloadSheet
-        }
-        .sheet(isPresented: $showReplaceRuleSheet) {
-            replaceRuleSheet
-        }
-        .sheet(isPresented: $showHighlightSheet) {
-            highlightSheet
-        }
-        .onChange(of: currentIndex) { _ in clearSelection() }
-        .onChange(of: currentPageIndex) { _ in clearSelection() }
-        .sheet(isPresented: $showQuickExplain) {
-            PureReadQuickExplainSheet(
-                book: book,
-                chapterTitle: currentChapter?.title ?? book.name,
-                chapterIndex: currentIndex,
-                chapterBody: chapterBody,
-                selectedText: quickExplainText
-            )
-            .environmentObject(container)
-        }
-        .sheet(isPresented: $showAICompanion) {
-            PureReadAICompanionSheet(
-                book: book,
-                chapters: chapters,
-                chapterTitle: currentChapter?.title ?? book.name,
-                chapterIndex: currentIndex,
-                chapterBody: chapterBody,
-                initialExcerpt: aiExcerptDraft,
-                onJumpToChapter: { idx in
-                    showAICompanion = false
-                    Task { await goChapter(idx) }
-                }
-            )
-            .environmentObject(container)
-        }
-        .fullScreenCover(isPresented: $showAudioSheet) {
-            PureReadImmersiveAudioSheet(
-                audio: container.audioController,
-                book: book,
-                chapterTitle: currentChapter?.title ?? book.name,
-                chapterBody: chapterBody,
-                onRequestNextChapter: {
-                    let nextIdx = currentIndex + 1
-                    guard chapters.indices.contains(nextIdx) else { return nil }
-                    await loadChapter(at: nextIdx)
-                    guard errorMessage == nil else { return nil }
-                    let title = chapters.indices.contains(nextIdx) ? chapters[nextIdx].title : book.name
-                    return (title: title, body: chapterBody)
-                },
-                onOpenTOC: {
-                    showAudioSheet = false
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                        withAnimation(.easeInOut(duration: 0.22)) {
-                            showTOCDrawer = true
+            .fullScreenCover(isPresented: $showAudioSheet) {
+                PureReadImmersiveAudioSheet(
+                    audio: container.audioController,
+                    book: activeBook,
+                    chapterTitle: currentChapter?.title ?? activeBook.name,
+                    chapterBody: chapterBody,
+                    onRequestNextChapter: {
+                        let nextIdx = currentIndex + 1
+                        guard chapters.indices.contains(nextIdx) else { return nil }
+                        await loadChapter(at: nextIdx)
+                        guard errorMessage == nil else { return nil }
+                        let title = chapters.indices.contains(nextIdx) ? chapters[nextIdx].title : activeBook.name
+                        return (title: title, body: chapterBody)
+                    },
+                    onOpenTOC: {
+                        showAudioSheet = false
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                            withAnimation(.easeInOut(duration: 0.22)) {
+                                showTOCDrawer = true
+                            }
                         }
                     }
-                }
-            )
-            .environmentObject(container)
-        }
-        .onChange(of: showTOCDrawer) { opened in
-            if opened {
-                Task { await reloadTOCHighlights() }
+                )
+                .environmentObject(container)
             }
-        }
-        .sheet(isPresented: $showKnowledgeHub) {
-            ReadingNavigationStack {
-                PureReadKnowledgeHubView()
-                    .toolbar {
-                        ToolbarItem(placement: .confirmationAction) {
-                            Button("完成") { showKnowledgeHub = false }
-                        }
+    }
+
+    private func attachSecondarySheets<V: View>(to base: V) -> some View {
+        base
+            .sheet(isPresented: $showChangeSourceSheet) {
+                PureReadChangeSourceSheet(
+                    currentBook: activeBook,
+                    currentChapterIndex: currentIndex,
+                    currentChapterTitle: currentChapter?.title,
+                    totalChapters: chapters.count,
+                    onSwitchCompleted: { newBook, newChapters, targetIndex in
+                        currentBookOverride = newBook
+                        chapters = newChapters
+                        Task { await loadChapter(at: targetIndex) }
                     }
+                )
+                .environmentObject(container)
             }
-        }
+            .sheet(isPresented: $showQuickRateSheet) {
+                PureReadQuickRateHalfSheet(audio: container.audioController)
+            }
+            .sheet(isPresented: $showQuickTimerSheet) {
+                PureReadQuickTimerHalfSheet(audio: container.audioController)
+            }
+            .sheet(isPresented: $showQuickAmbientSheet) {
+                PureReadQuickAmbientHalfSheet(ambient: AmbientNoisePlayer.shared)
+            }
+            .sheet(isPresented: $showQuickTTSSettingsSheet) {
+                ReadingNavigationStack {
+                    PureReadTTSSettingsView()
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("完成") { showQuickTTSSettingsSheet = false }
+                            }
+                        }
+                }
+                .environmentObject(container)
+                .readingScrollableHalfSheet(fraction: 0.68)
+            }
+            .sheet(isPresented: Binding(
+                get: { dictionaryTerm != nil },
+                set: { if !$0 { dictionaryTerm = nil } }
+            )) {
+                if let term = dictionaryTerm {
+                    PureReadDictionarySheet(term: term)
+                        .ignoresSafeArea()
+                }
+            }
+            .sheet(isPresented: Binding(
+                get: { quoteCardText != nil },
+                set: { if !$0 { quoteCardText = nil } }
+            )) {
+                if let quote = quoteCardText {
+                    PureReadReaderQuoteCardSheet(
+                        bookName: activeBook.name,
+                        author: activeBook.author,
+                        chapterTitle: currentChapter?.title ?? "第 \(currentIndex + 1) 章",
+                        quote: quote
+                    )
+                }
+            }
+            .sheet(isPresented: $showKnowledgeHub) {
+                ReadingNavigationStack {
+                    PureReadKnowledgeHubView()
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("完成") { showKnowledgeHub = false }
+                            }
+                        }
+                }
+            }
     }
 
     // MARK: - 页眉与页脚
@@ -623,6 +716,12 @@ struct PureReadReaderView: View {
                         Task { await loadChapter(at: currentIndex) }
                     }
                     .readingProminentButtonStyle()
+                    if !activeBook.isLocal {
+                        Button("换源") {
+                            showChangeSourceSheet = true
+                        }
+                        .readingSecondaryButtonStyle()
+                    }
                     if currentIndex + 1 < chapters.count {
                         Button("下一章") {
                             Task { await goChapter(currentIndex + 1) }
@@ -718,6 +817,7 @@ struct PureReadReaderView: View {
                             paragraphSpacing: paragraphSpacing,
                             textColor: theme.uiTextColor,
                             selectedText: $activeSelectedText,
+                            selectedRect: $activeSelectedRect,
                             clearSelectionToken: clearSelectionToken,
                             onTap: { localPoint in
                                 guard activeSelectedText == nil,
@@ -765,6 +865,13 @@ struct PureReadReaderView: View {
             }
             .font(.caption2.weight(.medium))
             .readingSecondaryButtonStyle()
+            if !activeBook.isLocal {
+                Button("换源") {
+                    showChangeSourceSheet = true
+                }
+                .font(.caption2.weight(.medium))
+                .readingSecondaryButtonStyle()
+            }
             if currentIndex + 1 < chapters.count {
                 Button("下一章") {
                     Task { await goChapter(currentIndex + 1) }
@@ -849,6 +956,7 @@ struct PureReadReaderView: View {
 
     private func clearSelection() {
         activeSelectedText = nil
+        activeSelectedRect = nil
         clearSelectionToken = UUID()
     }
 
@@ -903,177 +1011,546 @@ struct PureReadReaderView: View {
             }
     }
 
+    // MARK: - 跟手选区菜单定位器
+
+    private func anchoredSelectionOverlay(picked: String) -> some View {
+        GeometryReader { geo in
+            let menuHeight: CGFloat = 164
+            let headerOffset: CGFloat = showHeader ? 34 : 10
+            let selRect = activeSelectedRect ?? CGRect(x: geo.size.width * 0.5 - 60, y: geo.size.height * 0.45, width: 120, height: 28)
+            let mappedMinY = headerOffset + 10 + selRect.minY
+            let mappedMaxY = headerOffset + 10 + selRect.maxY
+            let canPlaceAbove = mappedMinY - 14 - menuHeight > max(geo.safeAreaInsets.top + 8, 24)
+            let targetY: CGFloat = canPlaceAbove
+                ? (mappedMinY - 14 - menuHeight / 2)
+                : min(geo.size.height - menuHeight / 2 - 24, mappedMaxY + 24 + menuHeight / 2)
+
+            PureReadFloatingSelectionCallout(
+                selectedText: picked,
+                activeColor: rememberedHighlightColor,
+                activeStyle: rememberedHighlightStyle,
+                onQuickHighlight: { color, style in
+                    lastHighlightColorRaw = color.rawValue
+                    lastHighlightStyleRaw = style.rawValue
+                    clearSelection()
+                    Task { await saveQuickHighlight(quote: picked, color: color, style: style) }
+                },
+                onCopy: {
+                    UIPasteboard.general.string = picked
+                    clearSelection()
+                    Toast.show("已复制选中内容")
+                },
+                onNote: {
+                    selectedParagraph = picked
+                    highlightDraftNote = ""
+                    highlightDraftColor = rememberedHighlightColor
+                    highlightDraftStyle = rememberedHighlightStyle
+                    clearSelection()
+                    showHighlightSheet = true
+                },
+                onAIExplain: {
+                    quickExplainText = picked
+                    quickExplainMode = .explain
+                    clearSelection()
+                    showQuickExplain = true
+                },
+                onDictionary: {
+                    let term = String(picked.prefix(32))
+                    clearSelection()
+                    dictionaryTerm = term
+                },
+                onTranslate: {
+                    quickExplainText = picked
+                    quickExplainMode = .translate
+                    clearSelection()
+                    showQuickExplain = true
+                },
+                onSpeak: {
+                    clearSelection()
+                    startSpeakingCurrentChapter(fromExcerpt: picked)
+                },
+                onQuoteCard: {
+                    clearSelection()
+                    quoteCardText = picked
+                },
+                onSearchInBook: {
+                    ftsQuery = String(picked.prefix(24))
+                    clearSelection()
+                    showSearchSheet = true
+                    Task { await runFTSSearch() }
+                },
+                onReplaceRule: {
+                    selectedParagraph = picked
+                    replaceDraftName = "净化：\(picked.prefix(12))"
+                    replaceDraftPattern = NSRegularExpression.escapedPattern(for: picked)
+                    replaceDraftReplacement = ""
+                    clearSelection()
+                    showReplaceRuleSheet = true
+                },
+                onCancel: {
+                    clearSelection()
+                }
+            )
+            .position(x: geo.size.width / 2, y: max(menuHeight / 2 + 16, targetY))
+        }
+    }
+
+    private func saveQuickHighlight(quote: String, color: HighlightColor, style: HighlightStyle) async {
+        let hl = ReadingHighlight(
+            bookUrl: activeBook.bookUrl,
+            bookName: activeBook.name,
+            bookAuthor: activeBook.author,
+            chapterIndex: currentIndex,
+            chapterTitle: currentChapter?.title ?? "第 \(currentIndex + 1) 章",
+            startOffset: 0,
+            length: quote.count,
+            quote: quote,
+            note: "",
+            tags: [],
+            color: color,
+            style: style
+        )
+        try? await container.highlightStore.upsert(hl)
+        await reloadTOCHighlights()
+        Toast.show("已添加\(color.displayName)\(style.shortName)")
+    }
+
+    private func toggleCurrentChapterBookmark() async {
+        if let existing = tocHighlights.first(where: {
+            $0.bookUrl == activeBook.bookUrl
+                && $0.chapterIndex == currentIndex
+                && $0.note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }) {
+            try? await container.highlightStore.delete(id: existing.id, bookUrl: existing.bookUrl)
+            await reloadTOCHighlights()
+            Toast.show("已移除本章书签", minimumBarHeight: showChrome ? 176 : 0)
+        } else {
+            let excerpt: String
+            if pageMode.isPaginated, pages.indices.contains(currentPageIndex) {
+                excerpt = String(pages[currentPageIndex].text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(90))
+            } else {
+                excerpt = String(chapterBody.trimmingCharacters(in: .whitespacesAndNewlines).prefix(90))
+            }
+            let hl = ReadingHighlight(
+                bookUrl: activeBook.bookUrl,
+                bookName: activeBook.name,
+                bookAuthor: activeBook.author,
+                chapterIndex: currentIndex,
+                chapterTitle: currentChapter?.title ?? "第 \(currentIndex + 1) 章",
+                startOffset: 0,
+                length: excerpt.count,
+                quote: excerpt.isEmpty ? (currentChapter?.title ?? "书签") : excerpt,
+                note: "",
+                tags: ["书签"],
+                color: .amber,
+                style: .marker
+            )
+            try? await container.highlightStore.upsert(hl)
+            await reloadTOCHighlights()
+            Toast.show("已添加书签", minimumBarHeight: showChrome ? 176 : 0)
+        }
+    }
+
+    private func startSpeakingCurrentChapter(fromExcerpt excerpt: String?) {
+        let spokenBody: String
+        if let excerpt, !excerpt.isEmpty, let range = chapterBody.range(of: excerpt) {
+            spokenBody = String(chapterBody[range.lowerBound...])
+        } else {
+            spokenBody = chapterBody
+        }
+        Task {
+            let engine = container.ttsEngines.first(where: \.isDefault) ?? container.ttsEngines.first
+            let apiKey: String?
+            if let id = engine?.id {
+                apiKey = await container.ttsConfigStore.loadAPIKey(forEngineId: id)
+            } else {
+                apiKey = nil
+            }
+            container.audioController.onRequestNextChapter = {
+                let nextIdx = currentIndex + 1
+                guard chapters.indices.contains(nextIdx) else { return nil }
+                await loadChapter(at: nextIdx)
+                guard errorMessage == nil else { return nil }
+                let title = chapters.indices.contains(nextIdx) ? chapters[nextIdx].title : activeBook.name
+                return (title: title, body: chapterBody)
+            }
+            container.audioController.startReading(
+                book: activeBook,
+                bookTitle: activeBook.name,
+                chapterTitle: currentChapter?.title ?? activeBook.name,
+                text: spokenBody,
+                engine: engine,
+                apiKey: apiKey
+            )
+            Toast.show(excerpt == nil ? "已开始朗读本章" : "已从选中位置开始朗读")
+        }
+    }
+
     // MARK: - 顶部 / 底部菜单栏
 
     private var chromeOverlay: some View {
+        VStack(spacing: 0) {
+            chromeTopBar
+            Spacer()
+            if isScrubbingSlider {
+                chromeScrubPreviewCard
+            }
+            chromeBottomBar
+        }
+    }
+
+    private var chromeTopBar: some View {
         let totalCh = max(1, chapters.count)
         let wholePct = Int((Double(currentIndex + 1) / Double(totalCh) * 100).rounded())
         let isDarkReading = (theme == .slate || theme == .oled || (theme == .system && colorScheme == .dark))
 
-        return VStack(spacing: 0) {
-            HStack(spacing: 6) {
-                Button { dismiss() } label: {
-                    Image(systemName: "chevron.left")
-                        .font(.title3.weight(.semibold))
-                        .frame(width: 32, height: 34)
-                }
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(book.name)
-                        .font(.headline)
-                        .lineLimit(1)
-                    HStack(spacing: 4) {
-                        Text(currentChapter?.title ?? "")
+        return HStack(spacing: 6) {
+            Button { dismiss() } label: {
+                Image(systemName: "chevron.backward")
+                    .font(.title3.weight(.semibold))
+                    .frame(width: 34, height: 36)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(activeBook.name)
+                    .font(.headline)
+                    .lineLimit(1)
+                HStack(spacing: 4) {
+                    if let chTitle = currentChapter?.title, !chTitle.isEmpty {
+                        Text(chTitle)
                             .lineLimit(1)
                         Text("· 全书 \(wholePct)%")
                             .fixedSize()
+                    } else {
+                        Text("全书 \(wholePct)%")
+                            .fixedSize()
                     }
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
                 }
-                Spacer(minLength: 4)
-                Button {
-                    themeRaw = isDarkReading ? PureReadTheme.paper.rawValue : PureReadTheme.slate.rawValue
-                } label: {
-                    Image(systemName: isDarkReading ? "sun.max" : "moon")
-                        .frame(width: 32, height: 34)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 4)
+
+            Button {
+                aiExcerptDraft = nil
+                showAICompanion = true
+            } label: {
+                Image(systemName: "sparkles")
+                    .frame(width: 34, height: 36)
+            }
+            .accessibilityIdentifier("reader.aiButton")
+
+            Button {
+                Task { await toggleCurrentChapterBookmark() }
+            } label: {
+                Image(systemName: isCurrentChapterBookmarked ? "bookmark.fill" : "bookmark")
+                    .foregroundStyle(isCurrentChapterBookmarked ? ReadingTheme.coral : ReadingTheme.ink)
+                    .frame(width: 34, height: 36)
+            }
+            .accessibilityIdentifier("reader.bookmarkButton")
+
+            chromeMoreMenu(isDarkReading: isDarkReading)
+        }
+        .foregroundStyle(ReadingTheme.ink)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(.ultraThinMaterial)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(ReadingTheme.separator).frame(height: 0.5)
+        }
+    }
+
+    private func chromeMoreMenu(isDarkReading: Bool) -> some View {
+        Menu {
+            Button { showSearchSheet = true } label: {
+                Label("搜索正文", systemImage: "magnifyingglass")
+            }
+            Button {
+                aiExcerptDraft = nil
+                showAICompanion = true
+            } label: {
+                Label("AI 伴读", systemImage: "sparkles")
+            }
+            Button {
+                tocActiveTab = .highlights
+                withAnimation(.easeInOut(duration: 0.22)) {
+                    showChrome = false
+                    showTOCDrawer = true
                 }
-                Button {
-                    aiExcerptDraft = nil
-                    showAICompanion = true
-                } label: {
-                    Image(systemName: "sparkles")
-                        .frame(width: 32, height: 34)
+            } label: {
+                Label("划线与笔记", systemImage: "highlighter")
+            }
+            Button {
+                tocActiveTab = .bookmarks
+                withAnimation(.easeInOut(duration: 0.22)) {
+                    showChrome = false
+                    showTOCDrawer = true
                 }
-                .accessibilityIdentifier("reader.aiButton")
-                Button { showSearchSheet = true } label: {
-                    Image(systemName: "magnifyingglass")
-                        .frame(width: 32, height: 34)
+            } label: {
+                Label("书签列表", systemImage: "bookmark")
+            }
+            if !activeBook.isLocal {
+                Button { showChangeSourceSheet = true } label: {
+                    Label("切换书源", systemImage: "arrow.triangle.2.circlepath")
                 }
-                Menu {
-                    Button { showKnowledgeHub = true } label: {
-                        Label("笔记与摘录", systemImage: "highlighter")
+            }
+            Button { showDownloadSheet = true } label: {
+                Label("离线下载管理", systemImage: "arrow.down.circle")
+            }
+            Button {
+                Task { await loadChapter(at: currentIndex) }
+            } label: {
+                Label("重新获取本章", systemImage: "arrow.clockwise")
+            }
+            Divider()
+            Button {
+                themeRaw = isDarkReading ? PureReadTheme.paper.rawValue : PureReadTheme.slate.rawValue
+            } label: {
+                Label(isDarkReading ? "切换为日间" : "切换为夜间", systemImage: isDarkReading ? "sun.max" : "moon")
+            }
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.subheadline.weight(.semibold))
+                .frame(width: 34, height: 36)
+        }
+    }
+
+    private var chromeScrubPreviewCard: some View {
+        let totalCh = max(1, chapters.count)
+        return VStack(spacing: 3) {
+            if scrubCurrentChapterMode && pageMode.isPaginated && !pages.isEmpty {
+                let pagePct = Int((Double(currentPageIndex + 1) / Double(max(1, pages.count)) * 100).rounded())
+                Text("本章 \(pagePct)% · 第 \(currentPageIndex + 1)/\(pages.count) 页")
+                    .font(.subheadline.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(ReadingTheme.ink)
+            } else {
+                Text("第 \(currentIndex + 1) / \(totalCh) 章 · \(currentChapter?.title ?? "")")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(ReadingTheme.ink)
+                    .lineLimit(1)
+                Text("松手跳转到该章节开头")
+                    .font(.caption2)
+                    .foregroundStyle(ReadingTheme.secondaryInk)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(ReadingTheme.separator, lineWidth: 0.5)
+        }
+        .padding(.horizontal, 24)
+        .padding(.bottom, 10)
+    }
+
+    private var chromeSpeechControlSection: some View {
+        let audio = container.audioController
+        let ambientKind = AmbientNoisePlayer.shared.kind
+        return VStack(spacing: 8) {
+            if let err = audio.lastError {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(ReadingTheme.ink)
+                        .lineLimit(2)
+                    Spacer()
+                    Button("重试朗读") {
+                        audio.seekToSegment(audio.currentSegmentIndex)
                     }
-                    Button { showDownloadSheet = true } label: {
-                        Label("离线下载管理", systemImage: "arrow.down.circle")
-                    }
+                    .font(.caption.weight(.semibold))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+
+            HStack(spacing: 0) {
+                speechRowButton(
+                    title: String(format: "%.1f×", audio.speechRate),
+                    subtitle: "倍速",
+                    icon: nil
+                ) { showQuickRateSheet = true }
+
+                speechRowButton(
+                    title: audio.sleepMinutesRemaining.map { "\($0)分" } ?? "定时",
+                    subtitle: nil,
+                    icon: "timer"
+                ) { showQuickTimerSheet = true }
+
+                speechRowButton(
+                    title: ambientKind == .off ? "氛围" : ambientKind.title,
+                    subtitle: nil,
+                    icon: ambientKind == .off ? "cloud.rain" : "cloud.rain.fill"
+                ) { showQuickAmbientSheet = true }
+
+                speechRowButton(
+                    title: "沉浸听书",
+                    subtitle: nil,
+                    icon: "waveform.circle"
+                ) { showAudioSheet = true }
+
+                speechRowButton(
+                    title: "朗读设置",
+                    subtitle: nil,
+                    icon: "slider.horizontal.3"
+                ) { showQuickTTSSettingsSheet = true }
+            }
+        }
+    }
+
+    private var chromeBottomBar: some View {
+        let totalCh = max(1, chapters.count)
+        let showSpeechRow = hasAudioOverlayForThisBook || container.audioController.lastError != nil
+
+        return VStack(spacing: 12) {
+            if showSpeechRow {
+                chromeSpeechControlSection
+                Rectangle().fill(ReadingTheme.separator).frame(height: 0.5)
+            }
+
+            HStack(spacing: 8) {
+                Text("第 \(currentIndex + 1) / \(totalCh) 章")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(ReadingTheme.secondaryInk)
+                Spacer()
+                if pageMode.isPaginated && pages.count > 1 {
                     Button {
-                        Task { await loadChapter(at: currentIndex) }
+                        scrubCurrentChapterMode.toggle()
                     } label: {
-                        Label("重新加载本章", systemImage: "arrow.clockwise")
+                        Text(scrubCurrentChapterMode ? "本章进度" : "全书进度")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(ReadingTheme.ink)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 3)
+                            .background(ReadingTheme.accentSoft, in: Capsule())
                     }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    Task { await goChapter(currentIndex - 1) }
                 } label: {
-                    Image(systemName: "ellipsis.circle")
-                        .frame(width: 32, height: 34)
+                    Image(systemName: "chevron.left")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(width: 36, height: 36)
+                }
+                .disabled(currentIndex <= 0)
+
+                if scrubCurrentChapterMode && pageMode.isPaginated && pages.count > 1 {
+                    Slider(
+                        value: Binding(
+                            get: { Double(currentPageIndex) },
+                            set: { currentPageIndex = Int($0.rounded()) }
+                        ),
+                        in: 0...Double(max(1, pages.count - 1)),
+                        step: 1
+                    ) { editing in
+                        isScrubbingSlider = editing
+                    }
+                    .tint(ReadingTheme.accent)
+                } else if chapters.count > 1 {
+                    Slider(
+                        value: Binding(
+                            get: { Double(currentIndex) },
+                            set: { currentIndex = Int($0.rounded()) }
+                        ),
+                        in: 0...Double(chapters.count - 1),
+                        step: 1
+                    ) { editing in
+                        isScrubbingSlider = editing
+                        if !editing {
+                            Task { await loadChapter(at: currentIndex) }
+                        }
+                    }
+                    .tint(ReadingTheme.accent)
+                } else {
+                    ProgressView(value: 1).tint(ReadingTheme.accent)
+                }
+
+                Button {
+                    Task { await goChapter(currentIndex + 1) }
+                } label: {
+                    Image(systemName: "chevron.right")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(width: 36, height: 36)
+                }
+                .disabled(currentIndex + 1 >= chapters.count)
+            }
+            .foregroundStyle(ReadingTheme.ink)
+
+            Rectangle().fill(ReadingTheme.separator).frame(height: 0.5)
+
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 4), spacing: 0) {
+                toolbarButton(title: "目录", icon: "list.bullet") {
+                    tocActiveTab = .catalog
+                    withAnimation(.easeInOut(duration: 0.22)) {
+                        showChrome = false
+                        showTOCDrawer = true
+                    }
+                }
+                if !activeBook.isLocal {
+                    toolbarButton(title: "换源", icon: "arrow.triangle.2.circlepath") {
+                        showChangeSourceSheet = true
+                    }
+                    .accessibilityIdentifier("reader.changeSourceButton")
+                } else {
+                    toolbarButton(title: "AI 伴读", icon: "sparkles") {
+                        aiExcerptDraft = nil
+                        showAICompanion = true
+                    }
+                }
+                toolbarButton(
+                    title: container.audioController.isPlaying ? "听书中" : "朗读",
+                    icon: container.audioController.isPlaying ? "waveform" : "headphones"
+                ) {
+                    showAudioSheet = true
+                }
+                .accessibilityIdentifier("reader.audioButton")
+                toolbarButton(title: "设置", icon: "gearshape") {
+                    showChrome = false
+                    showMoreSettings = false
+                    showSettingsSheet = true
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .background(.ultraThinMaterial)
+        .overlay(alignment: .top) {
+            Rectangle().fill(ReadingTheme.separator).frame(height: 0.5)
+        }
+    }
+
+    private func speechRowButton(title: String, subtitle: String?, icon: String?, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 3) {
+                if let icon {
+                    Image(systemName: icon)
+                        .font(.system(size: 16, weight: .regular))
+                        .frame(height: 18)
+                    Text(title)
+                        .font(.system(size: 10, weight: .medium))
+                        .lineLimit(1)
+                } else {
+                    Text(title)
+                        .font(.system(size: 13, weight: .bold).monospacedDigit())
+                        .frame(height: 18)
+                    Text(subtitle ?? "")
+                        .font(.system(size: 10, weight: .medium))
+                        .lineLimit(1)
                 }
             }
             .foregroundStyle(ReadingTheme.ink)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .background(.ultraThinMaterial)
-            .overlay(alignment: .bottom) {
-                Rectangle().fill(ReadingTheme.separator).frame(height: 0.5)
-            }
-
-            Spacer()
-
-            VStack(spacing: 14) {
-                HStack(spacing: 8) {
-                    Text("第 \(currentIndex + 1) / \(totalCh) 章")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(ReadingTheme.secondaryInk)
-                    Spacer()
-                    if pageMode.isPaginated && pages.count > 1 {
-                        Button {
-                            scrubCurrentChapterMode.toggle()
-                        } label: {
-                            Text(scrubCurrentChapterMode ? "本章进度" : "全书进度")
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(ReadingTheme.ink)
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 3)
-                                .background(ReadingTheme.accentSoft, in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-
-                HStack(spacing: 10) {
-                    Button {
-                        Task { await goChapter(currentIndex - 1) }
-                    } label: {
-                        Image(systemName: "chevron.left")
-                            .font(.subheadline.weight(.semibold))
-                            .frame(width: 36, height: 36)
-                    }
-                    .disabled(currentIndex <= 0)
-
-                    if scrubCurrentChapterMode && pageMode.isPaginated && pages.count > 1 {
-                        Slider(
-                            value: Binding(
-                                get: { Double(currentPageIndex) },
-                                set: { currentPageIndex = Int($0.rounded()) }
-                            ),
-                            in: 0...Double(max(1, pages.count - 1)),
-                            step: 1
-                        )
-                        .tint(ReadingTheme.accent)
-                    } else if chapters.count > 1 {
-                        Slider(
-                            value: Binding(
-                                get: { Double(currentIndex) },
-                                set: { currentIndex = Int($0.rounded()) }
-                            ),
-                            in: 0...Double(chapters.count - 1),
-                            step: 1
-                        ) { editing in
-                            if !editing {
-                                Task { await loadChapter(at: currentIndex) }
-                            }
-                        }
-                        .tint(ReadingTheme.accent)
-                    } else {
-                        ProgressView(value: 1).tint(ReadingTheme.accent)
-                    }
-
-                    Button {
-                        Task { await goChapter(currentIndex + 1) }
-                    } label: {
-                        Image(systemName: "chevron.right")
-                            .font(.subheadline.weight(.semibold))
-                            .frame(width: 36, height: 36)
-                    }
-                    .disabled(currentIndex + 1 >= chapters.count)
-                }
-                .foregroundStyle(ReadingTheme.ink)
-
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 4), spacing: 0) {
-                    toolbarButton(title: "目录", icon: "list.bullet") {
-                        withAnimation(.easeInOut(duration: 0.22)) {
-                            showChrome = false
-                            showTOCDrawer = true
-                        }
-                    }
-                    toolbarButton(title: container.audioController.isPlaying ? "听书中" : "朗读", icon: container.audioController.isPlaying ? "waveform" : "headphones") {
-                        showAudioSheet = true
-                    }
-                    .accessibilityIdentifier("reader.audioButton")
-                    toolbarButton(title: "下载", icon: "arrow.down.circle") {
-                        showDownloadSheet = true
-                    }
-                    toolbarButton(title: "设置", icon: "textformat.size") {
-                        showChrome = false
-                        showMoreSettings = false
-                        showSettingsSheet = true
-                    }
-                }
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            .background(.ultraThinMaterial)
-            .overlay(alignment: .top) {
-                Rectangle().fill(ReadingTheme.separator).frame(height: 0.5)
-            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
     }
 
     private func toolbarButton(title: String, icon: String, action: @escaping () -> Void) -> some View {
@@ -1969,6 +2446,7 @@ struct PureReadReaderView: View {
                 }
             }
         }
+        .readingScrollableHalfSheet(fraction: 0.56)
     }
 
     private func downloadStateText(_ state: PureReadDownloadState) -> String {
@@ -2014,6 +2492,7 @@ struct PureReadReaderView: View {
                 }
             }
         }
+        .readingScrollableHalfSheet(fraction: 0.64)
     }
 
     private var replaceRuleSheet: some View {
@@ -2058,22 +2537,53 @@ struct PureReadReaderView: View {
                 if let quote = selectedParagraph {
                     Section("摘录原文") {
                         Text(quote).font(.subheadline)
+                        Button {
+                            showHighlightSheet = false
+                            quoteCardText = quote
+                        } label: {
+                            Label("生成金句卡片", systemImage: "quote.opening")
+                                .font(.caption.weight(.medium))
+                        }
                     }
                 }
-                Section("高亮颜色") {
-                    Picker("颜色", selection: $highlightDraftColor) {
+                Section("高亮颜色与样式") {
+                    HStack(spacing: 12) {
                         ForEach(HighlightColor.allCases, id: \.self) { c in
-                            Text(c.displayName).tag(c)
+                            let rgb = c.rgb(isDark: colorScheme == .dark)
+                            let active = highlightDraftColor == c
+                            Button {
+                                highlightDraftColor = c
+                            } label: {
+                                Circle()
+                                    .fill(Color(red: rgb.red, green: rgb.green, blue: rgb.blue))
+                                    .frame(width: 26, height: 26)
+                                    .overlay {
+                                        if active {
+                                            Circle()
+                                                .strokeBorder(ReadingTheme.ink, lineWidth: 2)
+                                                .padding(-3)
+                                        }
+                                    }
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        Spacer()
+                    }
+                    .padding(.vertical, 4)
+
+                    Picker("样式", selection: $highlightDraftStyle) {
+                        ForEach(HighlightStyle.allCases, id: \.self) { st in
+                            Text(st.displayName).tag(st)
                         }
                     }
                     .pickerStyle(.segmented)
                 }
-                Section("个人批注（可选）") {
+                Section("个人想法（可选）") {
                     TextEditor(text: $highlightDraftNote)
                         .frame(minHeight: 90)
                 }
             }
-            .navigationTitle("添加划线与批注")
+            .navigationTitle("写想法与划线")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -2082,10 +2592,12 @@ struct PureReadReaderView: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") {
                         guard let quote = selectedParagraph, !quote.isEmpty else { return }
+                        lastHighlightColorRaw = highlightDraftColor.rawValue
+                        lastHighlightStyleRaw = highlightDraftStyle.rawValue
                         let hl = ReadingHighlight(
-                            bookUrl: book.bookUrl,
-                            bookName: book.name,
-                            bookAuthor: book.author,
+                            bookUrl: activeBook.bookUrl,
+                            bookName: activeBook.name,
+                            bookAuthor: activeBook.author,
                             chapterIndex: currentIndex,
                             chapterTitle: currentChapter?.title ?? "第 \(currentIndex + 1) 章",
                             startOffset: 0,
@@ -2094,17 +2606,19 @@ struct PureReadReaderView: View {
                             note: highlightDraftNote,
                             tags: [],
                             color: highlightDraftColor,
-                            style: .marker
+                            style: highlightDraftStyle
                         )
                         Task {
                             try? await container.highlightStore.upsert(hl)
+                            await reloadTOCHighlights()
                             showHighlightSheet = false
-                            Toast.show("已保存到知识库")
+                            Toast.show("已保存到笔记与摘录")
                         }
                     }
                 }
             }
         }
+        .readingScrollableHalfSheet(fraction: 0.64)
     }
 
     // MARK: - 交互、翻页与章节加载
@@ -2215,15 +2729,16 @@ struct PureReadReaderView: View {
         isLoading = true
         defer { isLoading = false }
         do {
-            var stored = try await container.libraryStore.loadChapters(bookUrl: book.bookUrl)
-            if stored.isEmpty && !book.isLocal,
-               let source = container.sources.first(where: { $0.bookSourceUrl == book.origin }) {
-                stored = try await container.sourceService.fetchChapters(book: book, source: source)
-                try await container.libraryStore.replaceChapters(stored, forBookUrl: book.bookUrl)
+            var stored = try await container.libraryStore.loadChapters(bookUrl: activeBook.bookUrl)
+            if stored.isEmpty && !activeBook.isLocal,
+               let source = container.sources.first(where: { $0.bookSourceUrl == activeBook.origin }) {
+                stored = try await container.sourceService.fetchChapters(book: activeBook, source: source)
+                try await container.libraryStore.replaceChapters(stored, forBookUrl: activeBook.bookUrl)
             }
             chapters = stored
-            currentIndex = min(max(0, book.currentChapterIndex), max(0, stored.count - 1))
+            currentIndex = min(max(0, activeBook.currentChapterIndex), max(0, stored.count - 1))
             await refreshOfflineAndReadState()
+            await reloadTOCHighlights()
             await loadChapter(at: currentIndex)
         } catch {
             errorMessage = error.localizedDescription
@@ -2246,13 +2761,13 @@ struct PureReadReaderView: View {
         do {
             let rawText: String
             // 1. 优先读取永久离线下载或临时阅读缓存
-            if let cached = await container.chapterCacheStore.readChapter(bookUrl: book.bookUrl, chapterIndex: index) {
+            if let cached = await container.chapterCacheStore.readChapter(bookUrl: activeBook.bookUrl, chapterIndex: index) {
                 rawText = cached
-            } else if book.isLocal {
-                rawText = await container.localBookStore.loadChapterContent(bookUrl: book.bookUrl, chapterIndex: index) ?? ""
-            } else if let source = container.sources.first(where: { $0.bookSourceUrl == book.origin }) {
-                let fetched = try await container.sourceService.fetchChapterContent(chapter: chapter, book: book, source: source)
-                try? await container.chapterCacheStore.saveTemporaryCache(bookUrl: book.bookUrl, chapterIndex: index, content: fetched)
+            } else if activeBook.isLocal {
+                rawText = await container.localBookStore.loadChapterContent(bookUrl: activeBook.bookUrl, chapterIndex: index) ?? ""
+            } else if let source = container.sources.first(where: { $0.bookSourceUrl == activeBook.origin }) {
+                let fetched = try await container.sourceService.fetchChapterContent(chapter: chapter, book: activeBook, source: source)
+                try? await container.chapterCacheStore.saveTemporaryCache(bookUrl: activeBook.bookUrl, chapterIndex: index, content: fetched)
                 rawText = fetched
             } else {
                 throw NSError(domain: "PureReadSource", code: 404, userInfo: [NSLocalizedDescriptionKey: "未找到该书对应的书源"])
@@ -2264,11 +2779,11 @@ struct PureReadReaderView: View {
             repaginate(landOnLastPage: landOnLastPage)
 
             // 记录已读章节（只累计实际阅读的章节，不把跳过章节视为已读）
-            await container.chapterCacheStore.markChapterRead(bookUrl: book.bookUrl, chapterIndex: index)
+            await container.chapterCacheStore.markChapterRead(bookUrl: activeBook.bookUrl, chapterIndex: index)
             await refreshOfflineAndReadState()
 
             try? await container.libraryStore.updateReadingProgress(
-                bookUrl: book.bookUrl,
+                bookUrl: activeBook.bookUrl,
                 chapterIndex: index,
                 chapterPosition: 0,
                 chapterTitle: chapter.title
@@ -2280,17 +2795,15 @@ struct PureReadReaderView: View {
     }
 
     private func refreshOfflineAndReadState() async {
-        readIndices = await container.chapterCacheStore.readIndices(bookUrl: book.bookUrl)
-        downloadedIndices = await container.chapterCacheStore.downloadedIndices(bookUrl: book.bookUrl)
+        readIndices = await container.chapterCacheStore.readIndices(bookUrl: activeBook.bookUrl)
+        downloadedIndices = await container.chapterCacheStore.downloadedIndices(bookUrl: activeBook.bookUrl)
     }
 
     private func applyReplaceRules(_ text: String) -> String {
         var result = text
-        for rule in container.replaceRules where rule.isEnabled {
-            if let regex = try? NSRegularExpression(pattern: rule.pattern) {
-                let range = NSRange(result.startIndex..., in: result)
-                result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: rule.replacement)
-            }
+        for rule in container.replaceRules where rule.isEnabled && rule.scopeContent {
+            guard rule.matchesScope(bookName: activeBook.name, sourceUrl: activeBook.origin) else { continue }
+            result = rule.apply(to: result)
         }
         return result
     }
@@ -2299,7 +2812,7 @@ struct PureReadReaderView: View {
         let q = ftsQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { ftsHits = []; return }
         if let urls = try? await container.libraryStore.fts.searchChapterURLs(
-            bookUrl: book.bookUrl,
+            bookUrl: activeBook.bookUrl,
             query: q,
             limit: 40,
             maxChapterIndex: currentIndex,
