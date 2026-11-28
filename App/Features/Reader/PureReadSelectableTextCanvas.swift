@@ -2,12 +2,15 @@ import PureReadFoundation
 import SwiftUI
 import UIKit
 
-/// 原生跟手文字选择画布（单引擎整章 TextKit 1 + 精确行框遮罩）：
-/// - 整章富文本一次排版完成，翻页仅无动画平移 `contentOffset.y` 与遮罩窗口，彻底消除段中末行两端对齐跳变与首帧重排抖动；
-/// - 通过 `selectedText` 与 `selectedRect` 实时回传选区内容及可视区坐标矩形，供外层阅读器锁定翻页并锚定浮窗菜单。
+/// 原生跟手文字选择画布（单引擎整章 TextKit 1 + 原生可滚 UITextView 精确窗口裁切）：
+/// - 整章富文本一次排版完成；`UITextView` 保持 `isScrollEnabled = true`（分页态禁用手指拖动，保留原生分片绘制与精准长按选区），彻底避免 `isScrollEnabled = false` 下翻页黑屏/空白与长按错选标题；
+/// - 通过外层 `PageHostView` 的原生 `frame.height` + `clipsToBounds` 裁切单页可视行框，零 `CALayer.mask` 离屏渲染瑕疵；
+/// - 同时支持自动阅读平滑连续滚动（`CADisplayLink` 60/120fps 驱动），零排版跳变。
 struct PureReadSelectableTextCanvas: UIViewRepresentable {
     let fullText: String
     var chapterTitle: String? = nil
+    let pageRange: NSRange
+    let isLastPage: Bool
     let pageOriginY: CGFloat
     let pageVisibleHeight: CGFloat
     let viewportWidth: CGFloat
@@ -17,12 +20,17 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
     var activeSpokenText: String? = nil
     var showParagraphPlayButtons: Bool = false
     var isDark: Bool = false
+    var isAutoReading: Bool = false
+    var autoReadPaused: Bool = false
+    var autoReadSpeed: CGFloat = 38
     @Binding var selectedText: String?
     @Binding var selectedRect: CGRect?
     let clearSelectionToken: UUID
     var onTap: ((CGPoint) -> Void)? = nil
     var onSpeakParagraph: ((String) -> Void)? = nil
     var onScrollWheelTurn: ((Int) -> Void)? = nil
+    var onAutoReadOffsetChanged: ((CGFloat) -> Void)? = nil
+    var onAutoReadReachedEnd: (() -> Void)? = nil
 
     final class Coordinator: NSObject, UITextViewDelegate, UIGestureRecognizerDelegate {
         @Binding var selectedText: String?
@@ -30,25 +38,123 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
         var onTap: ((CGPoint) -> Void)?
         var onSpeakParagraph: ((String) -> Void)?
         var onScrollWheelTurn: ((Int) -> Void)?
+        var onAutoReadOffsetChanged: ((CGFloat) -> Void)?
+        var onAutoReadReachedEnd: (() -> Void)?
+        weak var hostView: PageHostView?
         weak var textView: SilentMenuTextView?
         var lastRenderSignature: String = ""
         var lastParagraphButtonsSignature: String = ""
         var lastClearToken: UUID = UUID()
         var lastSelectionActiveAt: Date = .distantPast
         var lastScrollWheelTurnAt: Date = .distantPast
+        var wasAutoReading: Bool = false
+        var autoReadSpeed: CGFloat = 38
+        var autoReadPaused: Bool = false
+        var reachedChapterEndFired: Bool = false
+        private nonisolated(unsafe) var displayLink: CADisplayLink?
+        private var lastTickTimestamp: CFTimeInterval = 0
+        private var endHoldElapsed: CFTimeInterval = 0
+        private var lastReportedOffsetY: CGFloat = -1
 
         init(
             selectedText: Binding<String?>,
             selectedRect: Binding<CGRect?>,
             onTap: ((CGPoint) -> Void)?,
             onSpeakParagraph: ((String) -> Void)?,
-            onScrollWheelTurn: ((Int) -> Void)?
+            onScrollWheelTurn: ((Int) -> Void)?,
+            onAutoReadOffsetChanged: ((CGFloat) -> Void)?,
+            onAutoReadReachedEnd: (() -> Void)?
         ) {
             self._selectedText = selectedText
             self._selectedRect = selectedRect
             self.onTap = onTap
             self.onSpeakParagraph = onSpeakParagraph
             self.onScrollWheelTurn = onScrollWheelTurn
+            self.onAutoReadOffsetChanged = onAutoReadOffsetChanged
+            self.onAutoReadReachedEnd = onAutoReadReachedEnd
+        }
+
+        deinit {
+            displayLink?.invalidate()
+            displayLink = nil
+        }
+
+        @MainActor
+        func updateAutoReadDriver(active: Bool, paused: Bool, speed: CGFloat) {
+            self.autoReadPaused = paused
+            self.autoReadSpeed = max(10, speed)
+            if active && !paused {
+                if displayLink == nil {
+                    lastTickTimestamp = 0
+                    let link = CADisplayLink(target: self, selector: #selector(handleAutoScrollTick(_:)))
+                    link.add(to: .main, forMode: .common)
+                    displayLink = link
+                }
+            } else {
+                stopDisplayLink()
+            }
+        }
+
+        @MainActor
+        func stopDisplayLink() {
+            displayLink?.invalidate()
+            displayLink = nil
+            lastTickTimestamp = 0
+            endHoldElapsed = 0
+        }
+
+        @MainActor
+        @objc private func handleAutoScrollTick(_ link: CADisplayLink) {
+            guard let tv = textView, tv.allowFreeScroll, !autoReadPaused else {
+                lastTickTimestamp = 0
+                return
+            }
+            if tv.isDragging || tv.isTracking || tv.isDecelerating || tv.selectedRange.length > 0 {
+                lastTickTimestamp = link.timestamp
+                endHoldElapsed = 0
+                return
+            }
+            let now = link.timestamp
+            if lastTickTimestamp == 0 {
+                lastTickTimestamp = now
+                return
+            }
+            let dt = min(0.05, max(0, now - lastTickTimestamp))
+            lastTickTimestamp = now
+
+            let maxY = max(0, tv.contentSize.height - tv.bounds.height)
+            if maxY <= 2 || tv.contentOffset.y >= maxY - 0.5 {
+                endHoldElapsed += dt
+                if !reachedChapterEndFired && endHoldElapsed >= 0.65 {
+                    reachedChapterEndFired = true
+                    onAutoReadReachedEnd?()
+                }
+                return
+            }
+            endHoldElapsed = 0
+            let nextY = min(maxY, tv.contentOffset.y + autoReadSpeed * CGFloat(dt))
+            tv.setProgrammaticContentOffset(CGPoint(x: 0, y: nextY))
+            if abs(nextY - lastReportedOffsetY) >= 8 {
+                lastReportedOffsetY = nextY
+                onAutoReadOffsetChanged?(nextY)
+            }
+        }
+
+        @MainActor
+        func scrollViewDidScroll(_ scrollView: UIScrollView) {
+            guard let tv = scrollView as? SilentMenuTextView else { return }
+            if tv.allowFreeScroll {
+                let y = max(0, tv.contentOffset.y)
+                if abs(y - lastReportedOffsetY) >= 12 {
+                    lastReportedOffsetY = y
+                    onAutoReadOffsetChanged?(y)
+                }
+            } else if !tv.isApplyingProgrammaticOffset {
+                // 分页态严格锁死当前页偏移，防止 UIKit 选中文本或重排时自行滚回章首
+                if abs(tv.contentOffset.y - tv.targetOriginY) > 0.25 || tv.contentOffset.x != 0 {
+                    tv.setProgrammaticContentOffset(CGPoint(x: 0, y: tv.targetOriginY))
+                }
+            }
         }
 
         @MainActor
@@ -76,7 +182,6 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
                     .filter { !$0.isEmpty && $0.width > 0.5 && $0.height > 0.5 }
                 let union = rects.reduce(CGRect.null) { $0.union($1) }
                 let rawRect = !union.isNull ? union : textView.firstRect(for: textRange)
-                // 转换到当前可视页坐标（扣除整章 contentOffset.y）
                 let nextRect = rawRect.offsetBy(dx: 0, dy: -textView.contentOffset.y)
                 if let prev = selectedRect {
                     let moved = abs(prev.minX - nextRect.minX) > 2
@@ -99,7 +204,6 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
                 return
             }
             let raw = gesture.location(in: tv)
-            // 若点击落在段首朗读小按钮热区内，不触发正文翻页/呼出菜单
             for btn in tv.paragraphPlayButtons where !btn.isHidden {
                 if btn.frame.insetBy(dx: -6, dy: -6).contains(raw) {
                     return
@@ -111,6 +215,7 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
         @MainActor
         @objc func handlePointerScroll(_ gesture: UIPanGestureRecognizer) {
             guard gesture.state == .changed || gesture.state == .ended else { return }
+            guard textView?.allowFreeScroll != true else { return }
             let now = Date()
             guard now.timeIntervalSince(lastScrollWheelTurnAt) > 0.28 else { return }
             let translation = gesture.translation(in: gesture.view)
@@ -129,11 +234,12 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
         }
     }
 
-    /// 禁用系统默认弹出复制/查找气泡，并在 layoutSubviews 中彻底屏蔽 UIKit 隐式排版动画与页窗口遮罩同步。
+    /// 禁用系统默认弹出复制/查找气泡，并在分页态屏蔽 UIKit 自动滚动跳回章首。
     final class SilentMenuTextView: UITextView {
-        private let pageMaskLayer = CALayer()
         var targetOriginY: CGFloat = 0
         var targetVisibleHeight: CGFloat = 0
+        var allowFreeScroll: Bool = false
+        var isApplyingProgrammaticOffset: Bool = false
         var paragraphPlayButtons: [UIButton] = []
 
         override init(frame: CGRect, textContainer: NSTextContainer?) {
@@ -152,40 +258,24 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
             false
         }
 
-        func configurePageMask() {
-            pageMaskLayer.backgroundColor = UIColor.black.cgColor
-            layer.mask = pageMaskLayer
-        }
-
-        func applyPageWindow(originY: CGFloat, visibleHeight: CGFloat) {
-            targetOriginY = originY
-            targetVisibleHeight = visibleHeight
-            UIView.performWithoutAnimation {
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
-                let minBottomInset = max(bounds.height + 200, 1200)
-                if abs(textContainerInset.bottom - minBottomInset) > 1 {
-                    textContainerInset = UIEdgeInsets(top: 0, left: 0, bottom: minBottomInset, right: 0)
-                }
-                if abs(contentOffset.y - originY) > 0.25 || contentOffset.x != 0 {
-                    setContentOffset(CGPoint(x: 0, y: originY), animated: false)
-                }
-                let clipH = visibleHeight > 1 ? min(max(bounds.height, visibleHeight), visibleHeight) : bounds.height
-                pageMaskLayer.frame = CGRect(
-                    x: 0,
-                    y: originY,
-                    width: max(bounds.width, 1),
-                    height: max(clipH, 1)
-                )
-                CATransaction.commit()
+        override func scrollRectToVisible(_ rect: CGRect, animated: Bool) {
+            if allowFreeScroll {
+                super.scrollRectToVisible(rect, animated: animated)
             }
         }
 
-        /// 在朗读模式下，在当前可见页每一段的段首缩进位渲染精致的播控小圆钮（零正文重排，点击即从该段起播）。
+        func setProgrammaticContentOffset(_ offset: CGPoint) {
+            isApplyingProgrammaticOffset = true
+            setContentOffset(offset, animated: false)
+            isApplyingProgrammaticOffset = false
+        }
+
+        /// 在朗读模式下，将段首播控小圆钮精准放置在首行缩进的第二个字符位置（紧贴首字，不突兀靠外）。
         func refreshParagraphPlayButtons(
             enabled: Bool,
             chapterTitle: String?,
             activeSpokenText: String?,
+            fontSize: CGFloat,
             textColor: UIColor,
             isDark: Bool,
             onSpeak: ((String) -> Void)?
@@ -194,7 +284,7 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
                 btn.removeFromSuperview()
             }
             paragraphPlayButtons.removeAll()
-            guard enabled, let full = text, !full.isEmpty, targetVisibleHeight > 10 else { return }
+            guard enabled, !allowFreeScroll, let full = text, !full.isEmpty, targetVisibleHeight > 10 else { return }
 
             let nsFull = full as NSString
             let titlePrefixLen: Int
@@ -208,6 +298,7 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
             let maxY = targetOriginY + targetVisibleHeight - 6
             let spokenNorm = activeSpokenText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let spokenProbe = String(spokenNorm.prefix(min(14, spokenNorm.count)))
+            let btnSize: CGFloat = min(20, max(16, round(fontSize * 0.92)))
 
             var cursor = 0
             while cursor < nsFull.length {
@@ -223,12 +314,34 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
                 let lineRect = layoutManager.lineFragmentUsedRect(forGlyphAt: glyphIdx, effectiveRange: nil)
                 guard lineRect.midY >= minY && lineRect.midY <= maxY else { continue }
 
+                // 精确定位到首行缩进的第 2 个全角空格槽位（紧邻正文第一个字）
+                var btnX: CGFloat = 0
+                if paraRange.length >= 2,
+                   nsFull.character(at: paraRange.location) == 0x3000,
+                   nsFull.character(at: paraRange.location + 1) == 0x3000 {
+                    let secondGlyph = layoutManager.glyphIndexForCharacter(at: paraRange.location + 1)
+                    if secondGlyph < layoutManager.numberOfGlyphs {
+                        let slotRect = layoutManager.boundingRect(
+                            forGlyphRange: NSRange(location: secondGlyph, length: 1),
+                            in: textContainer
+                        )
+                        if slotRect.width > 4 {
+                            btnX = round(slotRect.midX - btnSize / 2)
+                        } else {
+                            btnX = round(fontSize + (fontSize - btnSize) * 0.5)
+                        }
+                    } else {
+                        btnX = round(fontSize + (fontSize - btnSize) * 0.5)
+                    }
+                } else if paraRange.length >= 1, nsFull.character(at: paraRange.location) == 0x3000 {
+                    btnX = round(max(0, (fontSize - btnSize) * 0.5))
+                }
+
                 let isSpeakingThis = !spokenProbe.isEmpty && rawPara.contains(spokenProbe)
-                let btnSize: CGFloat = 20
                 let btn = UIButton(type: .system)
-                btn.frame = CGRect(x: 0, y: round(lineRect.midY - btnSize / 2), width: btnSize, height: btnSize)
+                btn.frame = CGRect(x: max(0, btnX), y: round(lineRect.midY - btnSize / 2), width: btnSize, height: btnSize)
                 let sym = isSpeakingThis ? "waveform" : "play.fill"
-                let symCfg = UIImage.SymbolConfiguration(pointSize: isSpeakingThis ? 10 : 8.5, weight: .bold)
+                let symCfg = UIImage.SymbolConfiguration(pointSize: isSpeakingThis ? 9.5 : 8, weight: .bold)
                 btn.setImage(UIImage(systemName: sym, withConfiguration: symCfg), for: .normal)
                 btn.tintColor = isSpeakingThis
                     ? (isDark ? UIColor(red: 0.98, green: 0.80, blue: 0.36, alpha: 1) : UIColor(red: 0.76, green: 0.48, blue: 0.14, alpha: 1))
@@ -246,11 +359,172 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
                 paragraphPlayButtons.append(btn)
             }
         }
+    }
+
+    /// 轻量容器视图：用原生 `tv.frame.height` + `clipsToBounds` 精准裁切单页可视窗口，彻底摒弃 `CALayer.mask`。
+    final class PageHostView: UIView {
+        let clipContainer = UIView()
+        let textView: SilentMenuTextView
+        var targetRange: NSRange = NSRange(location: 0, length: 0)
+        var targetIsLastPage: Bool = false
+        var targetOriginY: CGFloat = 0
+        var targetVisibleHeight: CGFloat = 0
+        var allowFreeScroll: Bool = false
+
+        init(frame: CGRect, textView: SilentMenuTextView) {
+            self.textView = textView
+            super.init(frame: frame)
+            backgroundColor = .clear
+            isOpaque = false
+            clipsToBounds = true
+            clipContainer.backgroundColor = .clear
+            clipContainer.isOpaque = false
+            clipContainer.clipsToBounds = true
+            clipContainer.frame = bounds
+            addSubview(clipContainer)
+            clipContainer.addSubview(textView)
+        }
+
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
+
+        override var intrinsicContentSize: CGSize {
+            CGSize(width: UIView.noIntrinsicMetric, height: UIView.noIntrinsicMetric)
+        }
+
+        private func resolveLiveWindow(
+            fallbackOriginY: CGFloat,
+            fallbackVisibleHeight: CGFloat,
+            hostH: CGFloat
+        ) -> (originY: CGFloat, visibleHeight: CGFloat) {
+            guard !allowFreeScroll,
+                  let full = textView.text,
+                  !full.isEmpty,
+                  targetRange.length > 0 else {
+                return (fallbackOriginY, fallbackVisibleHeight)
+            }
+            let nsLen = (full as NSString).length
+            let startLoc = min(max(0, targetRange.location), max(0, nsLen - 1))
+            let lm = textView.layoutManager
+            let glyphCount = lm.numberOfGlyphs
+            guard glyphCount > 0 else { return (fallbackOriginY, fallbackVisibleHeight) }
+
+            let startGlyph = min(glyphCount - 1, lm.glyphIndexForCharacter(at: startLoc))
+            let liveOriginY: CGFloat = startLoc == 0
+                ? 0
+                : floor(lm.lineFragmentRect(forGlyphAt: startGlyph, effectiveRange: nil).minY)
+
+            if targetIsLastPage {
+                return (liveOriginY, hostH)
+            }
+            let endChar = min(nsLen, targetRange.location + targetRange.length)
+            if endChar < nsLen {
+                let nextGlyph = min(glyphCount - 1, lm.glyphIndexForCharacter(at: endChar))
+                let nextLineTop = lm.lineFragmentRect(forGlyphAt: nextGlyph, effectiveRange: nil).minY - liveOriginY
+                let cutY = nextLineTop > 4 ? (floor(nextLineTop) - 2) : floor(nextLineTop)
+                let liveClipH = max(1, min(hostH, cutY))
+                return (liveOriginY, liveClipH)
+            }
+            return (liveOriginY, hostH)
+        }
+
+        func applyPageWindow(
+            pageRange: NSRange,
+            isLastPage: Bool,
+            originY: CGFloat,
+            visibleHeight: CGFloat,
+            allowFreeScroll: Bool,
+            resetFreeScrollToOrigin: Bool = false
+        ) {
+            self.targetRange = pageRange
+            self.targetIsLastPage = isLastPage
+            self.targetOriginY = originY
+            self.targetVisibleHeight = visibleHeight
+            self.allowFreeScroll = allowFreeScroll
+            textView.allowFreeScroll = allowFreeScroll
+            textView.panGestureRecognizer.isEnabled = allowFreeScroll
+
+            // 忽略 SwiftUI 布局过渡期的瞬态 1x1 尺寸，避免误把 textContainer 压扁引发重排
+            guard bounds.width > 40, bounds.height > 40 else { return }
+            let hostW = bounds.width
+            let hostH = bounds.height
+
+            UIView.performWithoutAnimation {
+                if textView.layoutManager.allowsNonContiguousLayout {
+                    textView.layoutManager.allowsNonContiguousLayout = false
+                }
+                if textView.textContainer.widthTracksTextView {
+                    textView.textContainer.widthTracksTextView = false
+                }
+                if abs(textView.textContainer.size.width - hostW) > 0.25 {
+                    textView.textContainer.size = CGSize(width: hostW, height: .greatestFiniteMagnitude)
+                }
+                textView.layoutManager.ensureLayout(for: textView.textContainer)
+
+                let resolved = resolveLiveWindow(
+                    fallbackOriginY: originY,
+                    fallbackVisibleHeight: visibleHeight,
+                    hostH: hostH
+                )
+                let finalOriginY = allowFreeScroll ? originY : resolved.originY
+                let finalVisibleH = allowFreeScroll ? hostH : resolved.visibleHeight
+                textView.targetOriginY = finalOriginY
+                textView.targetVisibleHeight = finalVisibleH
+
+                let clipH: CGFloat = allowFreeScroll
+                    ? hostH
+                    : (finalVisibleH > 1 ? min(hostH, finalVisibleH) : hostH)
+                let targetFrame = CGRect(x: 0, y: 0, width: hostW, height: max(1, clipH))
+                if abs(clipContainer.frame.width - targetFrame.width) > 0.25
+                    || abs(clipContainer.frame.height - targetFrame.height) > 0.25
+                    || clipContainer.frame.origin != .zero {
+                    clipContainer.frame = targetFrame
+                }
+                if abs(textView.frame.width - targetFrame.width) > 0.25
+                    || abs(textView.frame.height - targetFrame.height) > 0.25
+                    || textView.frame.origin != .zero {
+                    textView.frame = targetFrame
+                }
+
+                let desiredBottomInset: CGFloat = allowFreeScroll ? 88 : max(hostH + 200, 1200)
+                if abs(textView.textContainerInset.bottom - desiredBottomInset) > 1 {
+                    textView.textContainerInset = UIEdgeInsets(top: 0, left: 0, bottom: desiredBottomInset, right: 0)
+                }
+                let desiredScrollInset = UIEdgeInsets(top: 0, left: 0, bottom: allowFreeScroll ? 0 : desiredBottomInset, right: 0)
+                if textView.contentInset != desiredScrollInset {
+                    textView.contentInset = desiredScrollInset
+                }
+                let usedH = ceil(textView.layoutManager.usedRect(for: textView.textContainer).height)
+                let minContentH = allowFreeScroll
+                    ? (usedH + 88)
+                    : max(usedH + desiredBottomInset, finalOriginY + hostH + 200)
+                if abs(textView.contentSize.height - minContentH) > 1 || abs(textView.contentSize.width - hostW) > 1 {
+                    textView.contentSize = CGSize(width: hostW, height: minContentH)
+                }
+                if allowFreeScroll {
+                    if resetFreeScrollToOrigin {
+                        let maxY = max(0, textView.contentSize.height - textView.bounds.height)
+                        textView.setProgrammaticContentOffset(CGPoint(x: 0, y: min(maxY, max(0, finalOriginY))))
+                    }
+                } else {
+                    if abs(textView.contentOffset.y - finalOriginY) > 0.25 || textView.contentOffset.x != 0 {
+                        textView.setProgrammaticContentOffset(CGPoint(x: 0, y: finalOriginY))
+                    }
+                }
+            }
+        }
 
         override func layoutSubviews() {
             UIView.performWithoutAnimation {
                 super.layoutSubviews()
-                applyPageWindow(originY: targetOriginY, visibleHeight: targetVisibleHeight)
+                applyPageWindow(
+                    pageRange: targetRange,
+                    isLastPage: targetIsLastPage,
+                    originY: targetOriginY,
+                    visibleHeight: targetVisibleHeight,
+                    allowFreeScroll: allowFreeScroll
+                )
             }
         }
     }
@@ -261,12 +535,14 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
             selectedRect: $selectedRect,
             onTap: onTap,
             onSpeakParagraph: onSpeakParagraph,
-            onScrollWheelTurn: onScrollWheelTurn
+            onScrollWheelTurn: onScrollWheelTurn,
+            onAutoReadOffsetChanged: onAutoReadOffsetChanged,
+            onAutoReadReachedEnd: onAutoReadReachedEnd
         )
     }
 
-    func makeUIView(context: Context) -> SilentMenuTextView {
-        // 显式构造 TextKit 1 (NSLayoutManager) 并走 designated init，彻底避免 usingTextLayoutManager 工厂方法跳过 Swift 子类存储属性初始化的闪退，且全版本 iOS 15+ 严格一致
+    func makeUIView(context: Context) -> PageHostView {
+        // 显式构造 TextKit 1 (NSLayoutManager) 并走 designated init，全版本 iOS 15+ 严格一致
         let storage = NSTextStorage()
         let lm = NSLayoutManager()
         lm.usesFontLeading = true
@@ -282,22 +558,34 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
         )
         tv.isEditable = false
         tv.isSelectable = true
-        tv.isScrollEnabled = false
+        // 关键：保持 isScrollEnabled = true，UIKit 才会按视口分片绘制任意页码的正文并正确换算长按选区坐标；
+        // 分页态通过禁用 panGestureRecognizer 与锁死 contentOffset 避免手势冲突。
+        tv.isScrollEnabled = true
+        tv.panGestureRecognizer.isEnabled = isAutoReading
+        tv.bounces = false
+        tv.alwaysBounceVertical = false
+        tv.clipsToBounds = true
         tv.contentInsetAdjustmentBehavior = .never
         tv.showsVerticalScrollIndicator = false
         tv.showsHorizontalScrollIndicator = false
         tv.backgroundColor = .clear
+        tv.isOpaque = false
         tv.textContainerInset = UIEdgeInsets(top: 0, left: 0, bottom: 1200, right: 0)
         tv.textContainer.lineFragmentPadding = 0
         tv.layoutManager.usesFontLeading = true
         tv.layoutManager.hyphenationFactor = 0
+        tv.layoutManager.allowsNonContiguousLayout = false
         tv.dataDetectorTypes = []
         tv.delegate = context.coordinator
-        tv.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        tv.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
-        tv.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        tv.setContentHuggingPriority(.defaultLow, for: .vertical)
-        tv.configurePageMask()
+
+        let host = PageHostView(
+            frame: CGRect(x: 0, y: 0, width: max(1, viewportWidth), height: max(1, pageVisibleHeight)),
+            textView: tv
+        )
+        host.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        host.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+        host.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        host.setContentHuggingPriority(.defaultLow, for: .vertical)
 
         let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleSingleTap(_:)))
         tap.numberOfTapsRequired = 1
@@ -311,7 +599,9 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
         scrollPan.delegate = context.coordinator
         tv.addGestureRecognizer(scrollPan)
 
+        context.coordinator.hostView = host
         context.coordinator.textView = tv
+        context.coordinator.wasAutoReading = isAutoReading
         let sig = computeRenderSignature()
         context.coordinator.lastRenderSignature = sig
         let btnSig = computeParagraphButtonSignature()
@@ -322,38 +612,51 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
                 tv.textContainer.size = CGSize(width: viewportWidth, height: .greatestFiniteMagnitude)
                 tv.layoutManager.ensureLayout(for: tv.textContainer)
             }
-            tv.applyPageWindow(originY: pageOriginY, visibleHeight: pageVisibleHeight)
+            host.applyPageWindow(
+                pageRange: pageRange,
+                isLastPage: isLastPage,
+                originY: pageOriginY,
+                visibleHeight: pageVisibleHeight,
+                allowFreeScroll: isAutoReading,
+                resetFreeScrollToOrigin: isAutoReading
+            )
             tv.refreshParagraphPlayButtons(
                 enabled: showParagraphPlayButtons,
                 chapterTitle: chapterTitle,
                 activeSpokenText: activeSpokenText,
+                fontSize: spec.fontSize,
                 textColor: textColor,
                 isDark: isDark,
                 onSpeak: onSpeakParagraph
             )
         }
-        return tv
+        context.coordinator.updateAutoReadDriver(active: isAutoReading, paused: autoReadPaused, speed: autoReadSpeed)
+        return host
     }
 
     @available(iOS 16.0, *)
-    func sizeThatFits(_ proposal: ProposedViewSize, uiView: SilentMenuTextView, context: Context) -> CGSize? {
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: PageHostView, context: Context) -> CGSize? {
         CGSize(
             width: max(1, proposal.width ?? viewportWidth),
             height: max(1, proposal.height ?? pageVisibleHeight)
         )
     }
 
-    func updateUIView(_ uiView: SilentMenuTextView, context: Context) {
+    func updateUIView(_ uiView: PageHostView, context: Context) {
+        let tv = uiView.textView
         context.coordinator.onTap = onTap
         context.coordinator.onSpeakParagraph = onSpeakParagraph
         context.coordinator.onScrollWheelTurn = onScrollWheelTurn
-        context.coordinator.textView = uiView
+        context.coordinator.onAutoReadOffsetChanged = onAutoReadOffsetChanged
+        context.coordinator.onAutoReadReachedEnd = onAutoReadReachedEnd
+        context.coordinator.hostView = uiView
+        context.coordinator.textView = tv
 
         if context.coordinator.lastClearToken != clearSelectionToken {
             context.coordinator.lastClearToken = clearSelectionToken
-            if uiView.selectedRange.length > 0 {
+            if tv.selectedRange.length > 0 {
                 context.coordinator.lastSelectionActiveAt = Date()
-                uiView.selectedRange = NSRange(location: 0, length: 0)
+                tv.selectedRange = NSRange(location: 0, length: 0)
             }
             if selectedText != nil {
                 DispatchQueue.main.async {
@@ -364,32 +667,54 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
         }
 
         let signature = computeRenderSignature()
-        if context.coordinator.lastRenderSignature != signature {
+        let contentChanged = context.coordinator.lastRenderSignature != signature
+        if contentChanged {
             context.coordinator.lastRenderSignature = signature
+            context.coordinator.reachedChapterEndFired = false
             UIView.performWithoutAnimation {
-                uiView.attributedText = buildAttributedText()
+                tv.attributedText = buildAttributedText()
                 let targetWidth = max(uiView.bounds.width, viewportWidth)
                 if targetWidth > 10 {
-                    uiView.textContainer.size = CGSize(width: targetWidth, height: .greatestFiniteMagnitude)
-                    uiView.layoutManager.ensureLayout(for: uiView.textContainer)
+                    tv.textContainer.size = CGSize(width: targetWidth, height: .greatestFiniteMagnitude)
+                    tv.layoutManager.ensureLayout(for: tv.textContainer)
                 }
             }
         }
-        // 翻页仅无动画平移 contentOffset.y 与更新页窗口遮罩，零重排、零闪烁
-        uiView.applyPageWindow(originY: pageOriginY, visibleHeight: pageVisibleHeight)
+
+        let enteredAutoRead = isAutoReading && !context.coordinator.wasAutoReading
+        context.coordinator.wasAutoReading = isAutoReading
+        if enteredAutoRead {
+            context.coordinator.reachedChapterEndFired = false
+        }
+
+        // 翻页直接按本页 pageRange 从 tv.layoutManager 实时对齐首行与末行裁切，零漂移、零黑屏
+        uiView.applyPageWindow(
+            pageRange: pageRange,
+            isLastPage: isLastPage,
+            originY: pageOriginY,
+            visibleHeight: pageVisibleHeight,
+            allowFreeScroll: isAutoReading,
+            resetFreeScrollToOrigin: enteredAutoRead || (isAutoReading && contentChanged)
+        )
+        context.coordinator.updateAutoReadDriver(active: isAutoReading, paused: autoReadPaused, speed: autoReadSpeed)
 
         let btnSig = computeParagraphButtonSignature()
         if context.coordinator.lastParagraphButtonsSignature != btnSig {
             context.coordinator.lastParagraphButtonsSignature = btnSig
-            uiView.refreshParagraphPlayButtons(
+            tv.refreshParagraphPlayButtons(
                 enabled: showParagraphPlayButtons,
                 chapterTitle: chapterTitle,
                 activeSpokenText: activeSpokenText,
+                fontSize: spec.fontSize,
                 textColor: textColor,
                 isDark: isDark,
                 onSpeak: onSpeakParagraph
             )
         }
+    }
+
+    static func dismantleUIView(_ uiView: PageHostView, coordinator: Coordinator) {
+        coordinator.stopDisplayLink()
     }
 
     private func computeRenderSignature() -> String {
@@ -400,8 +725,8 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
     }
 
     private func computeParagraphButtonSignature() -> String {
-        guard showParagraphPlayButtons else { return "off" }
-        return "on|\(fullText.hashValue)|\(Int(pageOriginY))|\(Int(pageVisibleHeight))|\(isDark)|\(activeSpokenText?.hashValue ?? 0)"
+        guard showParagraphPlayButtons, !isAutoReading else { return "off" }
+        return "on|\(fullText.hashValue)|\(Int(pageOriginY))|\(Int(pageVisibleHeight))|\(Int(spec.fontSize * 10))|\(isDark)|\(activeSpokenText?.hashValue ?? 0)"
     }
 
     private func buildAttributedText() -> NSAttributedString {

@@ -352,6 +352,7 @@ struct PureReadReaderFloatingAudioCapsule: View {
     let surfaceColor: Color
     let inkColor: Color
     let liftForBottomChrome: Bool
+    var footerClearance: CGFloat = 34
     let onExpandFullScreen: () -> Void
     let onReturnToSpokenPosition: () -> Void
     let onSpeakFromCurrentPage: () -> Void
@@ -369,8 +370,8 @@ struct PureReadReaderFloatingAudioCapsule: View {
 
     var body: some View {
         GeometryReader { geo in
-            let bottomDriftBarHeight: CGFloat = (isViewingDifferentPosition && !liftForBottomChrome) ? 54 : 0
-            let baseBottom: CGFloat = liftForBottomChrome ? 216 : (40 + bottomDriftBarHeight)
+            let bottomDriftBarHeight: CGFloat = (isViewingDifferentPosition && !liftForBottomChrome) ? 56 : 0
+            let baseBottom: CGFloat = liftForBottomChrome ? 216 : (footerClearance + 14 + bottomDriftBarHeight)
             let maxUp = -max(60, geo.size.height - baseBottom - 116)
             let clampedVertical = min(0, max(maxUp, verticalOffset + dragDelta.height))
             let horizontalFollow: CGFloat = isCollapsed
@@ -419,11 +420,11 @@ struct PureReadReaderFloatingAudioCapsule: View {
                         Capsule().strokeBorder(inkColor.opacity(0.12), lineWidth: 0.5)
                     }
                     .shadow(color: .black.opacity(0.18), radius: 10, y: 2)
-                    .padding(.bottom, 18)
+                    .padding(.bottom, footerClearance)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
 
-                // 贴边悬浮胶囊（展开 56pt 实体主题胶囊 / 收起 26×48pt 内圆外平耳标；拖动手势仅绑胶囊本体，绝不截获空白区翻页）
+                // 贴边悬浮胶囊（固定外层坐标系采样位移，彻底杜绝跟手偏移自激抖动）
                 HStack {
                     if dockTrailing { Spacer() }
 
@@ -435,7 +436,7 @@ struct PureReadReaderFloatingAudioCapsule: View {
                         }
                     }
                     .highPriorityGesture(
-                        DragGesture(minimumDistance: 6)
+                        DragGesture(minimumDistance: 6, coordinateSpace: .named("readerAudioCapsuleSpace"))
                             .onChanged { value in
                                 dragDelta = value.translation
                             }
@@ -470,6 +471,7 @@ struct PureReadReaderFloatingAudioCapsule: View {
                 .animation(.spring(response: 0.30, dampingFraction: 0.85), value: isViewingDifferentPosition)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+            .coordinateSpace(name: "readerAudioCapsuleSpace")
         }
     }
 
@@ -1002,7 +1004,7 @@ struct PureReadFloatingAIOrb: View {
             .opacity(isDragging || isRunningJob ? 1.0 : 0.88)
             .position(x: liveX, y: liveY)
             .highPriorityGesture(
-                DragGesture(minimumDistance: 10)
+                DragGesture(minimumDistance: 10, coordinateSpace: .named("readerAIOrbSpace"))
                     .onChanged { val in
                         isDragging = true
                         dragDelta = val.translation
@@ -1018,6 +1020,7 @@ struct PureReadFloatingAIOrb: View {
                         }
                     }
             )
+            .coordinateSpace(name: "readerAIOrbSpace")
         }
     }
 }

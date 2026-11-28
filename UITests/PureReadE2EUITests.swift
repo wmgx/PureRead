@@ -106,7 +106,7 @@ final class PureReadE2EUITests: XCTestCase {
         XCTAssertTrue(importedBook.waitForExistence(timeout: 8), "ZIP 导入的书籍未出现在书架上")
         saveScreenshot(named: "01-bookshelf-after-zip-import")
 
-        // 3. 点击打开阅读器，验证原生可选正文画布渲染 + 正反向跟手翻页手势 + 唤出菜单与 AI 悬浮球
+        // 3. 点击打开阅读器，验证原生可选正文画布渲染 + 正反向跟手翻页手势 + 点击翻页 + 唤出菜单与 AI 悬浮球
         importedBook.tap()
         let textView = app.textViews.firstMatch
         XCTAssertTrue(textView.waitForExistence(timeout: 8), "阅读器原生文本画布未渲染")
@@ -114,10 +114,22 @@ final class PureReadE2EUITests: XCTestCase {
 
         textView.swipeLeft()
         sleep(1)
+        saveScreenshot(named: "02-reader-after-swipe-left")
+        let rightTap = app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.5))
+        rightTap.tap()
+        sleep(1)
+        saveScreenshot(named: "02-reader-after-tap-right")
         textView.swipeRight()
         sleep(1)
-        textView.swipeLeft()
+        saveScreenshot(named: "02-reader-after-swipe-right")
+        // 验证第 2 页正文长按选区（必须命中当前页正文而非章首标题）
+        textView.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.45)).press(forDuration: 0.9)
         sleep(1)
+        saveScreenshot(named: "02-reader-page2-selection")
+        if app.buttons["取消"].firstMatch.exists {
+            app.buttons["取消"].firstMatch.tap()
+            sleep(1)
+        }
 
         let centerCoord = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
         centerCoord.tap()

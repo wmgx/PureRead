@@ -240,7 +240,7 @@ struct ReadingNavigationStack<Content: View>: View {
 enum PureReadEdgeBackSettings {
     static let enabledKey = "pureread.edgeBackEnabled"
     static let bothSidesKey = "pureread.edgeBackBothSides"
-    /// 在阅读器正文内暂时抑制右侧边缘返回（避免与右边缘翻页冲突），左侧边缘阻尼返回始终生效。
+    /// 保留兼容字段（左右双侧阻尼返回现全应用统一可用）。
     @MainActor static var suppressRightEdgeBack: Bool = false
 
     static var isEnabled: Bool {
@@ -334,7 +334,7 @@ final class PureReadEdgeBackBubbleView: UIView {
         shapeLayer.fillColor = fill.cgColor
 
         let cfg = UIImage.SymbolConfiguration(pointSize: armed ? 14 : 12.5, weight: .bold)
-        arrowView.image = UIImage(systemName: isRightEdge ? "chevron.right" : "chevron.left", withConfiguration: cfg)
+        arrowView.image = UIImage(systemName: "chevron.left", withConfiguration: cfg)
         arrowView.tintColor = armed && isDark ? UIColor(white: 0.08, alpha: 1) : .white
         let arrowSize: CGFloat = 18
         let arrowCenterX = isRightEdge ? (w - dampedDepth * 0.56) : (dampedDepth * 0.56)
@@ -401,12 +401,13 @@ private struct PureReadInteractivePopEnabler: UIViewControllerRepresentable {
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         weak var navController: UINavigationController?
-        weak var leftEdgeGesture: UIScreenEdgePanGestureRecognizer?
-        weak var rightEdgeGesture: UIScreenEdgePanGestureRecognizer?
+        weak var edgePanGesture: UIPanGestureRecognizer?
         weak var bubbleView: PureReadEdgeBackBubbleView?
+        private var activeIsRightEdge = false
         private var wasArmed = false
         private let haptic = UIImpactFeedbackGenerator(style: .light)
         private let triggerThreshold: CGFloat = 58
+        private let edgeZoneWidth: CGFloat = 28
 
         @MainActor
         func attach(to nav: UINavigationController) {
@@ -421,37 +422,39 @@ private struct PureReadInteractivePopEnabler: UIViewControllerRepresentable {
                 hostView.addSubview(bubble)
                 bubbleView = bubble
             }
-            if leftEdgeGesture == nil || leftEdgeGesture?.view !== hostView {
-                if let old = leftEdgeGesture { old.view?.removeGestureRecognizer(old) }
-                let left = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(handleEdgePan(_:)))
-                left.edges = .left
-                left.cancelsTouchesInView = true
-                left.delegate = self
-                hostView.addGestureRecognizer(left)
-                leftEdgeGesture = left
-            }
-            if rightEdgeGesture == nil || rightEdgeGesture?.view !== hostView {
-                if let old = rightEdgeGesture { old.view?.removeGestureRecognizer(old) }
-                let right = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(handleEdgePan(_:)))
-                right.edges = .right
-                right.cancelsTouchesInView = true
-                right.delegate = self
-                hostView.addGestureRecognizer(right)
-                rightEdgeGesture = right
+            if edgePanGesture == nil || edgePanGesture?.view !== hostView {
+                if let old = edgePanGesture { old.view?.removeGestureRecognizer(old) }
+                let pan = UIPanGestureRecognizer(target: self, action: #selector(handleEdgePan(_:)))
+                pan.maximumNumberOfTouches = 1
+                pan.cancelsTouchesInView = true
+                pan.delegate = self
+                hostView.addGestureRecognizer(pan)
+                edgePanGesture = pan
             }
         }
 
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-            guard let nav = navController, nav.viewControllers.count > 1 else { return false }
+            guard let nav = navController, let hostView = nav.view, nav.viewControllers.count > 1 else { return false }
             let dampedEnabled = PureReadEdgeBackSettings.isEnabled
             if gestureRecognizer === nav.interactivePopGestureRecognizer {
                 return !dampedEnabled
             }
-            if gestureRecognizer === leftEdgeGesture {
-                return dampedEnabled
-            }
-            if gestureRecognizer === rightEdgeGesture {
-                return dampedEnabled && PureReadEdgeBackSettings.allowBothSides && !PureReadEdgeBackSettings.suppressRightEdgeBack
+            if let pan = gestureRecognizer as? UIPanGestureRecognizer, pan === edgePanGesture {
+                guard dampedEnabled else { return false }
+                let loc = pan.location(in: hostView)
+                let vel = pan.velocity(in: hostView)
+                guard abs(vel.x) > abs(vel.y) * 1.15 else { return false }
+                if loc.x <= edgeZoneWidth && vel.x > 0 {
+                    activeIsRightEdge = false
+                    return true
+                }
+                if PureReadEdgeBackSettings.allowBothSides
+                    && loc.x >= hostView.bounds.width - edgeZoneWidth
+                    && vel.x < 0 {
+                    activeIsRightEdge = true
+                    return true
+                }
+                return false
             }
             return true
         }
@@ -460,22 +463,26 @@ private struct PureReadInteractivePopEnabler: UIViewControllerRepresentable {
             _ gestureRecognizer: UIGestureRecognizer,
             shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
         ) -> Bool {
-            // 让屏幕边缘阻尼返回优先于页面内 ScrollView / SwiftUI DragGesture
-            if gestureRecognizer === leftEdgeGesture || gestureRecognizer === rightEdgeGesture {
-                if otherGestureRecognizer is UIScreenEdgePanGestureRecognizer {
-                    return false
-                }
-                return otherGestureRecognizer is UIPanGestureRecognizer
+            // 仅当起手位于左右 28pt 边缘热区时，阻尼返回优先于页面内滚动与翻页拖动
+            guard let pan = gestureRecognizer as? UIPanGestureRecognizer,
+                  pan === edgePanGesture,
+                  let hostView = navController?.view,
+                  otherGestureRecognizer is UIPanGestureRecognizer,
+                  otherGestureRecognizer !== pan else {
+                return false
             }
-            return false
+            let loc = pan.location(in: hostView)
+            let onLeft = loc.x <= edgeZoneWidth
+            let onRight = PureReadEdgeBackSettings.allowBothSides && loc.x >= hostView.bounds.width - edgeZoneWidth
+            return onLeft || onRight
         }
 
-        @MainActor @objc func handleEdgePan(_ gesture: UIScreenEdgePanGestureRecognizer) {
+        @MainActor @objc func handleEdgePan(_ gesture: UIPanGestureRecognizer) {
             guard let nav = navController, let hostView = nav.view, nav.viewControllers.count > 1 else {
                 bubbleView?.hideAnimated()
                 return
             }
-            let isRight = (gesture.edges == .right)
+            let isRight = activeIsRightEdge
             let translation = gesture.translation(in: hostView)
             let rawPull = isRight ? -translation.x : translation.x
             let location = gesture.location(in: hostView)
@@ -538,37 +545,52 @@ private struct PureReadInteractivePopEnabler: UIViewControllerRepresentable {
 /// 用于模态/阅读器等独立全屏页面的侧边阻尼返回宿主（平滑回调触发退出动画，绝不吞噬正文翻页）。
 struct PureReadDampedEdgeBackOverlay: UIViewRepresentable {
     var enabled: Bool = true
-    var allowRightEdge: Bool = false
+    var allowRightEdge: Bool = true
     var onProgress: ((CGFloat) -> Void)? = nil
     var onTriggerBack: () -> Void
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         var enabled: Bool = true
-        var allowRightEdge: Bool = false
+        var allowRightEdge: Bool = true
         var onProgress: ((CGFloat) -> Void)?
         var onTriggerBack: () -> Void
         weak var bubbleView: PureReadEdgeBackBubbleView?
-        weak var leftGesture: UIScreenEdgePanGestureRecognizer?
-        weak var rightGesture: UIScreenEdgePanGestureRecognizer?
+        weak var edgePanGesture: UIPanGestureRecognizer?
+        private var activeIsRightEdge = false
         private var wasArmed = false
         private let haptic = UIImpactFeedbackGenerator(style: .light)
         private let triggerThreshold: CGFloat = 62
+        private let edgeZoneWidth: CGFloat = 28
 
         init(onTriggerBack: @escaping () -> Void) {
             self.onTriggerBack = onTriggerBack
         }
 
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-            guard enabled && PureReadEdgeBackSettings.isEnabled else { return false }
-            if gestureRecognizer === rightGesture {
-                return allowRightEdge && PureReadEdgeBackSettings.allowBothSides
+            guard enabled && PureReadEdgeBackSettings.isEnabled,
+                  let pan = gestureRecognizer as? UIPanGestureRecognizer,
+                  let host = pan.view else {
+                return false
             }
-            return true
+            let loc = pan.location(in: host)
+            let vel = pan.velocity(in: host)
+            guard abs(vel.x) > abs(vel.y) * 1.15 else { return false }
+            if loc.x <= edgeZoneWidth && vel.x > 0 {
+                activeIsRightEdge = false
+                return true
+            }
+            if allowRightEdge && PureReadEdgeBackSettings.allowBothSides
+                && loc.x >= host.bounds.width - edgeZoneWidth
+                && vel.x < 0 {
+                activeIsRightEdge = true
+                return true
+            }
+            return false
         }
 
-        @MainActor @objc func handlePan(_ gesture: UIScreenEdgePanGestureRecognizer) {
+        @MainActor @objc func handlePan(_ gesture: UIPanGestureRecognizer) {
             guard let host = gesture.view else { return }
-            let isRight = (gesture.edges == .right)
+            let isRight = activeIsRightEdge
             let translation = gesture.translation(in: host)
             let rawPull = isRight ? -translation.x : translation.x
             let loc = gesture.location(in: host)
@@ -606,10 +628,10 @@ struct PureReadDampedEdgeBackOverlay: UIViewRepresentable {
     }
 
     final class PassThroughEdgeView: UIView {
-        var allowRightEdge: Bool = false
+        var allowRightEdge: Bool = true
         override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
             guard PureReadEdgeBackSettings.isEnabled else { return nil }
-            let edgeWidth: CGFloat = 24
+            let edgeWidth: CGFloat = 28
             if point.x <= edgeWidth { return self }
             if allowRightEdge && PureReadEdgeBackSettings.allowBothSides && point.x >= bounds.width - edgeWidth {
                 return self
@@ -628,17 +650,11 @@ struct PureReadDampedEdgeBackOverlay: UIViewRepresentable {
         view.addSubview(bubble)
         context.coordinator.bubbleView = bubble
 
-        let left = UIScreenEdgePanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePan(_:)))
-        left.edges = .left
-        left.delegate = context.coordinator
-        view.addGestureRecognizer(left)
-        context.coordinator.leftGesture = left
-
-        let right = UIScreenEdgePanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePan(_:)))
-        right.edges = .right
-        right.delegate = context.coordinator
-        view.addGestureRecognizer(right)
-        context.coordinator.rightGesture = right
+        let pan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePan(_:)))
+        pan.maximumNumberOfTouches = 1
+        pan.delegate = context.coordinator
+        view.addGestureRecognizer(pan)
+        context.coordinator.edgePanGesture = pan
         return view
     }
 

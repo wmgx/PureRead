@@ -158,7 +158,7 @@ struct PureReadPDFReaderView: View {
                 }
             }
 
-            PureReadDampedEdgeBackOverlay(enabled: true, allowRightEdge: false) {
+            PureReadDampedEdgeBackOverlay(enabled: true, allowRightEdge: true) {
                 dismiss()
             }
             .ignoresSafeArea()

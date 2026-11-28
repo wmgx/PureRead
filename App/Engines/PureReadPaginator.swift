@@ -315,17 +315,29 @@ enum PureReadPaginator {
             spec: spec,
             textColor: .label
         )
-        let storage = NSTextStorage(attributedString: attr)
+        let storage = NSTextStorage()
         let layoutManager = NSLayoutManager()
         layoutManager.usesFontLeading = true
         layoutManager.hyphenationFactor = 0
+        layoutManager.allowsNonContiguousLayout = false
         let container = NSTextContainer(size: CGSize(width: contentSize.width, height: .greatestFiniteMagnitude))
         container.lineFragmentPadding = 0
         layoutManager.addTextContainer(container)
         storage.addLayoutManager(layoutManager)
-        layoutManager.ensureLayout(for: container)
 
-        let fullGlyphRange = layoutManager.glyphRange(for: container)
+        // 使用与正文画布完全一致的 UITextView 挂载 TextKit 1，保证 iOS 显示倍率下的逐行取整与正文 100% 像素一致，彻底消除多页累计漂移
+        let measuringTV = UITextView(frame: CGRect(origin: .zero, size: contentSize), textContainer: container)
+        measuringTV.isScrollEnabled = true
+        measuringTV.textContainerInset = .zero
+        measuringTV.textContainer.lineFragmentPadding = 0
+        measuringTV.layoutManager.usesFontLeading = true
+        measuringTV.layoutManager.hyphenationFactor = 0
+        measuringTV.layoutManager.allowsNonContiguousLayout = false
+        measuringTV.attributedText = attr
+        measuringTV.textContainer.size = CGSize(width: contentSize.width, height: .greatestFiniteMagnitude)
+        measuringTV.layoutManager.ensureLayout(for: measuringTV.textContainer)
+
+        let fullGlyphRange = measuringTV.layoutManager.glyphRange(for: measuringTV.textContainer)
         struct LineBox {
             let rect: CGRect
             let usedRect: CGRect
@@ -359,7 +371,7 @@ enum PureReadPaginator {
         var lineIdx = 0
         while lineIdx < lines.count {
             let startIdx = lineIdx
-            let pageTop = startIdx == 0 ? 0 : lines[startIdx].rect.minY
+            let pageTop = startIdx == 0 ? 0 : floor(lines[startIdx].rect.minY)
             var endIdx = startIdx
 
             while endIdx + 1 < lines.count {
@@ -384,8 +396,10 @@ enum PureReadPaginator {
                 // 本章末页下方无下一页内容，保留完整视口高度，彻底杜绝末行字形或下延被遮罩裁切
                 visibleHeight = contentSize.height
             } else {
-                let nextLineMinY = lines[endIdx + 1].rect.minY
-                visibleHeight = max(1, min(contentSize.height, ceil(nextLineMinY - pageTop)))
+                // 精准裁切在下一页首行上沿之前 2pt（TextKit 1 行距位于行底，此处既完整保留本页末行，又绝不露出下一页首行像素）
+                let nextLineTop = lines[endIdx + 1].rect.minY - pageTop
+                let cutY = nextLineTop > 4 ? (floor(nextLineTop) - 2) : floor(nextLineTop)
+                visibleHeight = max(1, min(contentSize.height, cutY))
             }
 
             pages.append(
