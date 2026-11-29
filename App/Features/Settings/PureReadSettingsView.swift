@@ -552,14 +552,61 @@ struct PureReadReplaceRuleEditorSheet: View {
 // MARK: - 二级页：存储空间与数据库维护
 
 struct PureReadStorageMaintenanceView: View {
+    private struct BookStorageItem: Identifiable, Hashable, Sendable {
+        var id: String { directoryHash }
+        let directoryHash: String
+        let bookUrl: String
+        let bookName: String
+        let currentChapterIndex: Int
+        let permanentBytes: Int64
+        let tempBytes: Int64
+        let totalBytes: Int64
+        let downloadedChapterCount: Int
+        let removableReadCount: Int
+        let removableEstimatedBytes: Int64
+        let keptUnreadCount: Int
+    }
+
     @EnvironmentObject private var container: PureReadAppContainer
     @AppStorage("pureread.cacheLimitMB") private var cacheLimitMB: Int = 256
     @AppStorage("pureread.prefetchChapterCount") private var prefetchChapterCount: Int = 3
     @State private var storageHealth: PureReadStorageHealth?
     @State private var cacheSizes: (permanentBytes: Int64, tempCacheBytes: Int64) = (0, 0)
+    @State private var bookStorageItems: [BookStorageItem] = []
+    @State private var orphanCount: Int = 0
+    @State private var orphanBytes: Int64 = 0
+    @State private var showAllBookStorage: Bool = false
+    @State private var slimTargetItem: BookStorageItem?
+    @State private var deleteAllTargetItem: BookStorageItem?
     @State private var compactStatus: String?
     @State private var isWorking = false
     @State private var showClearCacheConfirm = false
+    @State private var showSlimAllConfirm = false
+
+    private let collapsedBookLimit = 15
+
+    private var displayedBookStorageItems: [BookStorageItem] {
+        if showAllBookStorage || bookStorageItems.count <= collapsedBookLimit {
+            return bookStorageItems
+        }
+        return Array(bookStorageItems.prefix(collapsedBookLimit))
+    }
+
+    private var slimmableBookItems: [BookStorageItem] {
+        bookStorageItems.filter { $0.removableReadCount > 0 }
+    }
+
+    private var totalRemovableReadCount: Int {
+        slimmableBookItems.reduce(0) { $0 + $1.removableReadCount }
+    }
+
+    private var totalRemovableEstimatedBytes: Int64 {
+        slimmableBookItems.reduce(0) { $0 + $1.removableEstimatedBytes }
+    }
+
+    private var totalKeptUnreadCount: Int {
+        slimmableBookItems.reduce(0) { $0 + $1.keptUnreadCount }
+    }
 
     var body: some View {
         Form {
@@ -573,7 +620,7 @@ struct PureReadStorageMaintenanceView: View {
                 .onChange(of: cacheLimitMB) { _ in
                     Task {
                         await container.chapterCacheStore.enforceTempCacheLimit()
-                        cacheSizes = await container.chapterCacheStore.storageSizes()
+                        await refreshSizes()
                     }
                 }
                 Stepper("阅读预加载章节：\(prefetchChapterCount) 章", value: $prefetchChapterCount, in: 0...10)
@@ -586,8 +633,158 @@ struct PureReadStorageMaintenanceView: View {
                 if let health = storageHealth {
                     PureReadLabeledRow("数据库占用", value: formatBytes(health.databaseBytes + health.walBytes))
                 }
+                if orphanCount > 0 {
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("已删/换源残留缓存")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(ReadingTheme.ink)
+                            Text("发现 \(orphanCount) 项已删或换源书籍的残留文件（\(formatBytes(orphanBytes))）")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 8)
+                        Button("清理残留", role: .destructive) {
+                            Task { await cleanOrphanCaches() }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .disabled(isWorking)
+                    }
+                    .padding(.vertical, 2)
+                }
             } header: {
                 Text("存储占用").textCase(nil)
+            }
+
+            Section {
+                if bookStorageItems.isEmpty {
+                    Text("暂无单书离线缓存占用")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                } else {
+                    if slimmableBookItems.count >= 2 {
+                        HStack(alignment: .center, spacing: 10) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("共 \(totalRemovableReadCount) 章已读离线可瘦身，约释放 \(formatBytes(totalRemovableEstimatedBytes))")
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(ReadingTheme.ink)
+                                Text("涉及 \(slimmableBookItems.count) 本书 · 划线、书签与未读章节完整保留")
+                                    .font(.caption2)
+                                    .foregroundStyle(ReadingTheme.secondaryInk)
+                            }
+                            Spacer(minLength: 6)
+                            Button("一键全架瘦身") {
+                                showSlimAllConfirm = true
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .disabled(isWorking)
+                        }
+                        .padding(.vertical, 2)
+                    }
+
+                    ForEach(displayedBookStorageItems) { item in
+                        let isTempCacheOnly = item.downloadedChapterCount == 0 && item.permanentBytes == 0
+                        HStack(alignment: .center, spacing: 10) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(item.bookName)
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(ReadingTheme.ink)
+                                    .lineLimit(1)
+                                if isTempCacheOnly {
+                                    HStack(spacing: 6) {
+                                        Text("仅临时缓存")
+                                            .font(.caption2.weight(.medium))
+                                            .foregroundStyle(ReadingTheme.secondaryInk)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(ReadingTheme.separator.opacity(0.45), in: Capsule())
+                                            .fixedSize(horizontal: true, vertical: false)
+                                        Text(formatBytes(item.tempBytes > 0 ? item.tempBytes : item.totalBytes))
+                                            .font(.caption.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                            .fixedSize(horizontal: true, vertical: false)
+                                    }
+                                } else {
+                                    Text("\(item.downloadedChapterCount) 章永久离线 · \(formatBytes(item.totalBytes))")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                    if item.removableReadCount > 0 {
+                                        Text("可清理 \(item.removableReadCount) 章已读（约 \(formatBytes(item.removableEstimatedBytes))）")
+                                            .font(.caption2)
+                                            .foregroundStyle(ReadingTheme.secondaryInk)
+                                    } else {
+                                        Text("暂无已读历史章可瘦身")
+                                            .font(.caption2)
+                                            .foregroundStyle(ReadingTheme.tertiaryInk)
+                                    }
+                                }
+                            }
+                            Spacer(minLength: 6)
+                            if isTempCacheOnly {
+                                Button("清除临时缓存") {
+                                    Task { await clearTemporaryCache(for: item) }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .disabled(isWorking)
+                            } else {
+                                HStack(spacing: 6) {
+                                    Button("瘦身已读") {
+                                        slimTargetItem = item
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .disabled(item.removableReadCount == 0 || isWorking)
+
+                                    Menu {
+                                        Button(role: .destructive) {
+                                            deleteAllTargetItem = item
+                                        } label: {
+                                            Label("删全本离线", systemImage: "trash")
+                                        }
+                                    } label: {
+                                        Image(systemName: "ellipsis.circle")
+                                            .font(.body)
+                                            .foregroundStyle(ReadingTheme.secondaryInk)
+                                            .frame(minWidth: 36, minHeight: 36)
+                                            .contentShape(Rectangle())
+                                    }
+                                    .disabled(isWorking)
+                                    .accessibilityLabel("更多操作")
+                                }
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+
+                    if bookStorageItems.count > collapsedBookLimit {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                showAllBookStorage.toggle()
+                            }
+                        } label: {
+                            HStack {
+                                Spacer()
+                                Text(showAllBookStorage ? "收起列表" : "展开全部 \(bookStorageItems.count) 本")
+                                    .font(.subheadline)
+                                    .foregroundStyle(ReadingTheme.accent)
+                                Spacer()
+                            }
+                        }
+                    }
+                }
+            } header: {
+                Text("各书离线占用").textCase(nil)
+            } footer: {
+                if !bookStorageItems.isEmpty {
+                    Text("「瘦身已读」仅清理已读过的历史离线章节，始终保留当前章、上一章、全部未读离线章及笔记划线。")
+                }
             }
 
             Section {
@@ -633,11 +830,193 @@ struct PureReadStorageMaintenanceView: View {
         } message: {
             Text("将清理临时阅读缓存与网页缓存，主动离线下载的章节会完整保留。")
         }
+        .confirmationDialog(
+            "瘦身已读缓存",
+            isPresented: Binding(
+                get: { slimTargetItem != nil },
+                set: { if !$0 { slimTargetItem = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: slimTargetItem
+        ) { item in
+            Button("确认清理 \(item.removableReadCount) 章已读", role: .destructive) {
+                Task { await slimReadDownloads(for: item) }
+            }
+            Button("取消", role: .cancel) {}
+        } message: { item in
+            Text("将清理《\(item.bookName)》的 \(item.removableReadCount) 章已读历史缓存（约释放 \(formatBytes(item.removableEstimatedBytes))）。您的全部划线、批注、书签、当前章、上一章及 \(item.keptUnreadCount) 章未读离线章都将 100% 完整保留。")
+        }
+        .confirmationDialog(
+            "一键全架瘦身已读",
+            isPresented: $showSlimAllConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("确认清理 \(totalRemovableReadCount) 章已读", role: .destructive) {
+                Task { await slimAllReadDownloads() }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将清理 \(slimmableBookItems.count) 本书的 \(totalRemovableReadCount) 章已读历史缓存（约释放 \(formatBytes(totalRemovableEstimatedBytes))）。您的全部划线、批注、书签、当前章、上一章及 \(totalKeptUnreadCount) 章未读离线章都将 100% 完整保留。")
+        }
+        .confirmationDialog(
+            "删除全本离线缓存",
+            isPresented: Binding(
+                get: { deleteAllTargetItem != nil },
+                set: { if !$0 { deleteAllTargetItem = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: deleteAllTargetItem
+        ) { item in
+            Button("确认删除全本离线", role: .destructive) {
+                Task { await removeAllDownloads(for: item) }
+            }
+            Button("取消", role: .cancel) {}
+        } message: { item in
+            Text("将删除《\(item.bookName)》的 \(item.downloadedChapterCount) 章永久离线下载（约释放 \(formatBytes(item.permanentBytes))），书籍本身、阅读进度与划线批注不受影响。")
+        }
     }
 
     private func refreshSizes() async {
         storageHealth = try? await container.libraryStore.pool.healthSnapshot()
         cacheSizes = await container.chapterCacheStore.storageSizes()
+
+        let allBooks = container.books + container.privateBooks
+        let allKnownUrls = allBooks.map(\.bookUrl)
+        let bookByUrl = Dictionary(allBooks.map { ($0.bookUrl, $0) }, uniquingKeysWith: { first, _ in first })
+        let breakdown = await container.chapterCacheStore.bookStorageBreakdown(knownBookUrls: allKnownUrls)
+
+        var nextOrphanCount = 0
+        var nextOrphanBytes: Int64 = 0
+        var items: [BookStorageItem] = []
+        items.reserveCapacity(breakdown.count)
+
+        for usage in breakdown {
+            if usage.isOrphan {
+                nextOrphanCount += 1
+                nextOrphanBytes += usage.totalBytes
+                continue
+            }
+            guard usage.totalBytes > 0 || usage.downloadedChapterCount > 0,
+                  let bookUrl = usage.bookUrl,
+                  let book = bookByUrl[bookUrl] else {
+                continue
+            }
+
+            let preview: (removableCount: Int, estimatedBytes: Int64, keptUnreadCount: Int)
+            if usage.downloadedChapterCount > 0 {
+                let readSet = await container.chapterCacheStore.readIndices(bookUrl: bookUrl)
+                preview = await container.chapterCacheStore.previewReadDownloadsCleanup(
+                    bookUrl: bookUrl,
+                    readIndices: readSet,
+                    currentChapterIndex: book.currentChapterIndex
+                )
+            } else {
+                preview = (0, 0, 0)
+            }
+
+            items.append(BookStorageItem(
+                directoryHash: usage.directoryHash,
+                bookUrl: bookUrl,
+                bookName: book.name,
+                currentChapterIndex: book.currentChapterIndex,
+                permanentBytes: usage.permanentBytes,
+                tempBytes: usage.tempBytes,
+                totalBytes: usage.totalBytes,
+                downloadedChapterCount: usage.downloadedChapterCount,
+                removableReadCount: preview.removableCount,
+                removableEstimatedBytes: preview.estimatedBytes,
+                keptUnreadCount: preview.keptUnreadCount
+            ))
+        }
+
+        items.sort { lhs, rhs in
+            if lhs.totalBytes != rhs.totalBytes {
+                return lhs.totalBytes > rhs.totalBytes
+            }
+            return lhs.bookName.localizedStandardCompare(rhs.bookName) == .orderedAscending
+        }
+
+        orphanCount = nextOrphanCount
+        orphanBytes = nextOrphanBytes
+        bookStorageItems = items
+    }
+
+    private func cleanOrphanCaches() async {
+        isWorking = true
+        defer { isWorking = false }
+        let allKnownUrls = (container.books + container.privateBooks).map(\.bookUrl)
+        let result = await container.chapterCacheStore.removeOrphanDirectories(knownBookUrls: allKnownUrls)
+        await refreshSizes()
+        if result.removedCount > 0 {
+            Toast.show("已清理 \(result.removedCount) 个残留缓存，释放 \(formatBytes(result.freedBytes))")
+        } else {
+            Toast.show("未发现可清理的残留缓存")
+        }
+    }
+
+    private func slimReadDownloads(for item: BookStorageItem) async {
+        isWorking = true
+        defer { isWorking = false }
+        let readSet = await container.chapterCacheStore.readIndices(bookUrl: item.bookUrl)
+        let result = await container.chapterCacheStore.removeReadDownloads(
+            bookUrl: item.bookUrl,
+            readIndices: readSet,
+            currentChapterIndex: item.currentChapterIndex
+        )
+        await refreshSizes()
+        if result.removedCount > 0 {
+            Toast.show("已清理《\(item.bookName)》\(result.removedCount) 章已读缓存，释放 \(formatBytes(result.freedBytes))")
+        } else {
+            Toast.show("暂无可清理的已读离线章节")
+        }
+    }
+
+    private func slimAllReadDownloads() async {
+        isWorking = true
+        defer { isWorking = false }
+        let targets = slimmableBookItems
+        var affectedBooks = 0
+        var totalRemoved = 0
+        var totalFreed: Int64 = 0
+        for item in targets {
+            let readSet = await container.chapterCacheStore.readIndices(bookUrl: item.bookUrl)
+            let result = await container.chapterCacheStore.removeReadDownloads(
+                bookUrl: item.bookUrl,
+                readIndices: readSet,
+                currentChapterIndex: item.currentChapterIndex
+            )
+            if result.removedCount > 0 {
+                affectedBooks += 1
+                totalRemoved += result.removedCount
+                totalFreed += result.freedBytes
+            }
+        }
+        await refreshSizes()
+        if totalRemoved > 0 {
+            Toast.show("已为 \(affectedBooks) 本书瘦身 \(totalRemoved) 章已读缓存，释放 \(formatBytes(totalFreed))")
+        } else {
+            Toast.show("暂无可清理的已读离线章节")
+        }
+    }
+
+    private func clearTemporaryCache(for item: BookStorageItem) async {
+        isWorking = true
+        defer { isWorking = false }
+        let freed = await container.chapterCacheStore.removeTemporaryCache(bookUrl: item.bookUrl)
+        await refreshSizes()
+        if freed > 0 {
+            Toast.show("已清除《\(item.bookName)》临时缓存，释放 \(formatBytes(freed))")
+        } else {
+            Toast.show("《\(item.bookName)》暂无临时缓存可清理")
+        }
+    }
+
+    private func removeAllDownloads(for item: BookStorageItem) async {
+        isWorking = true
+        defer { isWorking = false }
+        await container.chapterCacheStore.removeDownloads(bookUrl: item.bookUrl)
+        await refreshSizes()
+        Toast.show("已删除《\(item.bookName)》的全本离线缓存")
     }
 
     private func compactDatabase() async {
@@ -662,6 +1041,8 @@ struct PureReadStorageMaintenanceView: View {
 
 struct PureReadDiagnosticsAndAboutView: View {
     @AppStorage("pureread.diagnosticsEnabled") private var diagnosticsEnabled: Bool = true
+    @State private var eventCount: Int = 0
+    @State private var crashCount: Int = 0
 
     private var appVersion: String {
         let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
@@ -689,14 +1070,30 @@ struct PureReadDiagnosticsAndAboutView: View {
                 .padding(.vertical, 4)
             }
 
-            Section("诊断日志") {
+            Section {
                 Toggle("记录运行诊断日志", isOn: $diagnosticsEnabled)
                     .tint(ReadingTheme.toggleTint)
                 NavigationLink {
                     PureReadDiagnosticsLogListView()
                 } label: {
-                    Label("查看与导出运行诊断日志", systemImage: "doc.text.magnifyingglass")
+                    HStack {
+                        Label("查看与导出运行诊断日志", systemImage: "doc.text.magnifyingglass")
+                        Spacer()
+                        if crashCount > 0 {
+                            Text("含 \(crashCount) 条崩溃")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(ReadingTheme.statusDanger)
+                        } else if eventCount > 0 {
+                            Text("\(eventCount) 条")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 }
+            } header: {
+                Text("诊断日志")
+            } footer: {
+                Text("日志会实时持久化到本地磁盘，重启或闪退后不丢失；崩溃现场、信号栈回溯与异常终止记录会自动保留。")
             }
 
             Section("开源组件与声明") {
@@ -709,45 +1106,150 @@ struct PureReadDiagnosticsAndAboutView: View {
         }
         .navigationTitle("帮助与关于")
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            let all = PureReadDiagnostics.shared.recentEvents()
+            eventCount = all.count
+            crashCount = all.filter { $0.category == "crash" }.count
+        }
     }
 }
 
 private struct PureReadDiagnosticsLogListView: View {
+    private enum LevelFilter: String, CaseIterable, Identifiable {
+        case all = "全部"
+        case crash = "崩溃"
+        case error = "错误"
+        case warning = "警告"
+        case info = "信息"
+        var id: String { rawValue }
+    }
+
+    private struct ShareableLogFile: Identifiable {
+        let id = UUID()
+        let url: URL
+    }
+
+    private static let timestampFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "MM-dd HH:mm:ss"
+        return df
+    }()
+
     @State private var searchText = ""
-    @State private var levelFilter = "全部"
+    @State private var levelFilter: LevelFilter = .all
     @State private var events: [PureReadLogEvent] = []
+    @State private var shareFile: ShareableLogFile? = nil
+    @State private var showClearConfirm = false
+
+    private var crashCount: Int {
+        events.filter { $0.category == "crash" }.count
+    }
 
     private var filtered: [PureReadLogEvent] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         return events.filter { ev in
-            if levelFilter != "全部" && ev.level.rawValue != levelFilter { return false }
+            switch levelFilter {
+            case .all: break
+            case .crash:
+                if ev.category != "crash" { return false }
+            case .error:
+                if ev.level != .error { return false }
+            case .warning:
+                if ev.level != .warning { return false }
+            case .info:
+                if ev.level != .info { return false }
+            }
             guard !q.isEmpty else { return true }
-            return ev.category.localizedCaseInsensitiveContains(q) || ev.message.localizedCaseInsensitiveContains(q)
+            return ev.category.localizedCaseInsensitiveContains(q)
+                || ev.message.localizedCaseInsensitiveContains(q)
+                || ev.level.displayBadge.localizedCaseInsensitiveContains(q)
         }
     }
 
     var body: some View {
         VStack(spacing: 0) {
             Picker("级别", selection: $levelFilter) {
-                Text("全部").tag("全部")
-                Text("INFO").tag("INFO")
-                Text("WARN").tag("WARN")
-                Text("ERROR").tag("ERROR")
+                ForEach(LevelFilter.allCases) { item in
+                    Text(item.rawValue).tag(item)
+                }
             }
             .pickerStyle(.segmented)
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
 
-            List(filtered) { event in
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text("[\(event.level.rawValue)] [\(event.category)]")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(event.level == .error ? .red : (event.level == .warning ? .orange : ReadingTheme.ink))
+            if crashCount > 0 && levelFilter != .crash {
+                Button {
+                    levelFilter = .crash
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(ReadingTheme.statusDanger)
+                        Text("检测到 \(crashCount) 条崩溃或异常终止记录，点此查看")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(ReadingTheme.ink)
                         Spacer()
-                        Text(event.date, style: .time).font(.caption2).foregroundStyle(.secondary)
+                        Image(systemName: "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(ReadingTheme.secondaryInk)
                     }
-                    Text(event.message).font(.caption).textSelection(.enabled)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(ReadingTheme.statusDanger.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 8)
+            }
+
+            if filtered.isEmpty {
+                VStack(spacing: 10) {
+                    Spacer()
+                    Image(systemName: "doc.text.magnifyingglass")
+                        .font(.title2)
+                        .foregroundStyle(ReadingTheme.tertiaryInk)
+                    Text(events.isEmpty ? "暂无诊断日志" : "当前筛选条件下无匹配日志")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(ReadingTheme.secondaryInk)
+                    Text("应用启动、打开书籍、网络请求与崩溃/异常终止都会实时写入本地磁盘并跨重启保留。")
+                        .font(.caption)
+                        .foregroundStyle(ReadingTheme.tertiaryInk)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 28)
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                List(filtered) { event in
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack(spacing: 6) {
+                            Text(event.level.displayBadge)
+                                .font(.caption2.weight(.bold).monospaced())
+                                .foregroundStyle(badgeColor(for: event))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(badgeColor(for: event).opacity(0.12), in: Capsule())
+
+                            Text(event.category)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(event.category == "crash" ? ReadingTheme.statusDanger : ReadingTheme.ink)
+
+                            Spacer()
+
+                            Text(Self.timestampFormatter.string(from: event.date))
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Text(event.message)
+                            .font(.caption)
+                            .foregroundStyle(ReadingTheme.ink)
+                            .textSelection(.enabled)
+                    }
+                    .padding(.vertical, 2)
+                }
+                .listStyle(.plain)
+                .refreshable {
+                    reloadEvents()
                 }
             }
         }
@@ -756,16 +1258,82 @@ private struct PureReadDiagnosticsLogListView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
-                Button("复制") {
-                    let dump = filtered.map { "[\($0.date)] [\($0.level.rawValue)] [\($0.category)] \($0.message)" }.joined(separator: "\n")
-                    UIPasteboard.general.string = dump
-                    Toast.show("已复制 \(filtered.count) 条诊断日志")
+                Button {
+                    reloadEvents()
+                    Toast.show("已刷新，共 \(events.count) 条日志")
+                } label: {
+                    Image(systemName: "arrow.clockwise")
                 }
+                .accessibilityLabel("刷新日志")
+
+                Menu {
+                    Button {
+                        let dump = PureReadDiagnostics.formatEventsForExport(
+                            filtered,
+                            header: "PureRead \(PureReadCrashReporter.appVersionString()) · iOS \(PureReadCrashReporter.osVersionString()) · \(PureReadCrashReporter.hardwareModelIdentifier())"
+                        )
+                        UIPasteboard.general.string = dump
+                        Toast.show("已复制 \(filtered.count) 条诊断日志")
+                    } label: {
+                        Label("复制当前筛选日志", systemImage: "doc.on.doc")
+                    }
+                    .disabled(filtered.isEmpty)
+
+                    Button {
+                        if let url = PureReadCrashReporter.shared.exportDiagnosticReportFile(events: filtered) {
+                            shareFile = ShareableLogFile(url: url)
+                        } else {
+                            Toast.show("导出日志文件失败", kind: .warning)
+                        }
+                    } label: {
+                        Label("导出 .log 文件", systemImage: "square.and.arrow.up")
+                    }
+                    .disabled(filtered.isEmpty)
+
+                    Divider()
+
+                    Button(role: .destructive) {
+                        showClearConfirm = true
+                    } label: {
+                        Label("清空全部日志", systemImage: "trash")
+                    }
+                    .disabled(events.isEmpty)
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                }
+                .accessibilityLabel("日志操作")
             }
         }
-        .onAppear {
-            events = PureReadDiagnostics.shared.recentEvents()
+        .sheet(item: $shareFile) { item in
+            PureReadActivityShareSheet(items: [item.url])
         }
+        .alert("清空诊断日志", isPresented: $showClearConfirm) {
+            Button("取消", role: .cancel) {}
+            Button("确认清空", role: .destructive) {
+                PureReadDiagnostics.shared.clear()
+                reloadEvents()
+                Toast.show("已清空诊断日志")
+            }
+        } message: {
+            Text("将删除本地保存的全部运行与崩溃诊断日志，操作不可恢复。")
+        }
+        .onAppear {
+            reloadEvents()
+        }
+    }
+
+    private func reloadEvents() {
+        events = PureReadDiagnostics.shared.recentEvents()
+    }
+
+    private func badgeColor(for event: PureReadLogEvent) -> Color {
+        if event.category == "crash" || event.level == .error {
+            return ReadingTheme.statusDanger
+        }
+        if event.level == .warning {
+            return ReadingTheme.statusWarning
+        }
+        return ReadingTheme.accent
     }
 }
 
@@ -905,7 +1473,15 @@ struct PureReadReadingHistoryView: View {
 }
 
 struct PureReadDownloadQueueView: View {
+    private struct ExportedFileItem: Identifiable, Sendable {
+        let id = UUID()
+        let url: URL
+    }
+
     @EnvironmentObject private var container: PureReadAppContainer
+    @State private var healingBookUrls: Set<String> = []
+    @State private var exportingBookUrls: Set<String> = []
+    @State private var exportedFileItem: ExportedFileItem?
 
     private var sortedSnapshots: [PureReadDownloadTaskSnapshot] {
         func rank(_ state: PureReadDownloadState) -> Int {
@@ -933,16 +1509,40 @@ struct PureReadDownloadQueueView: View {
     private func stateLabel(_ state: PureReadDownloadState) -> (String, Color) {
         switch state {
         case .running: return ("下载中", ReadingTheme.accent)
-        case .paused: return ("已暂停", .orange)
-        case .completed: return ("已完成", .green)
-        case .completedWithFailures: return ("部分失败", .orange)
+        case .paused: return ("已暂停", ReadingTheme.statusWarning)
+        case .completed: return ("已完成", ReadingTheme.statusHealthy)
+        case .completedWithFailures: return ("部分失败", ReadingTheme.statusDanger)
         case .cancelled: return ("已取消", ReadingTheme.secondaryInk)
         case .idle: return ("空闲", ReadingTheme.secondaryInk)
         }
     }
 
+    private func canExport(_ snap: PureReadDownloadTaskSnapshot) -> Bool {
+        snap.state == .completed || (snap.state == .completedWithFailures && snap.completedCount > 0)
+    }
+
+    private func formatBytes(_ value: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: value, countStyle: .file)
+    }
+
     var body: some View {
         List {
+            Section {
+                Picker("下载速度", selection: $container.downloadConcurrency) {
+                    Text("温和（2 路）").tag(2)
+                    Text("标准（4 路）").tag(4)
+                    Text("极速（8 路）").tag(8)
+                }
+                Toggle("失败时自动换源补齐", isOn: $container.downloadAutoHeal)
+                    .tint(ReadingTheme.toggleTint)
+                Toggle("追更时 Wi-Fi 自动预下最新 3 章", isOn: $container.autoPrefetchUpdatesOnWiFi)
+                    .tint(ReadingTheme.toggleTint)
+            } header: {
+                Text("下载策略").textCase(nil)
+            } footer: {
+                Text("同站点书源内置限流保护，避免高并发触发访问限制；下载时已启用后台保活，息屏或切换应用不会立刻中断。")
+            }
+
             if sortedSnapshots.isEmpty {
                 Section {
                     VStack(spacing: 8) {
@@ -960,57 +1560,145 @@ struct PureReadDownloadQueueView: View {
                     .padding(.vertical, 24)
                 }
             } else {
-                ForEach(sortedSnapshots, id: \.bookUrl) { snap in
-                    let badge = stateLabel(snap.state)
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(spacing: 6) {
-                            Text(snap.bookTitle)
-                                .font(.subheadline.weight(.semibold))
-                                .lineLimit(1)
-                            Text(badge.0)
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(badge.1)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(badge.1.opacity(0.14), in: Capsule())
-                            Spacer()
-                            Text("\(snap.completedCount) / \(snap.totalTargetCount) 章")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
-                        ProgressView(value: snap.progress)
-                            .tint(badge.1)
-                        HStack(spacing: 10) {
-                            if snap.state == .running {
-                                Button("暂停") {
-                                    Task { await container.downloadManager.pause(bookUrl: snap.bookUrl) }
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                            } else if snap.state == .paused {
-                                Button("继续") {
-                                    Task { await container.downloadManager.resume(bookUrl: snap.bookUrl) }
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .controlSize(.small)
+                Section {
+                    ForEach(sortedSnapshots, id: \.bookUrl) { snap in
+                        let badge = stateLabel(snap.state)
+                        let isHealing = healingBookUrls.contains(snap.bookUrl)
+                        let isExporting = exportingBookUrls.contains(snap.bookUrl)
+                        let isActive = snap.state == .running || snap.state == .paused
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 6) {
+                                Text(snap.bookTitle)
+                                    .font(.subheadline.weight(.semibold))
+                                    .lineLimit(1)
+                                Text(badge.0)
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(badge.1)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(badge.1.opacity(0.14), in: Capsule())
+                                    .fixedSize(horizontal: true, vertical: false)
+                                Spacer(minLength: 4)
+                                Text("\(snap.completedCount) / \(snap.totalTargetCount) 章")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: true, vertical: false)
                             }
+                            ProgressView(value: snap.progress)
+                                .tint(badge.1)
+
+                            if snap.healedCount > 0 || snap.bytesDownloaded > 0 || canExport(snap) {
+                                HStack(spacing: 8) {
+                                    if snap.healedCount > 0 {
+                                        Text("已换源补齐 \(snap.healedCount) 章")
+                                            .font(.caption2.weight(.medium))
+                                            .foregroundStyle(ReadingTheme.accent)
+                                            .padding(.horizontal, 7)
+                                            .padding(.vertical, 2)
+                                            .background(ReadingTheme.accentSoft, in: Capsule())
+                                            .fixedSize(horizontal: true, vertical: false)
+                                    }
+                                    if snap.bytesDownloaded > 0 {
+                                        Text("已下载 \(formatBytes(snap.bytesDownloaded))")
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer(minLength: 4)
+                                    if canExport(snap) {
+                                        Menu {
+                                            Button {
+                                                Task { await exportBook(snap, format: .epub) }
+                                            } label: {
+                                                Label("导出 EPUB", systemImage: "book.closed")
+                                            }
+                                            Button {
+                                                Task { await exportBook(snap, format: .txt) }
+                                            } label: {
+                                                Label("导出 TXT", systemImage: "doc.plaintext")
+                                            }
+                                        } label: {
+                                            HStack(spacing: 4) {
+                                                if isExporting {
+                                                    ProgressView()
+                                                        .controlSize(.mini)
+                                                } else {
+                                                    Image(systemName: "square.and.arrow.up")
+                                                        .font(.caption)
+                                                }
+                                                Text(isExporting ? "导出中" : "导出")
+                                                    .font(.caption.weight(.medium))
+                                            }
+                                            .foregroundStyle(ReadingTheme.accent)
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 5)
+                                            .background(ReadingTheme.accentSoft, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                            .fixedSize(horizontal: true, vertical: false)
+                                        }
+                                        .disabled(isExporting)
+                                    }
+                                }
+                            }
+
+                            if isActive {
+                                HStack(spacing: 8) {
+                                    if snap.state == .running {
+                                        Button("暂停") {
+                                            Task { await container.downloadManager.pause(bookUrl: snap.bookUrl) }
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                    } else if snap.state == .paused {
+                                        Button("继续") {
+                                            Task { await container.downloadManager.resume(bookUrl: snap.bookUrl) }
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                        .tint(ReadingTheme.accent)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                    }
+                                    Button("取消", role: .destructive) {
+                                        Task { await container.downloadManager.cancel(bookUrl: snap.bookUrl) }
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                }
+                            }
+
                             if snap.failedCount > 0 {
-                                Button("重试 \(snap.failedCount) 章失败") {
-                                    Task { await container.downloadManager.retryFailed(bookUrl: snap.bookUrl) }
+                                HStack(spacing: 8) {
+                                    Button("重试 \(snap.failedCount) 章") {
+                                        Task { await container.downloadManager.retryFailed(bookUrl: snap.bookUrl) }
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .disabled(isHealing)
+
+                                    Button {
+                                        Task { await healBook(snap) }
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            if isHealing {
+                                                ProgressView()
+                                                    .controlSize(.mini)
+                                            }
+                                            Text(isHealing ? "补齐中" : "换源补齐")
+                                        }
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .disabled(isHealing)
                                 }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                            }
-                            if snap.state == .running || snap.state == .paused {
-                                Button("取消", role: .destructive) {
-                                    Task { await container.downloadManager.cancel(bookUrl: snap.bookUrl) }
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
                             }
                         }
+                        .padding(.vertical, 4)
                     }
-                    .padding(.vertical, 4)
+                } header: {
+                    Text("下载队列").textCase(nil)
                 }
             }
         }
@@ -1026,6 +1714,40 @@ struct PureReadDownloadQueueView: View {
                 }
             }
         }
+        .sheet(item: $exportedFileItem) { item in
+            PureReadActivityShareSheet(items: [item.url])
+        }
+    }
+
+    private func healBook(_ snap: PureReadDownloadTaskSnapshot) async {
+        guard !healingBookUrls.contains(snap.bookUrl) else { return }
+        healingBookUrls.insert(snap.bookUrl)
+        defer { healingBookUrls.remove(snap.bookUrl) }
+        let result = await container.healBookDownload(bookUrl: snap.bookUrl)
+        if result.healed > 0 && result.remaining == 0 {
+            Toast.show("《\(snap.bookTitle)》换源补齐完成：已补全 \(result.healed) 章")
+        } else if result.healed > 0 {
+            Toast.show("《\(snap.bookTitle)》已换源补齐 \(result.healed) 章，仍剩 \(result.remaining) 章失败")
+        } else {
+            Toast.show("备选书源暂未找到可用正文，仍剩 \(result.remaining) 章失败")
+        }
+    }
+
+    private func exportBook(_ snap: PureReadDownloadTaskSnapshot, format: PureReadBookExportFormat) async {
+        guard !exportingBookUrls.contains(snap.bookUrl) else { return }
+        exportingBookUrls.insert(snap.bookUrl)
+        defer { exportingBookUrls.remove(snap.bookUrl) }
+        let book = (container.books + container.privateBooks).first(where: { $0.bookUrl == snap.bookUrl })
+            ?? PureReadBook(bookUrl: snap.bookUrl, name: snap.bookTitle)
+        do {
+            let result = try await container.exportBookFile(book: book, format: format)
+            if result.isPartial {
+                Toast.show("已导出离线可用的 \(result.exportedChapters) / \(result.totalChapters) 章")
+            }
+            exportedFileItem = ExportedFileItem(url: result.url)
+        } catch {
+            Toast.show("导出 \(format.rawValue) 失败：\(error.localizedDescription)")
+        }
     }
 }
 
@@ -1034,6 +1756,18 @@ struct PureReadAdvancedSettingsView: View {
 
     var body: some View {
         Form {
+            Section {
+                Picker("搜书速度", selection: $container.searchConcurrency) {
+                    Text("省流（4 路）").tag(4)
+                    Text("均衡（8 路）").tag(8)
+                    Text("快速（16 路）").tag(16)
+                    Text("极速（24 路）").tag(24)
+                }
+            } header: {
+                Text("搜书与网络").textCase(nil)
+            } footer: {
+                Text("速度越高全网搜书越快；同站点书源仍受限流保护，避免频繁触发站点访问限制。")
+            }
             Section("规则与净化") {
                 NavigationLink {
                     PureReadReplaceRulesView()
@@ -1058,6 +1792,7 @@ struct PureReadAdvancedSettingsView: View {
 }
 
 private struct PureReadStartupSettingsView: View {
+    @EnvironmentObject private var container: PureReadAppContainer
     @AppStorage("pureread.defaultLaunchTab") private var defaultTab: Int = 0
     @AppStorage("pureread.restoreLastReadingOnLaunch") private var restoreLastReading: Bool = false
     @AppStorage("pureread.autoRefreshShelfOnLaunch") private var autoRefreshShelf: Bool = false
@@ -1088,8 +1823,14 @@ private struct PureReadStartupSettingsView: View {
                 }
                 Toggle("启动时自动回到上次阅读", isOn: $restoreLastReading).tint(ReadingTheme.toggleTint)
             }
-            Section("书架自动维护") {
+            Section {
                 Toggle("打开书架时自动检查更新", isOn: $autoRefreshShelf).tint(ReadingTheme.toggleTint)
+                Toggle("发现更新时仅 Wi-Fi 自动预下最新 3 章", isOn: $container.autoPrefetchUpdatesOnWiFi)
+                    .tint(ReadingTheme.toggleTint)
+            } header: {
+                Text("书架自动维护")
+            } footer: {
+                Text("开启预下后，无论是自动检查还是手动下拉刷新书架，发现新章节都会仅在 Wi-Fi 下静默预缓存最新 3 章，通勤或弱网时可直接翻阅。")
             }
         }
         .navigationTitle("启动与手势")

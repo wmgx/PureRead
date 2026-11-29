@@ -1,9 +1,16 @@
+import PureReadAI
 import PureReadLibrary
 import SwiftUI
 import UIKit
 
-/// 阅读统计仪表盘：真实周/月/年/全部分期统计、看书与听书真实时长占比、动态周期柱状图、12 周热力图、周期书籍排行榜与可视化战报卡片分享/CSV导出。
+/// 阅读统计与 AI 账本仪表盘：真实周/月/年/全部分期统计、看书与听书真实时长占比、动态周期柱状图、12 周热力图、周期书籍排行榜、AI Token 算力趋势账本与战报/CSV 导出。
 struct PureReadStatisticsView: View {
+    enum DashboardMode: String, CaseIterable, Identifiable {
+        case reading = "阅读统计"
+        case aiLedger = "AI 账本"
+        var id: String { rawValue }
+    }
+
     enum Period: String, CaseIterable, Identifiable {
         case week = "周"
         case month = "月"
@@ -19,150 +26,252 @@ struct PureReadStatisticsView: View {
         let isHighlight: Bool
     }
 
+    private struct ReadingPeriodCache {
+        let periodSessions: [PureReadReadingSession]
+        let periodTotalSeconds: Int
+        let periodListeningSeconds: Int
+        let periodTotalWords: Int
+        let periodTopBooks: [PureReadBookStatEntry]
+        let chartBuckets: [ChartBucket]
+
+        static let empty = ReadingPeriodCache(
+            periodSessions: [],
+            periodTotalSeconds: 0,
+            periodListeningSeconds: 0,
+            periodTotalWords: 0,
+            periodTopBooks: [],
+            chartBuckets: []
+        )
+    }
+
+    private struct AIAnalyticsLoadKey: Equatable {
+        let mode: DashboardMode
+        let period: PureReadAIAnalyticsPeriod
+        let inputPrice: String
+        let outputPrice: String
+        let reloadTick: Int
+    }
+
+    private struct AIBookLeaderboardRow: Identifiable {
+        let id: String
+        let title: String
+        let requests: Int
+        let totalTokens: Int
+        let isUnattributed: Bool
+    }
+
     @EnvironmentObject private var container: PureReadAppContainer
     @AppStorage("pureread.dailyGoalMinutes") private var dailyGoalMinutes: Int = 30
     @AppStorage("pureread.yearlyGoalBooks") private var yearlyGoalBooks: Int = 24
+    @AppStorage("pureread.aiPriceInputPerM") private var inputPricePerM: String = ""
+    @AppStorage("pureread.aiPriceOutputPerM") private var outputPricePerM: String = ""
 
+    @State private var dashboardMode: DashboardMode
     @State private var sessions: [PureReadReadingSession] = []
     @State private var snapshot: PureReadReadingStatsSnapshot? = nil
     @State private var period: Period = .week
+    @State private var readingCache: ReadingPeriodCache = .empty
     @State private var selectedBucketID: String? = nil
     @State private var selectedHeatmapDay: PureReadHeatmapDay? = nil
     @State private var showShareCardSheet = false
 
+    @State private var aiPeriod: PureReadAIAnalyticsPeriod = .week
+    @State private var aiSnapshot: PureReadAIAnalyticsSnapshot? = nil
+    @State private var allTimeAIRequestCount: Int = 0
+    @State private var hasAIAPIKey: Bool = false
+    @State private var hasLoadedAIOnce: Bool = false
+    @State private var aiReloadTick: Int = 0
+    @State private var selectedAIBucketID: String? = nil
+
+    var showBudgetShortcut: Bool = true
+
+    init(initialMode: DashboardMode = .reading, showBudgetShortcut: Bool = true) {
+        _dashboardMode = State(initialValue: initialMode)
+        self.showBudgetShortcut = showBudgetShortcut
+    }
+
     private var shortDateLabel: String {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "zh_CN")
-        f.dateFormat = "M月d日"
-        return f.string(from: Date())
+        let comps = Calendar.current.dateComponents([.month, .day], from: Date())
+        return "\(comps.month ?? 1)月\(comps.day ?? 1)日"
     }
 
     private var currentYear: Int {
         Calendar.current.component(.year, from: Date())
     }
 
-    private var periodSessions: [PureReadReadingSession] {
+    private var periodSessions: [PureReadReadingSession] { readingCache.periodSessions }
+    private var periodTotalSeconds: Int { readingCache.periodTotalSeconds }
+    private var periodListeningSeconds: Int { readingCache.periodListeningSeconds }
+    private var periodTotalWords: Int { readingCache.periodTotalWords }
+    private var periodTopBooks: [PureReadBookStatEntry] { readingCache.periodTopBooks }
+    private var chartBuckets: [ChartBucket] { readingCache.chartBuckets }
+
+    private static func parseUnitPrice(_ raw: String) -> Double {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let value = Double(trimmed), value.isFinite, value >= 0 else { return 0 }
+        return value
+    }
+
+    private var parsedInputPricePerM: Double {
+        Self.parseUnitPrice(inputPricePerM)
+    }
+
+    private var parsedOutputPricePerM: Double {
+        Self.parseUnitPrice(outputPricePerM)
+    }
+
+    private var aiLoadKey: AIAnalyticsLoadKey {
+        AIAnalyticsLoadKey(
+            mode: dashboardMode,
+            period: aiPeriod,
+            inputPrice: inputPricePerM,
+            outputPrice: outputPricePerM,
+            reloadTick: aiReloadTick
+        )
+    }
+
+    private static func computeReadingPeriodCache(
+        sessions: [PureReadReadingSession],
+        period: Period,
+        now: Date = Date()
+    ) -> ReadingPeriodCache {
         let cal = Calendar.current
-        let now = Date()
         let todayStart = cal.startOfDay(for: now)
+        let curYear = cal.component(.year, from: now)
+
+        let filtered: [PureReadReadingSession]
         switch period {
         case .week:
             let start = cal.date(byAdding: .day, value: -6, to: todayStart) ?? todayStart
-            return sessions.filter { $0.startedAt >= start }
+            filtered = sessions.filter { $0.startedAt >= start }
         case .month:
             let start = cal.date(byAdding: .day, value: -29, to: todayStart) ?? todayStart
-            return sessions.filter { $0.startedAt >= start }
+            filtered = sessions.filter { $0.startedAt >= start }
         case .year:
-            let yearStart = cal.date(from: DateComponents(year: currentYear, month: 1, day: 1)) ?? todayStart
-            return sessions.filter { $0.startedAt >= yearStart }
+            let yearStart = cal.date(from: DateComponents(year: curYear, month: 1, day: 1)) ?? todayStart
+            filtered = sessions.filter { $0.startedAt >= yearStart }
         case .all:
-            return sessions
+            filtered = sessions
         }
-    }
 
-    private var periodTotalSeconds: Int {
-        periodSessions.reduce(0) { $0 + $1.durationSeconds }
-    }
+        var totalSeconds = 0
+        var listeningSeconds = 0
+        var totalWords = 0
+        var bookMap: [String: (title: String, sec: Int, words: Int, count: Int)] = [:]
 
-    private var periodListeningSeconds: Int {
-        periodSessions.filter(\.isListening).reduce(0) { $0 + $1.durationSeconds }
-    }
-
-    private var periodTotalWords: Int {
-        periodSessions.reduce(0) { $0 + $1.wordsRead }
-    }
-
-    private var periodTopBooks: [PureReadBookStatEntry] {
-        var map: [String: (title: String, sec: Int, words: Int, count: Int)] = [:]
-        for s in periodSessions {
-            var e = map[s.bookUrl] ?? (s.bookTitle, 0, 0, 0)
-            e.sec += s.durationSeconds
-            e.words += s.wordsRead
-            e.count += 1
-            map[s.bookUrl] = e
+        for s in filtered {
+            totalSeconds += s.durationSeconds
+            if s.isListening {
+                listeningSeconds += s.durationSeconds
+            }
+            totalWords += s.wordsRead
+            var entry = bookMap[s.bookUrl] ?? (s.bookTitle, 0, 0, 0)
+            entry.sec += s.durationSeconds
+            entry.words += s.wordsRead
+            entry.count += 1
+            bookMap[s.bookUrl] = entry
         }
-        return map.map { url, v in
-            PureReadBookStatEntry(bookUrl: url, bookTitle: v.title, totalSeconds: v.sec, totalWords: v.words, sessionCount: v.count)
+
+        let topBooks = bookMap.map { url, v in
+            PureReadBookStatEntry(
+                bookUrl: url,
+                bookTitle: v.title,
+                totalSeconds: v.sec,
+                totalWords: v.words,
+                sessionCount: v.count
+            )
         }.sorted { $0.totalSeconds > $1.totalSeconds }
-    }
 
-    private var chartBuckets: [ChartBucket] {
-        let cal = Calendar.current
-        let now = Date()
-        let todayStart = cal.startOfDay(for: now)
-        let df = DateFormatter()
-        df.locale = Locale(identifier: "en_US_POSIX")
-        df.dateFormat = "yyyy-MM-dd"
+        let buckets: [ChartBucket]
+        let weekdayNames = ["", "日", "一", "二", "三", "四", "五", "六"]
 
         switch period {
         case .week:
-            return (-6...0).map { offset in
+            var byDay: [Int: Int] = [:]
+            for s in filtered {
+                let c = cal.dateComponents([.year, .month, .day], from: s.startedAt)
+                let key = (c.year ?? 0) * 10_000 + (c.month ?? 0) * 100 + (c.day ?? 0)
+                byDay[key, default: 0] += s.durationSeconds
+            }
+            buckets = (-6...0).map { offset in
                 let d = cal.date(byAdding: .day, value: offset, to: todayStart) ?? todayStart
-                let key = df.string(from: d)
-                let sec = sessions.filter { df.string(from: $0.startedAt) == key }.reduce(0) { $0 + $1.durationSeconds }
-                return ChartBucket(id: key, label: weekdayShortLabel(from: key, isToday: offset == 0), seconds: sec, isHighlight: offset == 0)
+                let c = cal.dateComponents([.year, .month, .day, .weekday], from: d)
+                let intKey = (c.year ?? 0) * 10_000 + (c.month ?? 0) * 100 + (c.day ?? 0)
+                let id = String(format: "%04d-%02d-%02d", c.year ?? 0, c.month ?? 0, c.day ?? 0)
+                let weekday = c.weekday ?? 0
+                let label = offset == 0 ? "今" : (weekdayNames.indices.contains(weekday) ? weekdayNames[weekday] : "")
+                return ChartBucket(id: id, label: label, seconds: byDay[intKey] ?? 0, isHighlight: offset == 0)
             }
+
         case .month:
-            // 6 个 5 天桶（近 30 天）
-            return (0..<6).map { idx in
-                let endOffset = -((5 - idx) * 5)
-                let startOffset = endOffset - 4
-                let startD = cal.date(byAdding: .day, value: startOffset, to: todayStart) ?? todayStart
-                let endD = cal.date(byAdding: .day, value: endOffset + 1, to: todayStart) ?? todayStart
-                let sec = sessions.filter { $0.startedAt >= startD && $0.startedAt < endD }.reduce(0) { $0 + $1.durationSeconds }
-                let label = "\(cal.component(.month, from: startD))/\(cal.component(.day, from: startD))"
-                return ChartBucket(id: "m-\(idx)", label: label, seconds: sec, isHighlight: idx == 5)
+            let windowStart = cal.date(byAdding: .day, value: -29, to: todayStart) ?? todayStart
+            var totals = Array(repeating: 0, count: 6)
+            for s in filtered {
+                let dayStart = cal.startOfDay(for: s.startedAt)
+                if let diff = cal.dateComponents([.day], from: windowStart, to: dayStart).day,
+                   diff >= 0 && diff < 30 {
+                    totals[diff / 5] += s.durationSeconds
+                }
             }
+            buckets = (0..<6).map { idx in
+                let startOffset = -((5 - idx) * 5) - 4
+                let startD = cal.date(byAdding: .day, value: startOffset, to: todayStart) ?? todayStart
+                let label = "\(cal.component(.month, from: startD))/\(cal.component(.day, from: startD))"
+                return ChartBucket(id: "m-\(idx)", label: label, seconds: totals[idx], isHighlight: idx == 5)
+            }
+
         case .year:
             let curMonth = cal.component(.month, from: now)
-            return (1...12).map { m in
-                let sec = sessions.filter {
-                    cal.component(.year, from: $0.startedAt) == currentYear && cal.component(.month, from: $0.startedAt) == m
-                }.reduce(0) { $0 + $1.durationSeconds }
-                return ChartBucket(id: "y-\(m)", label: "\(m)月", seconds: sec, isHighlight: m == curMonth)
+            var byMonth = Array(repeating: 0, count: 13)
+            for s in filtered {
+                let c = cal.dateComponents([.year, .month], from: s.startedAt)
+                if c.year == curYear, let m = c.month, (1...12).contains(m) {
+                    byMonth[m] += s.durationSeconds
+                }
             }
+            buckets = (1...12).map { m in
+                ChartBucket(id: "y-\(m)", label: "\(m)月", seconds: byMonth[m], isHighlight: m == curMonth)
+            }
+
         case .all:
-            let mf = DateFormatter()
-            mf.dateFormat = "yyyy-MM"
-            var monthMap: [String: Int] = [:]
+            var monthMap: [Int: Int] = [:]
             for s in sessions {
-                monthMap[mf.string(from: s.startedAt), default: 0] += s.durationSeconds
+                let c = cal.dateComponents([.year, .month], from: s.startedAt)
+                let ym = (c.year ?? 0) * 100 + (c.month ?? 0)
+                monthMap[ym, default: 0] += s.durationSeconds
             }
-            let keys = monthMap.keys.sorted().suffix(8)
+            let keys = Array(monthMap.keys.sorted().suffix(8))
             if keys.isEmpty {
-                return [ChartBucket(id: "all-0", label: "累计", seconds: 0, isHighlight: true)]
-            }
-            return keys.enumerated().map { idx, k in
-                let short = String(k.suffix(2)) + "月"
-                return ChartBucket(id: k, label: short, seconds: monthMap[k] ?? 0, isHighlight: idx == keys.count - 1)
+                buckets = [ChartBucket(id: "all-0", label: "累计", seconds: 0, isHighlight: true)]
+            } else {
+                buckets = keys.enumerated().map { idx, ym in
+                    let y = ym / 100
+                    let m = ym % 100
+                    let id = String(format: "%04d-%02d", y, m)
+                    let short = String(format: "%02d月", m)
+                    return ChartBucket(id: id, label: short, seconds: monthMap[ym] ?? 0, isHighlight: idx == keys.count - 1)
+                }
             }
         }
+
+        return ReadingPeriodCache(
+            periodSessions: filtered,
+            periodTotalSeconds: totalSeconds,
+            periodListeningSeconds: listeningSeconds,
+            periodTotalWords: totalWords,
+            periodTopBooks: topBooks,
+            chartBuckets: buckets
+        )
     }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                if let snap = snapshot {
-                    heroTodayCard(snap)
-
-                    Picker("统计周期", selection: $period) {
-                        ForEach(Period.allCases) { p in
-                            Text(p.rawValue).tag(p)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .onChange(of: period) { _ in selectedBucketID = nil }
-
-                    dailyGoalCard(snap)
-                    yearlyGoalCard
-                    readingVsListeningCard(snap)
-                    summaryQuadCard(snap)
-                    periodChartCard
-                    heatmapCard(snap)
-                    leaderboardCard
-                } else {
-                    ProgressView("正在汇总阅读统计…")
-                        .frame(maxWidth: .infinity, minHeight: 220)
+                switch dashboardMode {
+                case .reading:
+                    readingDashboardContent
+                case .aiLedger:
+                    aiLedgerDashboardContent
                 }
             }
             .padding(.horizontal, 20)
@@ -172,40 +281,111 @@ struct PureReadStatisticsView: View {
             .padding(.bottom, container.audioController.hasActiveSession ? 96 : 24)
         }
         .background(ReadingTheme.canvas.ignoresSafeArea())
-        .navigationTitle("阅读统计")
+        .navigationTitle(dashboardMode.rawValue)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
+            ToolbarItem(placement: .principal) {
+                Picker("统计维度", selection: $dashboardMode) {
+                    ForEach(DashboardMode.allCases) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 176)
+            }
+
             ToolbarItemGroup(placement: .navigationBarTrailing) {
                 Menu {
-                    Button {
-                        UIPasteboard.general.string = buildCSVReport()
-                        Toast.show("已复制阅读统计 CSV 数据")
-                    } label: {
-                        Label("复制 CSV 表格", systemImage: "tablecells")
-                    }
-                    Button {
-                        if let snap = snapshot {
-                            UIPasteboard.general.string = buildTextReport(snap)
-                            Toast.show("已复制纯文本战报")
+                    if dashboardMode == .reading {
+                        Button {
+                            UIPasteboard.general.string = buildCSVReport()
+                            Toast.show("已复制阅读统计 CSV 数据")
+                        } label: {
+                            Label("复制 CSV 表格", systemImage: "tablecells")
                         }
-                    } label: {
-                        Label("复制纯文本战报", systemImage: "doc.text")
+                        Button {
+                            if let snap = snapshot {
+                                UIPasteboard.general.string = buildTextReport(snap)
+                                Toast.show("已复制纯文本战报")
+                            }
+                        } label: {
+                            Label("复制纯文本战报", systemImage: "doc.text")
+                        }
+                    } else {
+                        Button {
+                            if let aiSnap = aiSnapshot, aiSnap.totalRequests > 0 {
+                                UIPasteboard.general.string = aiSnap.buildCSVReport()
+                                Toast.show("已复制 AI 账本 CSV 数据")
+                            }
+                        } label: {
+                            Label("复制 AI 账本 CSV", systemImage: "tablecells")
+                        }
+                        Button {
+                            if let aiSnap = aiSnapshot, aiSnap.totalRequests > 0 {
+                                UIPasteboard.general.string = aiSnap.buildTextSummary()
+                                Toast.show("已复制 AI 用量摘要")
+                            }
+                        } label: {
+                            Label("复制 AI 用量摘要", systemImage: "doc.text")
+                        }
                     }
                 } label: {
                     Image(systemName: "arrow.down.doc")
                 }
+                .disabled(
+                    dashboardMode == .reading
+                        ? (snapshot == nil)
+                        : ((aiSnapshot?.totalRequests ?? 0) == 0)
+                )
 
-                Button {
-                    showShareCardSheet = true
-                } label: {
-                    Image(systemName: "square.and.arrow.up")
+                if dashboardMode == .reading {
+                    Button {
+                        showShareCardSheet = true
+                    } label: {
+                        Image(systemName: "square.and.arrow.up")
+                    }
+                    .disabled(snapshot == nil)
                 }
-                .disabled(snapshot == nil)
             }
         }
-        .task {
-            sessions = await container.statsStore.loadSessions()
-            snapshot = PureReadReadingStatsStore.computeSnapshot(sessions: sessions)
+        .task(id: dashboardMode) {
+            if dashboardMode == .reading && snapshot == nil {
+                let loaded = await container.statsStore.loadSessions()
+                guard !Task.isCancelled else { return }
+                sessions = loaded
+                snapshot = PureReadReadingStatsStore.computeSnapshot(sessions: loaded)
+                readingCache = Self.computeReadingPeriodCache(sessions: loaded, period: period)
+            }
+        }
+        .task(id: aiLoadKey) {
+            guard dashboardMode == .aiLedger else { return }
+            let key = await container.aiService.loadAPIKey().trimmingCharacters(in: .whitespacesAndNewlines)
+            let loaded = await container.aiService.loadAnalytics(
+                period: aiPeriod,
+                inputPricePerM: parsedInputPricePerM,
+                outputPricePerM: parsedOutputPricePerM
+            )
+            let allTimeRequests: Int
+            if aiPeriod == .all || loaded.totalRequests > 0 {
+                allTimeRequests = loaded.totalRequests
+            } else {
+                let allSnap = await container.aiService.loadAnalytics(
+                    period: .all,
+                    inputPricePerM: 0,
+                    outputPricePerM: 0
+                )
+                allTimeRequests = allSnap.totalRequests
+            }
+            guard !Task.isCancelled else { return }
+            hasAIAPIKey = !key.isEmpty
+            aiSnapshot = loaded
+            allTimeAIRequestCount = allTimeRequests
+            hasLoadedAIOnce = true
+        }
+        .onAppear {
+            if dashboardMode == .aiLedger && hasLoadedAIOnce {
+                aiReloadTick &+= 1
+            }
         }
         .sheet(isPresented: $showShareCardSheet) {
             if let snap = snapshot {
@@ -216,6 +396,35 @@ struct PureReadStatisticsView: View {
                     topBooks: Array(periodTopBooks.prefix(3))
                 )
             }
+        }
+    }
+
+    @ViewBuilder
+    private var readingDashboardContent: some View {
+        if let snap = snapshot {
+            heroTodayCard(snap)
+
+            Picker("统计周期", selection: $period) {
+                ForEach(Period.allCases) { p in
+                    Text(p.rawValue).tag(p)
+                }
+            }
+            .pickerStyle(.segmented)
+            .onChange(of: period) { newPeriod in
+                selectedBucketID = nil
+                readingCache = Self.computeReadingPeriodCache(sessions: sessions, period: newPeriod)
+            }
+
+            dailyGoalCard(snap)
+            yearlyGoalCard
+            readingVsListeningCard(snap)
+            summaryQuadCard(snap)
+            periodChartCard
+            heatmapCard(snap)
+            leaderboardCard
+        } else {
+            ProgressView("正在汇总阅读统计…")
+                .frame(maxWidth: .infinity, minHeight: 220)
         }
     }
 
@@ -457,14 +666,14 @@ struct PureReadStatisticsView: View {
         .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
     }
 
-    private func quadMetric(title: String, value: String) -> some View {
+    private func quadMetric(title: String, value: String, valueColor: Color = ReadingTheme.ink) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(title)
                 .font(.caption)
                 .foregroundStyle(ReadingTheme.secondaryInk)
             Text(value)
                 .font(.title3.weight(.bold).monospacedDigit())
-                .foregroundStyle(ReadingTheme.ink)
+                .foregroundStyle(valueColor)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -518,15 +727,20 @@ struct PureReadStatisticsView: View {
                         .frame(maxWidth: .infinity)
                         .contentShape(Rectangle())
                         .onTapGesture {
-                            withAnimation(.easeInOut(duration: 0.12)) { selectedBucketID = bucket.id }
+                            withAnimation(.easeInOut(duration: 0.12)) {
+                                selectedBucketID = (selectedBucketID == bucket.id) ? nil : bucket.id
+                            }
                         }
                     }
                 }
                 .frame(height: 146, alignment: .bottom)
-                .gesture(
-                    DragGesture(minimumDistance: 6)
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 12)
                         .onChanged { val in
-                            guard !buckets.isEmpty else { return }
+                            guard !buckets.isEmpty,
+                                  abs(val.translation.width) > abs(val.translation.height) * 1.5 else {
+                                return
+                            }
                             let idx = min(buckets.count - 1, max(0, Int((val.location.x / max(1, geo.size.width)) * CGFloat(buckets.count))))
                             if selectedBucketID != buckets[idx].id {
                                 selectedBucketID = buckets[idx].id
@@ -659,10 +873,11 @@ struct PureReadStatisticsView: View {
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle(ReadingTheme.ink)
                                 .lineLimit(1)
-                            Spacer()
+                            Spacer(minLength: 8)
                             Text(formatDuration(entry.totalSeconds))
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(ReadingTheme.secondaryInk)
+                                .fixedSize(horizontal: true, vertical: false)
                         }
                         GeometryReader { geo in
                             ZStack(alignment: .leading) {
@@ -700,16 +915,6 @@ struct PureReadStatisticsView: View {
         }
     }
 
-    private func weekdayShortLabel(from key: String, isToday: Bool) -> String {
-        if isToday { return "今" }
-        let df = DateFormatter()
-        df.dateFormat = "yyyy-MM-dd"
-        guard let date = df.date(from: key) else { return "" }
-        let weekday = Calendar.current.component(.weekday, from: date)
-        let names = ["", "日", "一", "二", "三", "四", "五", "六"]
-        return names.indices.contains(weekday) ? names[weekday] : ""
-    }
-
     private func shortBarValue(_ seconds: Int) -> String {
         if seconds < 60 { return "\(seconds)s" }
         if seconds < 3600 { return "\(seconds / 60)m" }
@@ -729,6 +934,19 @@ struct PureReadStatisticsView: View {
         return "\(words) 字"
     }
 
+    private func formatTokens(_ n: Int) -> String {
+        if n >= 1_000_000 { return String(format: "%.2fM", Double(n) / 1_000_000.0) }
+        if n >= 1_000 { return String(format: "%.1fk", Double(n) / 1_000.0) }
+        return "\(n)"
+    }
+
+    private func formatYuan(_ value: Double) -> String {
+        if value > 0 && value < 0.01 {
+            return String(format: "¥%.3f", value)
+        }
+        return String(format: "¥%.2f", value)
+    }
+
     private func buildTextReport(_ snap: PureReadReadingStatsSnapshot) -> String {
         "【纯阅阅读统计（\(period.rawValue)）】\n今日阅读：\(formatDuration(snap.todaySeconds))\n周期累计：\(formatDuration(periodTotalSeconds))（听书 \(formatDuration(periodListeningSeconds))）\n连续阅读：\(snap.currentStreakDays) 天（最长 \(snap.longestStreakDays) 天）\n周期字数：\(formatWords(periodTotalWords))"
     }
@@ -741,6 +959,846 @@ struct PureReadStatisticsView: View {
             lines.append("\(df.string(from: s.startedAt)),\(cleanTitle),\(s.isListening ? "listen" : "read"),\(s.durationSeconds),\(s.wordsRead)")
         }
         return lines.joined(separator: "\n")
+    }
+
+    // MARK: - AI 账本仪表盘
+
+    private var aiPeriodDisplayTitle: String {
+        switch aiPeriod {
+        case .week: return "近 7 天"
+        case .month: return "近 30 天"
+        case .year: return "近 12 个月"
+        case .all: return "历史累计"
+        }
+    }
+
+    private var aiLedgerDashboardContent: AnyView {
+        guard let aiSnap = aiSnapshot else {
+            return AnyView(
+                ProgressView("正在汇总 AI 账本…")
+                    .frame(maxWidth: .infinity, minHeight: 220)
+            )
+        }
+        let showEmptyOnboarding = !hasAIAPIKey && aiSnap.totalRequests == 0 && allTimeAIRequestCount == 0
+
+        return AnyView(
+            VStack(alignment: .leading, spacing: 16) {
+                if !showEmptyOnboarding {
+                    Picker("统计周期", selection: $aiPeriod) {
+                        ForEach(PureReadAIAnalyticsPeriod.allCases) { p in
+                            Text(p.rawValue).tag(p)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .onChange(of: aiPeriod) { _ in
+                        selectedAIBucketID = nil
+                    }
+                }
+
+                if showEmptyOnboarding {
+                    aiBYOKOnboardingCard
+                    if showBudgetShortcut {
+                        aiBudgetShortcutRow
+                    }
+                } else if aiSnap.totalRequests == 0 {
+                    aiEmptyPeriodCard
+                    if showBudgetShortcut {
+                        aiBudgetShortcutRow
+                    }
+                } else {
+                    aiLedgerCardsPrimaryGroup(aiSnap)
+                    aiLedgerCardsSecondaryGroup(aiSnap)
+                }
+            }
+        )
+    }
+
+    private func aiLedgerCardsPrimaryGroup(_ aiSnap: PureReadAIAnalyticsSnapshot) -> AnyView {
+        AnyView(
+            VStack(alignment: .leading, spacing: 16) {
+                aiHeroTokenCard(aiSnap)
+                aiTokenTrendCard(aiSnap)
+                aiEfficiencyQuadCard(aiSnap)
+            }
+        )
+    }
+
+    private func aiLedgerCardsSecondaryGroup(_ aiSnap: PureReadAIAnalyticsSnapshot) -> AnyView {
+        AnyView(
+            VStack(alignment: .leading, spacing: 16) {
+                aiTopBooksCard(aiSnap)
+                aiFeatureBreakdownCard(aiSnap)
+                aiModelBreakdownCard(aiSnap)
+                if showBudgetShortcut {
+                    aiBudgetShortcutRow
+                }
+            }
+        )
+    }
+
+    private var aiBYOKOnboardingCard: AnyView {
+        AnyView(
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 12) {
+                Image(systemName: "sparkles")
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(ReadingTheme.accent)
+                    .frame(width: 42, height: 42)
+                    .background(ReadingTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(ReadingTheme.separator.opacity(0.55), lineWidth: 0.5)
+                    )
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("尚未配置 AI 服务")
+                        .font(.headline)
+                        .foregroundStyle(ReadingTheme.ink)
+                    Text("使用个人 API Key · 用量记录仅保存在本机")
+                        .font(.caption)
+                        .foregroundStyle(ReadingTheme.secondaryInk)
+                }
+            }
+
+            Text("纯阅不中转你的请求，直接使用你自己的模型服务与 API Key。所有伴读、轻解与章节分析的 Token 消耗、缓存命中与估算费用都会仅保存在本机，清晰可控。")
+                .font(.subheadline)
+                .foregroundStyle(ReadingTheme.secondaryInk)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if showBudgetShortcut {
+                NavigationLink {
+                    PureReadAISettingsAndUsageView()
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "key.fill")
+                            .font(.subheadline.weight(.semibold))
+                        Text("去配置 AI 服务")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .foregroundStyle(ReadingTheme.onAccent)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 13)
+                    .background(ReadingTheme.accentFill, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            } else {
+                Text("请返回上一页配置接口地址与 API Key 后即可开始记录。")
+                    .font(.caption)
+                    .foregroundStyle(ReadingTheme.secondaryInk)
+            }
+        }
+        .padding(20)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        )
+    }
+
+    private var aiEmptyPeriodCard: AnyView {
+        AnyView(
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 12) {
+                Image(systemName: "tray")
+                    .font(.title3.weight(.medium))
+                    .foregroundStyle(ReadingTheme.secondaryInk)
+                    .frame(width: 40, height: 40)
+                    .background(ReadingTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(ReadingTheme.separator.opacity(0.55), lineWidth: 0.5)
+                    )
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("当前周期暂无 AI 调用记录")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(ReadingTheme.ink)
+                    Text("周期：\(aiPeriodDisplayTitle)")
+                        .font(.caption)
+                        .foregroundStyle(ReadingTheme.secondaryInk)
+                }
+            }
+
+            Text("阅读时可随时唤起 AI 伴读或划词轻解，调用完成后将自动沉淀趋势图表、书籍算力消耗与缓存节省明细。")
+                .font(.footnote)
+                .foregroundStyle(ReadingTheme.secondaryInk)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if aiPeriod != .all && allTimeAIRequestCount > 0 {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        aiPeriod = .all
+                    }
+                } label: {
+                    Label("切换至「全部」查看历史记录", systemImage: "clock.arrow.circlepath")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(ReadingTheme.ink)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(ReadingTheme.surface, in: Capsule())
+                        .overlay {
+                            Capsule().strokeBorder(ReadingTheme.separator.opacity(0.6), lineWidth: 0.5)
+                        }
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(20)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        )
+    }
+
+    private func aiHeroTokenCard(_ snap: PureReadAIAnalyticsSnapshot) -> AnyView {
+        let total = max(1, snap.totalTokens)
+        let promptRatio = CGFloat(snap.totalPromptTokens) / CGFloat(total)
+        let promptPct = snap.totalTokens > 0 ? Int((Double(snap.totalPromptTokens) / Double(total) * 100.0).rounded()) : 0
+        let completionPct = snap.totalTokens > 0 ? max(0, 100 - promptPct) : 0
+        let cacheHitPct = Int((snap.cacheHitRate * 100.0).rounded())
+
+        return AnyView(VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 8) {
+                Text("\(aiPeriodDisplayTitle) AI 算力消耗")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.white.opacity(0.76))
+                Spacer()
+                if showBudgetShortcut {
+                    NavigationLink {
+                        PureReadAIUsageAndBudgetView(showStatisticsShortcut: false)
+                    } label: {
+                        HStack(spacing: 4) {
+                            if let cost = snap.estimatedCostYuan {
+                                Text("约 \(formatYuan(cost))")
+                            } else {
+                                Text("配置单价可估费")
+                            }
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 9, weight: .semibold))
+                        }
+                        .font(.caption.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(.white.opacity(snap.estimatedCostYuan != nil ? 0.96 : 0.88))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(.white.opacity(snap.estimatedCostYuan != nil ? 0.18 : 0.14), in: Capsule())
+                        .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .buttonStyle(.plain)
+                } else if let cost = snap.estimatedCostYuan {
+                    Text("约 \(formatYuan(cost))")
+                        .font(.caption.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(.white.opacity(0.96))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(.white.opacity(0.18), in: Capsule())
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+            }
+
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(formatTokens(snap.totalTokens))
+                    .font(.system(size: 38, weight: .bold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(.white)
+                Text("token")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.white.opacity(0.72))
+                Spacer()
+            }
+
+            if snap.totalCachedTokens > 0 {
+                let cacheText: String = {
+                    if let savings = snap.estimatedCacheSavingsYuan, savings > 0 {
+                        return "缓存命中 \(cacheHitPct)% · 约省 \(formatYuan(savings))"
+                    }
+                    return "缓存命中 \(cacheHitPct)% · \(formatTokens(snap.totalCachedTokens)) token"
+                }()
+
+                Label(cacheText, systemImage: "bolt.fill")
+                    .font(.caption.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(.white.opacity(0.16), in: Capsule())
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 10) {
+                    HStack(spacing: 4) {
+                        Circle().fill(Color.white.opacity(0.92)).frame(width: 6, height: 6)
+                        Text("输入 \(formatTokens(snap.totalPromptTokens))")
+                    }
+                    HStack(spacing: 4) {
+                        Circle().fill(ReadingTheme.coral).frame(width: 6, height: 6)
+                        Text("输出 \(formatTokens(snap.totalCompletionTokens))")
+                    }
+                    Spacer()
+                    if snap.totalTokens > 0 {
+                        Text("\(promptPct)% / \(completionPct)%")
+                            .foregroundStyle(.white.opacity(0.68))
+                    }
+                }
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.white.opacity(0.84))
+
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Color.white.opacity(0.18))
+                        if snap.totalTokens > 0 {
+                            HStack(spacing: 2) {
+                                if snap.totalPromptTokens > 0 {
+                                    let rawW = geo.size.width * promptRatio
+                                    let clampedW = snap.totalCompletionTokens > 0
+                                        ? min(max(4, rawW), max(4, geo.size.width - 6))
+                                        : geo.size.width
+                                    Capsule()
+                                        .fill(Color.white.opacity(0.92))
+                                        .frame(width: clampedW)
+                                }
+                                if snap.totalCompletionTokens > 0 {
+                                    Capsule()
+                                        .fill(ReadingTheme.coral)
+                                }
+                            }
+                        }
+                    }
+                }
+                .frame(height: 6)
+            }
+
+            Rectangle()
+                .fill(Color.white.opacity(0.12))
+                .frame(height: 0.5)
+
+            HStack(spacing: 8) {
+                Text("今日 \(formatTokens(snap.todayTokens))")
+                Text("·")
+                Text("本月 \(formatTokens(snap.monthTokens))")
+                Spacer()
+                Text("\(snap.totalRequests) 次调用")
+            }
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(.white.opacity(0.74))
+        }
+        .padding(22)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(ReadingTheme.emphasisSurface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.5)
+        })
+    }
+
+    private func aiTokenTrendCard(_ snap: PureReadAIAnalyticsSnapshot) -> AnyView {
+        let displayBuckets: [PureReadAITokenBucket] = snap.buckets.count > 30
+            ? Array(snap.buckets.suffix(30))
+            : snap.buckets
+        let maxTokens = displayBuckets.map(\.totalTokens).max() ?? 0
+        let activeBucket: PureReadAITokenBucket? = {
+            if let sel = selectedAIBucketID, let found = displayBuckets.first(where: { $0.id == sel }) {
+                return found
+            }
+            return displayBuckets.first(where: \.isHighlight)
+                ?? displayBuckets.max(by: { $0.totalTokens < $1.totalTokens })
+                ?? displayBuckets.last
+        }()
+        let isDense = displayBuckets.count > 12
+        let barSpacing: CGFloat = displayBuckets.count > 18 ? 2 : (displayBuckets.count > 9 ? 4 : 10)
+        let barCorner: CGFloat = displayBuckets.count > 18 ? 3 : 5
+        let chartTitle: String = {
+            switch aiPeriod {
+            case .week: return "近 7 天 Token 趋势"
+            case .month: return "近 30 天 Token 趋势"
+            case .year: return "近 12 个月 Token 趋势"
+            case .all: return "历史月度 Token 趋势"
+            }
+        }()
+
+        return AnyView(VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text(chartTitle)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(ReadingTheme.ink)
+                Spacer()
+                HStack(spacing: 10) {
+                    HStack(spacing: 4) {
+                        Circle().fill(ReadingTheme.accent).frame(width: 7, height: 7)
+                        Text("输入")
+                    }
+                    HStack(spacing: 4) {
+                        Circle().fill(ReadingTheme.coral).frame(width: 7, height: 7)
+                        Text("输出")
+                    }
+                }
+                .font(.caption2)
+                .foregroundStyle(ReadingTheme.secondaryInk)
+            }
+
+            if let picked = activeBucket {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text(formatAIBucketTitle(picked.label))
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(ReadingTheme.ink)
+                        Text("· \(picked.requests) 次请求")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(ReadingTheme.secondaryInk)
+                        Spacer()
+                        Text("\(formatTokens(picked.totalTokens)) token")
+                            .font(.caption.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(ReadingTheme.ink)
+                    }
+                    HStack(spacing: 10) {
+                        Text("输入 \(formatTokens(picked.promptTokens))")
+                        Text("输出 \(formatTokens(picked.completionTokens))")
+                        if picked.cachedTokens > 0 {
+                            Text("缓存 \(formatTokens(picked.cachedTokens))")
+                        }
+                    }
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(ReadingTheme.secondaryInk)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(ReadingTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(ReadingTheme.separator.opacity(0.55), lineWidth: 0.5)
+                )
+            }
+
+            if displayBuckets.isEmpty {
+                Text("当前周期暂无时间趋势数据。")
+                    .font(.footnote)
+                    .foregroundStyle(ReadingTheme.secondaryInk)
+            } else {
+                VStack(spacing: 6) {
+                    GeometryReader { geo in
+                        HStack(alignment: .bottom, spacing: barSpacing) {
+                            ForEach(displayBuckets) { bucket in
+                                let isSelected = activeBucket?.id == bucket.id
+                                let barHeight: CGFloat = {
+                                    guard maxTokens > 0, bucket.totalTokens > 0 else { return 6 }
+                                    return max(10, (CGFloat(bucket.totalTokens) / CGFloat(maxTokens)) * 108)
+                                }()
+                                let completionHeight: CGFloat = {
+                                    guard bucket.totalTokens > 0, bucket.completionTokens > 0 else { return 0 }
+                                    let raw = barHeight * (CGFloat(bucket.completionTokens) / CGFloat(bucket.totalTokens))
+                                    if bucket.promptTokens > 0 {
+                                        return min(max(2, raw), max(2, barHeight - 2))
+                                    }
+                                    return barHeight
+                                }()
+
+                                VStack(spacing: 6) {
+                                    if !isDense {
+                                        Text(bucket.totalTokens > 0 ? formatTokens(bucket.totalTokens) : "")
+                                            .font(.system(size: displayBuckets.count > 8 ? 8 : 10, weight: .medium).monospacedDigit())
+                                            .foregroundStyle(isSelected ? ReadingTheme.ink : ReadingTheme.secondaryInk)
+                                            .lineLimit(1)
+                                            .minimumScaleFactor(0.7)
+                                            .frame(height: 14)
+                                    }
+
+                                    if maxTokens > 0 && bucket.totalTokens > 0 {
+                                        VStack(spacing: 0) {
+                                            if completionHeight > 0 {
+                                                Rectangle()
+                                                    .fill(ReadingTheme.coral.opacity(isSelected ? 1.0 : 0.62))
+                                                    .frame(height: completionHeight)
+                                            }
+                                            if bucket.promptTokens > 0 {
+                                                Rectangle()
+                                                    .fill(ReadingTheme.accent.opacity(isSelected ? 1.0 : 0.45))
+                                                    .frame(maxHeight: .infinity)
+                                            }
+                                        }
+                                        .frame(height: barHeight)
+                                        .clipShape(RoundedRectangle(cornerRadius: barCorner, style: .continuous))
+                                    } else {
+                                        RoundedRectangle(cornerRadius: barCorner, style: .continuous)
+                                            .fill(
+                                                isSelected
+                                                    ? ReadingTheme.secondaryInk.opacity(0.45)
+                                                    : ReadingTheme.separator.opacity(0.65)
+                                            )
+                                            .frame(height: 6)
+                                    }
+
+                                    if !isDense {
+                                        Text(shortAIBucketAxisLabel(bucket.label))
+                                            .font(.system(size: displayBuckets.count > 8 ? 9 : 11, weight: isSelected ? .semibold : .regular))
+                                            .foregroundStyle(isSelected ? ReadingTheme.ink : ReadingTheme.secondaryInk)
+                                            .lineLimit(1)
+                                            .minimumScaleFactor(0.75)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity)
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    withAnimation(.easeInOut(duration: 0.12)) {
+                                        selectedAIBucketID = (selectedAIBucketID == bucket.id) ? nil : bucket.id
+                                    }
+                                }
+                            }
+                        }
+                        .frame(height: isDense ? 114 : 148, alignment: .bottom)
+                        .simultaneousGesture(
+                            DragGesture(minimumDistance: 12)
+                                .onChanged { val in
+                                    guard !displayBuckets.isEmpty,
+                                          abs(val.translation.width) > abs(val.translation.height) * 1.5 else {
+                                        return
+                                    }
+                                    let width = max(1, geo.size.width)
+                                    let idx = min(displayBuckets.count - 1, max(0, Int((val.location.x / width) * CGFloat(displayBuckets.count))))
+                                    let targetID = displayBuckets[idx].id
+                                    if selectedAIBucketID != targetID {
+                                        selectedAIBucketID = targetID
+                                    }
+                                }
+                        )
+                    }
+                    .frame(height: isDense ? 114 : 148)
+
+                    if isDense {
+                        let ticks = denseAxisTickLabels(from: displayBuckets)
+                        HStack {
+                            ForEach(Array(ticks.enumerated()), id: \.offset) { idx, label in
+                                Text(label)
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(ReadingTheme.secondaryInk)
+                                    .lineLimit(1)
+                                if idx < ticks.count - 1 {
+                                    Spacer(minLength: 0)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .padding(18)
+        .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 18, style: .continuous)))
+    }
+
+    private func aiEfficiencyQuadCard(_ snap: PureReadAIAnalyticsSnapshot) -> AnyView {
+        let successColor: Color = {
+            guard snap.totalRequests > 0 else { return ReadingTheme.ink }
+            if snap.successRate >= 0.95 { return ReadingTheme.statusHealthy }
+            if snap.successRate >= 0.80 { return ReadingTheme.statusWarning }
+            return ReadingTheme.statusDanger
+        }()
+        let cacheColor: Color = snap.cacheHitRate > 0 ? ReadingTheme.statusHealthy : ReadingTheme.ink
+
+        return AnyView(VStack(spacing: 14) {
+            HStack(spacing: 0) {
+                quadMetric(title: "调用次数", value: "\(snap.totalRequests) 次")
+                quadMetric(title: "成功率", value: String(format: "%.1f%%", snap.successRate * 100.0), valueColor: successColor)
+            }
+            Rectangle().fill(ReadingTheme.separator.opacity(0.8)).frame(height: 0.5)
+            HStack(spacing: 0) {
+                quadMetric(title: "平均耗时", value: "\(snap.averageLatencyMs) ms")
+                quadMetric(title: "缓存命中", value: String(format: "%.1f%%", snap.cacheHitRate * 100.0), valueColor: cacheColor)
+            }
+        }
+        .padding(18)
+        .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 18, style: .continuous)))
+    }
+
+    private func aiTopBooksCard(_ snap: PureReadAIAnalyticsSnapshot) -> AnyView {
+        let rows = buildAIBookLeaderboardRows(snap)
+        let topTokens = max(1, rows.map(\.totalTokens).max() ?? 1)
+        let topRequests = max(1, rows.map(\.requests).max() ?? 1)
+
+        return AnyView(VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("各书 AI 用量排行（\(aiPeriodDisplayTitle)）")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(ReadingTheme.ink)
+                Spacer()
+                Text("共 \(rows.count) 项")
+                    .font(.caption)
+                    .foregroundStyle(ReadingTheme.secondaryInk)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+
+            if rows.isEmpty {
+                Text("当前周期暂无书籍维度 AI 消耗记录。")
+                    .font(.footnote)
+                    .foregroundStyle(ReadingTheme.secondaryInk)
+            } else {
+                ForEach(Array(rows.enumerated()), id: \.element.id) { idx, row in
+                    let ratio: CGFloat = row.totalTokens > 0
+                        ? CGFloat(row.totalTokens) / CGFloat(topTokens)
+                        : CGFloat(row.requests) / CGFloat(topRequests)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            Text("\(idx + 1)")
+                                .font(.caption.weight(.bold).monospacedDigit())
+                                .foregroundStyle(idx == 0 ? ReadingTheme.ink : ReadingTheme.secondaryInk)
+                                .frame(width: 20, alignment: .leading)
+                            Text(row.title)
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(row.isUnattributed ? ReadingTheme.secondaryInk : ReadingTheme.ink)
+                                .lineLimit(1)
+                            Spacer(minLength: 8)
+                            Text("\(row.requests) 次 · \(formatTokens(row.totalTokens))")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(ReadingTheme.secondaryInk)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                Capsule().fill(ReadingTheme.separator.opacity(0.65))
+                                Capsule()
+                                    .fill(row.isUnattributed ? ReadingTheme.secondaryInk.opacity(0.5) : ReadingTheme.accent)
+                                    .frame(width: max(8, geo.size.width * min(1, max(0, ratio))))
+                            }
+                        }
+                        .frame(height: 5)
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(18)
+        .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 18, style: .continuous)))
+    }
+
+    private func aiFeatureBreakdownCard(_ snap: PureReadAIAnalyticsSnapshot) -> AnyView {
+        let items = snap.byFeature
+        let maxTok = max(1, items.map(\.totalTokens).max() ?? 1)
+        let maxReq = max(1, items.map(\.requests).max() ?? 1)
+
+        return AnyView(VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("按功能维度")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(ReadingTheme.ink)
+                Spacer()
+                Text("共 \(items.count) 项")
+                    .font(.caption)
+                    .foregroundStyle(ReadingTheme.secondaryInk)
+            }
+
+            if items.isEmpty {
+                Text("暂无功能分类记录。")
+                    .font(.footnote)
+                    .foregroundStyle(ReadingTheme.secondaryInk)
+            } else {
+                ForEach(items) { item in
+                    let ratio: CGFloat = item.totalTokens > 0
+                        ? CGFloat(item.totalTokens) / CGFloat(maxTok)
+                        : CGFloat(item.requests) / CGFloat(maxReq)
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            Text(item.taskKind.isEmpty ? "通用对话" : item.taskKind)
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(ReadingTheme.ink)
+                                .lineLimit(1)
+                            Spacer(minLength: 8)
+                            Text("\(item.requests) 次 · \(formatTokens(item.totalTokens)) · \(item.averageLatencyMs) ms")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(ReadingTheme.secondaryInk)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                Capsule().fill(ReadingTheme.separator.opacity(0.65))
+                                Capsule()
+                                    .fill(ReadingTheme.accent)
+                                    .frame(width: max(8, geo.size.width * min(1, max(0, ratio))))
+                            }
+                        }
+                        .frame(height: 5)
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(18)
+        .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 18, style: .continuous)))
+    }
+
+    private func aiModelBreakdownCard(_ snap: PureReadAIAnalyticsSnapshot) -> AnyView {
+        let items = snap.byModel
+        let maxTok = max(1, items.map(\.totalTokens).max() ?? 1)
+        let maxReq = max(1, items.map(\.requests).max() ?? 1)
+
+        return AnyView(VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("按模型维度")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(ReadingTheme.ink)
+                Spacer()
+                Text("共 \(items.count) 个")
+                    .font(.caption)
+                    .foregroundStyle(ReadingTheme.secondaryInk)
+            }
+
+            if items.isEmpty {
+                Text("暂无模型分布记录。")
+                    .font(.footnote)
+                    .foregroundStyle(ReadingTheme.secondaryInk)
+            } else {
+                ForEach(items) { item in
+                    let ratio: CGFloat = item.totalTokens > 0
+                        ? CGFloat(item.totalTokens) / CGFloat(maxTok)
+                        : CGFloat(item.requests) / CGFloat(maxReq)
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            Text(item.model.isEmpty ? "默认模型" : item.model)
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(ReadingTheme.ink)
+                                .lineLimit(1)
+                            Spacer(minLength: 8)
+                            Text("\(item.requests) 次 · \(formatTokens(item.totalTokens)) · \(item.averageLatencyMs) ms")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(ReadingTheme.secondaryInk)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                Capsule().fill(ReadingTheme.separator.opacity(0.65))
+                                Capsule()
+                                    .fill(ReadingTheme.coral)
+                                    .frame(width: max(8, geo.size.width * min(1, max(0, ratio))))
+                            }
+                        }
+                        .frame(height: 5)
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(18)
+        .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 18, style: .continuous)))
+    }
+
+    private var aiBudgetShortcutRow: AnyView {
+        let trimmedInputPrice = inputPricePerM.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedOutputPrice = outputPricePerM.trimmingCharacters(in: .whitespacesAndNewlines)
+        return AnyView(NavigationLink {
+            PureReadAIUsageAndBudgetView(showStatisticsShortcut: false)
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "gauge.medium")
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(ReadingTheme.accent)
+                    .frame(width: 28, height: 28)
+                    .background(ReadingTheme.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(ReadingTheme.separator.opacity(0.55), lineWidth: 0.5)
+                    )
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("设置用量上限与参考单价")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(ReadingTheme.ink)
+                    if parsedInputPricePerM > 0 || parsedOutputPricePerM > 0 {
+                        Text("当前参考单价 ¥\(parsedInputPricePerM > 0 ? trimmedInputPrice : "0") / ¥\(parsedOutputPricePerM > 0 ? trimmedOutputPrice : "0")（每百万 token）")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(ReadingTheme.secondaryInk)
+                            .lineLimit(1)
+                    } else {
+                        Text("配置日/月预算上限、后台暂停比例与估费单价")
+                            .font(.caption)
+                            .foregroundStyle(ReadingTheme.secondaryInk)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 8)
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(ReadingTheme.secondaryInk.opacity(0.65))
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        }
+        .buttonStyle(.plain))
+    }
+
+    private func buildAIBookLeaderboardRows(_ snap: PureReadAIAnalyticsSnapshot) -> [AIBookLeaderboardRow] {
+        var rows: [AIBookLeaderboardRow] = snap.topBooks.map { entry in
+            let trimmed = entry.bookTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            let isUnknown = trimmed.isEmpty || trimmed == "未知书籍"
+            return AIBookLeaderboardRow(
+                id: entry.id,
+                title: isUnknown ? "通用 / 连通测试" : trimmed,
+                requests: entry.requests,
+                totalTokens: entry.totalTokens,
+                isUnattributed: isUnknown
+            )
+        }
+
+        if snap.topBooks.count < 20 {
+            let attributedRequests = snap.topBooks.reduce(0) { $0 + $1.requests }
+            let attributedTokens = snap.topBooks.reduce(0) { $0 + $1.totalTokens }
+            let unattributedRequests = max(0, snap.totalRequests - attributedRequests)
+            let unattributedTokens = max(0, snap.totalTokens - attributedTokens)
+            if unattributedRequests > 0 || unattributedTokens > 0 {
+                if let existingIdx = rows.firstIndex(where: \.isUnattributed) {
+                    let prev = rows[existingIdx]
+                    rows[existingIdx] = AIBookLeaderboardRow(
+                        id: prev.id,
+                        title: "通用 / 连通测试",
+                        requests: prev.requests + unattributedRequests,
+                        totalTokens: prev.totalTokens + unattributedTokens,
+                        isUnattributed: true
+                    )
+                } else {
+                    rows.append(
+                        AIBookLeaderboardRow(
+                            id: "__unattributed__",
+                            title: "通用 / 连通测试",
+                            requests: unattributedRequests,
+                            totalTokens: unattributedTokens,
+                            isUnattributed: true
+                        )
+                    )
+                }
+            }
+        }
+
+        rows.sort {
+            if $0.totalTokens != $1.totalTokens { return $0.totalTokens > $1.totalTokens }
+            return $0.requests > $1.requests
+        }
+        return Array(rows.prefix(10))
+    }
+
+    private func formatAIBucketTitle(_ label: String) -> String {
+        if label.count == 7, label.contains("-") {
+            let parts = label.split(separator: "-")
+            if parts.count == 2, let m = Int(parts[1]) {
+                return "\(parts[0])年\(m)月"
+            }
+        }
+        return label
+    }
+
+    private func shortAIBucketAxisLabel(_ label: String) -> String {
+        if label.count == 7, label.contains("-") {
+            let parts = label.split(separator: "-")
+            if parts.count == 2, let m = Int(parts[1]) {
+                return "\(m)月"
+            }
+        }
+        return label
+    }
+
+    private func denseAxisTickLabels(from buckets: [PureReadAITokenBucket]) -> [String] {
+        guard !buckets.isEmpty else { return [] }
+        let last = buckets.count - 1
+        let indices = [0, last / 4, last / 2, (last * 3) / 4, last]
+        var seen = Set<Int>()
+        return indices.compactMap { idx in
+            guard idx >= 0, idx <= last, seen.insert(idx).inserted else { return nil }
+            return shortAIBucketAxisLabel(buckets[idx].label)
+        }
     }
 }
 

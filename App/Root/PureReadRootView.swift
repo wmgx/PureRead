@@ -1,5 +1,8 @@
 import PureReadModels
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
 enum PureReadTab: String, CaseIterable, Identifiable, Hashable {
     case bookshelf
@@ -52,6 +55,7 @@ struct PureReadRootView: View {
     @State private var didApplyLaunchTab = false
     @State private var didCheckRestoreLastReading = false
     @State private var restoredReadingBook: PureReadBook? = nil
+    @State private var lastBookshelfExitSwipeAt: Date = .distantPast
 
     var body: some View {
         ZStack(alignment: .bottom) {
@@ -128,21 +132,51 @@ struct PureReadRootView: View {
         }
     }
 
+    private func returnToBookshelfFromRootEdgeBack() {
+        lastBookshelfExitSwipeAt = .distantPast
+        #if canImport(UIKit)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.6)
+        #endif
+        withAnimation(.easeInOut(duration: 0.22)) {
+            selectedTab = .bookshelf
+            sidebarSelection = .bookshelf
+        }
+    }
+
+    private func handleBookshelfRootEdgeBack() {
+        let now = Date()
+        if now.timeIntervalSince(lastBookshelfExitSwipeAt) <= 2.2 {
+            lastBookshelfExitSwipeAt = .distantPast
+            #if canImport(UIKit)
+            UIControl().sendAction(NSSelectorFromString("suspend"), to: UIApplication.shared, for: nil)
+            #endif
+        } else {
+            lastBookshelfExitSwipeAt = now
+            #if canImport(UIKit)
+            UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.55)
+            #endif
+            Toast.show("再滑一次退出纯阅", kind: .information)
+        }
+    }
+
     private var iPhoneTabShell: some View {
         TabView(selection: $selectedTab) {
             PureReadBookshelfView()
+                .environment(\.pureReadRootEdgeBack, { handleBookshelfRootEdgeBack() })
                 .tabItem {
                     Label(PureReadTab.bookshelf.title, systemImage: PureReadTab.bookshelf.icon)
                 }
                 .tag(PureReadTab.bookshelf)
 
             PureReadSearchView()
+                .environment(\.pureReadRootEdgeBack, { returnToBookshelfFromRootEdgeBack() })
                 .tabItem {
                     Label(PureReadTab.search.title, systemImage: PureReadTab.search.icon)
                 }
                 .tag(PureReadTab.search)
 
             PureReadSettingsView()
+                .environment(\.pureReadRootEdgeBack, { returnToBookshelfFromRootEdgeBack() })
                 .tabItem {
                     Label(PureReadTab.settings.title, systemImage: PureReadTab.settings.icon)
                 }
@@ -174,14 +208,18 @@ struct PureReadRootView: View {
                 switch sidebarSelection ?? .bookshelf {
                 case .bookshelf:
                     PureReadBookshelfView()
+                        .environment(\.pureReadRootEdgeBack, { handleBookshelfRootEdgeBack() })
                 case .search:
                     PureReadSearchView()
+                        .environment(\.pureReadRootEdgeBack, { returnToBookshelfFromRootEdgeBack() })
                 case .statistics:
-                    ReadingNavigationStack {
+                    ReadingNavigationStack(onRootEdgeBack: { returnToBookshelfFromRootEdgeBack() }) {
                         PureReadStatisticsView()
                     }
+                    .environment(\.pureReadRootEdgeBack, { returnToBookshelfFromRootEdgeBack() })
                 case .settings:
                     PureReadSettingsView()
+                        .environment(\.pureReadRootEdgeBack, { returnToBookshelfFromRootEdgeBack() })
                 }
             }
         } else {

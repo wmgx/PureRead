@@ -37,6 +37,11 @@ enum ReadingTheme {
     static let ink = Color.primary
     static let secondaryInk = Color.secondary
     static let tertiaryInk = Color(uiColor: .tertiaryLabel)
+    /// 低饱和纸墨语义状态色（深色/OLED/羊皮纸均柔和不刺眼）
+    static let statusHealthy = adaptive(0x2D7A4F, dark: 0x67B884, oledDark: 0x72C48F)
+    static let statusWarning = adaptive(0xB3681D, dark: 0xDCA05A, oledDark: 0xE5AA64)
+    static let statusDanger = adaptive(0xB53D3D, dark: 0xDF7171, oledDark: 0xE87C7C)
+    static let statusMutedInfo = adaptive(0x5A5594, dark: 0x9C96D6, oledDark: 0xA8A2E2)
     #else
     static let accent = Color(red: 0.09, green: 0.09, blue: 0.09)
     static let accentFill = Color(red: 0.09, green: 0.09, blue: 0.09)
@@ -56,6 +61,10 @@ enum ReadingTheme {
     static let ink = Color.primary
     static let secondaryInk = Color.secondary
     static let tertiaryInk = Color.secondary.opacity(0.7)
+    static let statusHealthy = Color(red: 0.18, green: 0.48, blue: 0.31)
+    static let statusWarning = Color(red: 0.70, green: 0.41, blue: 0.11)
+    static let statusDanger = Color(red: 0.71, green: 0.24, blue: 0.24)
+    static let statusMutedInfo = Color(red: 0.35, green: 0.33, blue: 0.58)
     #endif
     static let onAccent = Color.white
 
@@ -211,24 +220,45 @@ struct PureReadSettingsRow: View {
     }
 }
 
+private struct PureReadRootEdgeBackKey: EnvironmentKey {
+    static let defaultValue: (@MainActor () -> Void)? = nil
+}
+
+extension EnvironmentValues {
+    var pureReadRootEdgeBack: (@MainActor () -> Void)? {
+        get { self[PureReadRootEdgeBackKey.self] }
+        set { self[PureReadRootEdgeBackKey.self] = newValue }
+    }
+}
+
 /// 兼容 iOS 15+ 的导航栈容器，并内置边缘右滑返回保护（即使根页隐藏导航栏也保持系统侧滑返回生效）。
 struct ReadingNavigationStack<Content: View>: View {
+    @Environment(\.pureReadRootEdgeBack) private var envRootEdgeBack
+    private let onRootEdgeBack: (@MainActor () -> Void)?
     private let content: () -> Content
 
-    init(@ViewBuilder content: @escaping () -> Content) {
+    init(
+        onRootEdgeBack: (@MainActor () -> Void)? = nil,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.onRootEdgeBack = onRootEdgeBack
         self.content = content
+    }
+
+    private var resolvedRootEdgeBack: (@MainActor () -> Void)? {
+        onRootEdgeBack ?? envRootEdgeBack
     }
 
     var body: some View {
         if #available(iOS 16.0, *) {
             NavigationStack {
                 content()
-                    .background(PureReadInteractivePopEnabler())
+                    .background(PureReadInteractivePopEnabler(onRootEdgeBack: resolvedRootEdgeBack))
             }
         } else {
             NavigationView {
                 content()
-                    .background(PureReadInteractivePopEnabler())
+                    .background(PureReadInteractivePopEnabler(onRootEdgeBack: resolvedRootEdgeBack))
             }
             .navigationViewStyle(.stack)
         }
@@ -358,6 +388,8 @@ final class PureReadEdgeBackBubbleView: UIView {
 }
 
 private struct PureReadInteractivePopEnabler: UIViewControllerRepresentable {
+    var onRootEdgeBack: (@MainActor () -> Void)? = nil
+
     final class HostViewController: UIViewController {
         var onAttach: ((UINavigationController) -> Void)?
 
@@ -403,11 +435,12 @@ private struct PureReadInteractivePopEnabler: UIViewControllerRepresentable {
         weak var navController: UINavigationController?
         weak var edgePanGesture: UIPanGestureRecognizer?
         weak var bubbleView: PureReadEdgeBackBubbleView?
+        var onRootEdgeBack: (@MainActor () -> Void)?
         private var activeIsRightEdge = false
         private var wasArmed = false
         private let haptic = UIImpactFeedbackGenerator(style: .light)
         private let triggerThreshold: CGFloat = 58
-        private let edgeZoneWidth: CGFloat = 28
+        private let edgeZoneWidth: CGFloat = 18
 
         @MainActor
         func attach(to nav: UINavigationController) {
@@ -442,7 +475,7 @@ private struct PureReadInteractivePopEnabler: UIViewControllerRepresentable {
         }
 
         private func canGoBack(in nav: UINavigationController) -> Bool {
-            nav.viewControllers.count > 1 || nav.presentingViewController != nil
+            nav.viewControllers.count > 1 || nav.presentingViewController != nil || onRootEdgeBack != nil
         }
 
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
@@ -455,14 +488,15 @@ private struct PureReadInteractivePopEnabler: UIViewControllerRepresentable {
             if let pan = gestureRecognizer as? UIPanGestureRecognizer, pan === edgePanGesture {
                 guard dampedEnabled && !suppressed else { return false }
                 let loc = pan.location(in: hostView)
+                let startX = loc.x - pan.translation(in: hostView).x
                 let vel = pan.velocity(in: hostView)
                 guard abs(vel.x) > abs(vel.y) * 1.15 else { return false }
-                if loc.x <= edgeZoneWidth && vel.x > 0 {
+                if startX <= edgeZoneWidth && vel.x > 0 {
                     activeIsRightEdge = false
                     return true
                 }
                 if PureReadEdgeBackSettings.allowBothSides
-                    && loc.x >= hostView.bounds.width - edgeZoneWidth
+                    && startX >= hostView.bounds.width - edgeZoneWidth
                     && vel.x < 0 {
                     activeIsRightEdge = true
                     return true
@@ -486,9 +520,11 @@ private struct PureReadInteractivePopEnabler: UIViewControllerRepresentable {
                   otherGestureRecognizer !== pan else {
                 return false
             }
+            guard pan.numberOfTouches > 0 else { return false }
             let loc = pan.location(in: hostView)
-            let onLeft = loc.x <= edgeZoneWidth
-            let onRight = PureReadEdgeBackSettings.allowBothSides && loc.x >= hostView.bounds.width - edgeZoneWidth
+            let startX = loc.x - pan.translation(in: hostView).x
+            let onLeft = startX <= edgeZoneWidth
+            let onRight = PureReadEdgeBackSettings.allowBothSides && startX >= hostView.bounds.width - edgeZoneWidth
             return onLeft || onRight
         }
 
@@ -530,6 +566,8 @@ private struct PureReadInteractivePopEnabler: UIViewControllerRepresentable {
                         nav.popViewController(animated: true)
                     } else if nav.presentingViewController != nil {
                         nav.dismiss(animated: true)
+                    } else {
+                        onRootEdgeBack?()
                     }
                 }
             case .cancelled, .failed:
@@ -541,9 +579,14 @@ private struct PureReadInteractivePopEnabler: UIViewControllerRepresentable {
         }
     }
 
-    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeCoordinator() -> Coordinator {
+        let coordinator = Coordinator()
+        coordinator.onRootEdgeBack = onRootEdgeBack
+        return coordinator
+    }
 
     func makeUIViewController(context: Context) -> HostViewController {
+        context.coordinator.onRootEdgeBack = onRootEdgeBack
         let vc = HostViewController()
         vc.onAttach = { [coord = context.coordinator] nav in
             coord.attach(to: nav)
@@ -552,6 +595,7 @@ private struct PureReadInteractivePopEnabler: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ uiViewController: HostViewController, context: Context) {
+        context.coordinator.onRootEdgeBack = onRootEdgeBack
         uiViewController.onAttach = { [coord = context.coordinator] nav in
             coord.attach(to: nav)
         }
@@ -579,7 +623,7 @@ struct PureReadDampedEdgeBackOverlay: UIViewRepresentable {
         private var wasArmed = false
         private let haptic = UIImpactFeedbackGenerator(style: .light)
         private let triggerThreshold: CGFloat = 62
-        private let edgeZoneWidth: CGFloat = 28
+        private let edgeZoneWidth: CGFloat = 18
 
         init(onTriggerBack: @escaping () -> Void) {
             self.onTriggerBack = onTriggerBack
@@ -592,14 +636,15 @@ struct PureReadDampedEdgeBackOverlay: UIViewRepresentable {
                 return false
             }
             let loc = pan.location(in: host)
+            let startX = loc.x - pan.translation(in: host).x
             let vel = pan.velocity(in: host)
             guard abs(vel.x) > abs(vel.y) * 1.15 else { return false }
-            if loc.x <= edgeZoneWidth && vel.x > 0 {
+            if startX <= edgeZoneWidth && vel.x > 0 {
                 activeIsRightEdge = false
                 return true
             }
             if allowRightEdge && PureReadEdgeBackSettings.allowBothSides
-                && loc.x >= host.bounds.width - edgeZoneWidth
+                && startX >= host.bounds.width - edgeZoneWidth
                 && vel.x < 0 {
                 activeIsRightEdge = true
                 return true
@@ -651,7 +696,7 @@ struct PureReadDampedEdgeBackOverlay: UIViewRepresentable {
         var allowRightEdge: Bool = true
         override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
             guard isOverlayEnabled && PureReadEdgeBackSettings.isEnabled else { return nil }
-            let edgeWidth: CGFloat = 28
+            let edgeWidth: CGFloat = 16
             if point.x <= edgeWidth { return self }
             if allowRightEdge && PureReadEdgeBackSettings.allowBothSides && point.x >= bounds.width - edgeWidth {
                 return self
@@ -673,6 +718,7 @@ struct PureReadDampedEdgeBackOverlay: UIViewRepresentable {
 
         let pan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePan(_:)))
         pan.maximumNumberOfTouches = 1
+        pan.cancelsTouchesInView = false
         pan.delegate = context.coordinator
         view.addGestureRecognizer(pan)
         context.coordinator.edgePanGesture = pan
@@ -690,6 +736,7 @@ struct PureReadDampedEdgeBackOverlay: UIViewRepresentable {
 }
 #else
 private struct PureReadInteractivePopEnabler: View {
+    var onRootEdgeBack: (@MainActor () -> Void)? = nil
     var body: some View { EmptyView() }
 }
 #endif

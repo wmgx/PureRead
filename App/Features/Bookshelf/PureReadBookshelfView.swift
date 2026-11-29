@@ -35,6 +35,7 @@ struct PureReadBookshelfView: View {
 
     @EnvironmentObject private var container: PureReadAppContainer
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.pureReadRootEdgeBack) private var parentRootEdgeBack
     @AppStorage("pureread.bookshelfGrid") private var isGrid = true
     @AppStorage("pureread.bookshelfLayout") private var layoutRaw = LayoutStyle.grid3.rawValue
     @AppStorage("pureread.bookshelfSort") private var sortModeRaw = SortMode.recentRead.rawValue
@@ -126,154 +127,119 @@ struct PureReadBookshelfView: View {
         return filter == .all ? "全部书籍" : "\(filter.rawValue)书籍"
     }
 
+    private func handleBookshelfEdgeBack() {
+        if isSelecting {
+            isSelecting = false
+            selectedURLs.removeAll()
+        } else if showSearchBar {
+            withAnimation(.easeInOut(duration: 0.18)) {
+                showSearchBar = false
+                query = ""
+                shelfSearchFocused = false
+            }
+        } else {
+            parentRootEdgeBack?()
+        }
+    }
+
     var body: some View {
-        ReadingNavigationStack {
+        ReadingNavigationStack(onRootEdgeBack: { handleBookshelfEdgeBack() }) {
+            attachBookshelfSecondarySheetsAndNavigation(
+                to: attachBookshelfPrimarySheets(
+                    to: attachBookshelfDialogs(
+                        to: bookshelfMainContent
+                    )
+                )
+            )
+        }
+    }
+
+    private var bookshelfHeaderMenu: AnyView {
+        AnyView(
+            Menu {
+                Section {
+                    Button {
+                        showImporter = true
+                    } label: {
+                        Label("导入本地书籍 / ZIP", systemImage: "doc.badge.plus")
+                    }
+                    Button {
+                        showWiFiTransfer = true
+                    } label: {
+                        Label("Wi-Fi 局域网传书", systemImage: "wifi")
+                    }
+                    Button {
+                        Task {
+                            let count = await container.checkBookUpdates()
+                            Toast.show(count > 0 ? "发现 \(count) 本书籍有新章节" : "书架目录已是最新")
+                        }
+                    } label: {
+                        Label("更新书架目录", systemImage: "arrow.clockwise")
+                    }
+                }
+
+                Section {
+                    Menu {
+                        Picker("排序方式", selection: $sortModeRaw) {
+                            ForEach(SortMode.allCases) { mode in
+                                Text(mode.rawValue).tag(mode.rawValue)
+                            }
+                        }
+                    } label: {
+                        Label("排序：\(sortMode.rawValue)", systemImage: "arrow.up.arrow.down")
+                    }
+
+                    Menu {
+                        Picker("布局样式", selection: $layoutRaw) {
+                            ForEach(LayoutStyle.allCases) { style in
+                                Text(style.rawValue).tag(style.rawValue)
+                            }
+                        }
+                    } label: {
+                        Label("布局：\(layoutStyle.rawValue)", systemImage: "square.grid.2x2")
+                    }
+                }
+
+                Section {
+                    Button {
+                        showGroupManager = true
+                    } label: {
+                        Label("书架分组管理", systemImage: "folder")
+                    }
+
+                    Button {
+                        Task { await authenticateAndOpenPrivateShelf() }
+                    } label: {
+                        Label(
+                            container.privateBooks.isEmpty ? "私密书架" : "私密书架（\(container.privateBooks.count)）",
+                            systemImage: "lock.shield"
+                        )
+                    }
+
+                    if !container.books.isEmpty {
+                        Button {
+                            isSelecting = true
+                            selectedURLs.removeAll()
+                        } label: {
+                            Label("批量管理", systemImage: "checkmark.circle")
+                        }
+                    }
+                }
+            } label: {
+                PureReadToolbarIcon(systemName: "ellipsis")
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("bookshelf.moreMenuButton")
+        )
+    }
+
+    private var bookshelfMainContent: AnyView {
+        AnyView(
             VStack(spacing: 0) {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 0) {
-                        PureReadPageHeader(title: isSelecting ? "已选 \(selectedURLs.count) 本" : "书架") {
-                            if isSelecting {
-                                Button("完成") {
-                                    isSelecting = false
-                                    selectedURLs.removeAll()
-                                }
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(ReadingTheme.accent)
-                            } else {
-                                if container.isCheckingUpdates {
-                                    ProgressView()
-                                        .controlSize(.small)
-                                        .padding(.trailing, 4)
-                                }
-
-                                Button {
-                                    withAnimation(.easeInOut(duration: 0.18)) {
-                                        showSearchBar.toggle()
-                                        if showSearchBar {
-                                            shelfSearchFocused = true
-                                        } else {
-                                            query = ""
-                                            shelfSearchFocused = false
-                                        }
-                                    }
-                                } label: {
-                                    PureReadToolbarIcon(systemName: showSearchBar ? "xmark" : "magnifyingglass")
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel(showSearchBar ? "关闭搜索" : "搜书架")
-
-                                Menu {
-                                    Section {
-                                        Button {
-                                            showImporter = true
-                                        } label: {
-                                            Label("导入本地书籍 / ZIP", systemImage: "doc.badge.plus")
-                                        }
-                                        Button {
-                                            showWiFiTransfer = true
-                                        } label: {
-                                            Label("Wi-Fi 局域网传书", systemImage: "wifi")
-                                        }
-                                        Button {
-                                            Task {
-                                                let count = await container.checkBookUpdates()
-                                                Toast.show(count > 0 ? "发现 \(count) 本书籍有新章节" : "书架目录已是最新")
-                                            }
-                                        } label: {
-                                            Label("更新书架目录", systemImage: "arrow.clockwise")
-                                        }
-                                    }
-
-                                    Section {
-                                        Menu {
-                                            Picker("排序方式", selection: $sortModeRaw) {
-                                                ForEach(SortMode.allCases) { mode in
-                                                    Text(mode.rawValue).tag(mode.rawValue)
-                                                }
-                                            }
-                                        } label: {
-                                            Label("排序：\(sortMode.rawValue)", systemImage: "arrow.up.arrow.down")
-                                        }
-
-                                        Menu {
-                                            Picker("布局样式", selection: $layoutRaw) {
-                                                ForEach(LayoutStyle.allCases) { style in
-                                                    Text(style.rawValue).tag(style.rawValue)
-                                                }
-                                            }
-                                        } label: {
-                                            Label("布局：\(layoutStyle.rawValue)", systemImage: "square.grid.2x2")
-                                        }
-                                    }
-
-                                    Section {
-                                        Button {
-                                            showGroupManager = true
-                                        } label: {
-                                            Label("书架分组管理", systemImage: "folder")
-                                        }
-
-                                        Button {
-                                            Task { await authenticateAndOpenPrivateShelf() }
-                                        } label: {
-                                            Label(
-                                                container.privateBooks.isEmpty ? "私密书架" : "私密书架（\(container.privateBooks.count)）",
-                                                systemImage: "lock.shield"
-                                            )
-                                        }
-
-                                        if !container.books.isEmpty {
-                                            Button {
-                                                isSelecting = true
-                                                selectedURLs.removeAll()
-                                            } label: {
-                                                Label("批量管理", systemImage: "checkmark.circle")
-                                            }
-                                        }
-                                    }
-                                } label: {
-                                    PureReadToolbarIcon(systemName: "ellipsis")
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityIdentifier("bookshelf.moreMenuButton")
-                            }
-                        }
-
-                        if showSearchBar && !isSelecting {
-                            searchBar
-                        }
-
-                        if !container.books.isEmpty {
-                            if !container.bookGroups.isEmpty {
-                                customGroupTabsBar
-                            }
-                            filterChipsBar
-                            if activeGroupID == nil && filter == .all && query.isEmpty && !isSelecting && filteredBooks.count >= 4,
-                               let heroBook = filteredBooks.first {
-                                continueReadingHeroCard(heroBook)
-                            }
-                            sectionSummaryRow
-                        }
-
-                        if container.books.isEmpty {
-                            emptyState
-                                .padding(.top, 56)
-                        } else if filteredBooks.isEmpty {
-                            VStack(spacing: 10) {
-                                Image(systemName: "books.vertical")
-                                    .font(.title2)
-                                    .foregroundStyle(ReadingTheme.secondaryInk)
-                                Text("当前筛选下暂无书籍")
-                                    .font(.subheadline)
-                                    .foregroundStyle(ReadingTheme.secondaryInk)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 80)
-                        } else if layoutStyle.isGrid {
-                            gridContent
-                        } else {
-                            listContent
-                        }
+                        bookshelfHeaderAndFiltersSection
+                        bookshelfBodySection
                     }
                     .frame(maxWidth: 1000)
                     .frame(maxWidth: .infinity)
@@ -296,128 +262,236 @@ struct PureReadBookshelfView: View {
                 didAutoRefreshOnLaunch = true
                 _ = await container.checkBookUpdates()
             }
-            .confirmationDialog("移出书架", isPresented: Binding(
-                get: { pendingDeleteBook != nil },
-                set: { if !$0 { pendingDeleteBook = nil } }
-            ), titleVisibility: .visible) {
-                if let target = pendingDeleteBook {
-                    Button("删除《\(target.name)》", role: .destructive) {
-                        pendingDeleteBook = nil
-                        Task { await container.deleteBook(target) }
-                    }
-                }
-                Button("取消", role: .cancel) { pendingDeleteBook = nil }
-            } message: {
-                if let target = pendingDeleteBook {
-                    Text("将从书架移除《\(target.name)》及其本地缓存记录。")
-                }
-            }
-            .confirmationDialog("批量删除书籍", isPresented: $showBatchDeleteConfirm, titleVisibility: .visible) {
-                Button("删除所选 \(selectedURLs.count) 本书籍", role: .destructive) {
-                    let targets = container.books.filter { selectedURLs.contains($0.bookUrl) }
-                    Task {
-                        for b in targets { await container.deleteBook(b) }
-                        isSelecting = false
-                        selectedURLs.removeAll()
-                    }
-                }
-                Button("取消", role: .cancel) {}
-            } message: {
-                Text("将从书架移除所选书籍及其本地缓存记录，删除后不可恢复。")
-            }
             .onChange(of: layoutRaw) { newVal in
                 if let style = LayoutStyle(rawValue: newVal) {
                     isGrid = style.isGrid
                 }
             }
-            .sheet(isPresented: $showImporter) {
-                PureReadDocumentPicker(
-                    contentTypes: PureReadDocumentPicker.allImportableTypes,
-                    allowsMultipleSelection: true
-                ) { urls in
-                    Task {
-                        for url in urls {
-                            await container.importLocalFile(at: url)
+        )
+    }
+
+    private var bookshelfHeaderAndFiltersSection: AnyView {
+        AnyView(
+            VStack(alignment: .leading, spacing: 0) {
+                PureReadPageHeader(title: isSelecting ? "已选 \(selectedURLs.count) 本" : "书架") {
+                    if isSelecting {
+                        Button("完成") {
+                            isSelecting = false
+                            selectedURLs.removeAll()
                         }
-                    }
-                }
-            }
-            .sheet(isPresented: $showWiFiTransfer) {
-                ReadingNavigationStack {
-                    PureReadWiFiTransferView()
-                        .toolbar {
-                            ToolbarItem(placement: .confirmationAction) {
-                                Button("完成") { showWiFiTransfer = false }
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(ReadingTheme.accent)
+                    } else {
+                        if container.isCheckingUpdates {
+                            HStack(spacing: 5) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                if container.updateCheckProgress.total > 0 {
+                                    Text("\(container.updateCheckProgress.done)/\(container.updateCheckProgress.total)")
+                                        .font(.caption2.monospacedDigit().weight(.medium))
+                                        .foregroundStyle(ReadingTheme.secondaryInk)
+                                }
                             }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(ReadingTheme.flatCard, in: Capsule())
+                            .padding(.trailing, 2)
                         }
-                }
-            }
-            .sheet(isPresented: $showSourcesManager) {
-                ReadingNavigationStack {
-                    PureReadSourcesView()
-                        .toolbar {
-                            ToolbarItem(placement: .confirmationAction) {
-                                Button("完成") { showSourcesManager = false }
+
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                showSearchBar.toggle()
+                                if showSearchBar {
+                                    shelfSearchFocused = true
+                                } else {
+                                    query = ""
+                                    shelfSearchFocused = false
+                                }
                             }
+                        } label: {
+                            PureReadToolbarIcon(systemName: showSearchBar ? "xmark" : "magnifyingglass")
                         }
-                }
-            }
-            .sheet(isPresented: $showGroupManager) {
-                PureReadBookGroupManagerSheet()
-                    .environmentObject(container)
-            }
-            .sheet(isPresented: $showPrivateShelf, onDismiss: {
-                if let next = pendingReaderBook {
-                    pendingReaderBook = nil
-                    activeBook = next
-                }
-            }) {
-                PureReadPrivateBookshelfSheet { target in
-                    pendingReaderBook = target
-                    showPrivateShelf = false
-                }
-                .environmentObject(container)
-            }
-            .sheet(isPresented: $showBatchGroupSheet) {
-                batchGroupPickerSheet
-            }
-            .sheet(item: $detailBook, onDismiss: {
-                if let next = pendingReaderBook {
-                    pendingReaderBook = nil
-                    activeBook = next
-                }
-            }) { target in
-                ReadingNavigationStack {
-                    PureReadBookDetailView(book: target) { openBook in
-                        pendingReaderBook = openBook
-                        detailBook = nil
-                    }
-                    .toolbar {
-                        ToolbarItem(placement: .cancellationAction) {
-                            Button("关闭") { detailBook = nil }
-                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(showSearchBar ? "关闭搜索" : "搜书架")
+
+                        bookshelfHeaderMenu
                     }
                 }
-            }
-            .readingPushDestination(item: $activeBook) { book in
-                switch book.kind {
-                case .localPDF:
-                    PureReadPDFReaderView(book: book).environmentObject(container)
-                case .localComic:
-                    PureReadComicReaderView(book: book).environmentObject(container)
-                default:
-                    PureReadReaderView(book: book, usesNavigationPush: true).environmentObject(container)
+
+                if showSearchBar && !isSelecting {
+                    searchBar
+                }
+
+                if !container.books.isEmpty {
+                    if !container.bookGroups.isEmpty {
+                        customGroupTabsBar
+                    }
+                    filterChipsBar
+                    if activeGroupID == nil && filter == .all && query.isEmpty && !isSelecting && filteredBooks.count >= 4,
+                       let heroBook = filteredBooks.first {
+                        continueReadingHeroCard(heroBook)
+                    }
+                    sectionSummaryRow
                 }
             }
-            .alert("提示", isPresented: Binding(
-                get: { container.statusBanner != nil },
-                set: { if !$0 { container.statusBanner = nil } }
-            )) {
-                Button("确定", role: .cancel) { container.statusBanner = nil }
-            } message: {
-                Text(container.statusBanner ?? "")
-            }
+        )
+    }
+
+    private var bookshelfBodySection: AnyView {
+        if container.books.isEmpty {
+            return AnyView(emptyState.padding(.top, 56))
+        } else if filteredBooks.isEmpty {
+            return AnyView(
+                VStack(spacing: 10) {
+                    Image(systemName: "books.vertical")
+                        .font(.title2)
+                        .foregroundStyle(ReadingTheme.secondaryInk)
+                    Text("当前筛选下暂无书籍")
+                        .font(.subheadline)
+                        .foregroundStyle(ReadingTheme.secondaryInk)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 80)
+            )
+        } else if layoutStyle.isGrid {
+            return AnyView(gridContent)
+        } else {
+            return AnyView(listContent)
         }
+    }
+
+    private func attachBookshelfDialogs(to base: AnyView) -> AnyView {
+        AnyView(
+            base
+                .confirmationDialog("移出书架", isPresented: Binding(
+                    get: { pendingDeleteBook != nil },
+                    set: { if !$0 { pendingDeleteBook = nil } }
+                ), titleVisibility: .visible) {
+                    if let target = pendingDeleteBook {
+                        Button("删除《\(target.name)》", role: .destructive) {
+                            pendingDeleteBook = nil
+                            Task { await container.deleteBook(target) }
+                        }
+                    }
+                    Button("取消", role: .cancel) { pendingDeleteBook = nil }
+                } message: {
+                    if let target = pendingDeleteBook {
+                        Text("将从书架移除《\(target.name)》及其本地缓存记录。")
+                    }
+                }
+                .confirmationDialog("批量删除书籍", isPresented: $showBatchDeleteConfirm, titleVisibility: .visible) {
+                    Button("删除所选 \(selectedURLs.count) 本书籍", role: .destructive) {
+                        let targets = container.books.filter { selectedURLs.contains($0.bookUrl) }
+                        Task {
+                            for b in targets { await container.deleteBook(b) }
+                            isSelecting = false
+                            selectedURLs.removeAll()
+                        }
+                    }
+                    Button("取消", role: .cancel) {}
+                } message: {
+                    Text("将从书架移除所选书籍及其本地缓存记录，删除后不可恢复。")
+                }
+        )
+    }
+
+    private func attachBookshelfPrimarySheets(to base: AnyView) -> AnyView {
+        AnyView(
+            base
+                .sheet(isPresented: $showImporter) {
+                    PureReadDocumentPicker(
+                        contentTypes: PureReadDocumentPicker.allImportableTypes,
+                        allowsMultipleSelection: true
+                    ) { urls in
+                        Task {
+                            for url in urls {
+                                await container.importLocalFile(at: url)
+                            }
+                        }
+                    }
+                }
+                .sheet(isPresented: $showWiFiTransfer) {
+                    ReadingNavigationStack {
+                        PureReadWiFiTransferView()
+                            .toolbar {
+                                ToolbarItem(placement: .confirmationAction) {
+                                    Button("完成") { showWiFiTransfer = false }
+                                }
+                            }
+                    }
+                }
+                .sheet(isPresented: $showSourcesManager) {
+                    ReadingNavigationStack {
+                        PureReadSourcesView()
+                            .toolbar {
+                                ToolbarItem(placement: .confirmationAction) {
+                                    Button("完成") { showSourcesManager = false }
+                                }
+                            }
+                    }
+                }
+                .sheet(isPresented: $showGroupManager) {
+                    PureReadBookGroupManagerSheet()
+                        .environmentObject(container)
+                }
+        )
+    }
+
+    private func attachBookshelfSecondarySheetsAndNavigation(to base: AnyView) -> AnyView {
+        AnyView(
+            base
+                .sheet(isPresented: $showPrivateShelf, onDismiss: {
+                    if let next = pendingReaderBook {
+                        pendingReaderBook = nil
+                        activeBook = next
+                    }
+                }) {
+                    PureReadPrivateBookshelfSheet { target in
+                        pendingReaderBook = target
+                        showPrivateShelf = false
+                    }
+                    .environmentObject(container)
+                }
+                .sheet(isPresented: $showBatchGroupSheet) {
+                    batchGroupPickerSheet
+                }
+                .sheet(item: $detailBook, onDismiss: {
+                    if let next = pendingReaderBook {
+                        pendingReaderBook = nil
+                        activeBook = next
+                    }
+                }) { target in
+                    ReadingNavigationStack {
+                        PureReadBookDetailView(book: target) { openBook in
+                            pendingReaderBook = openBook
+                            detailBook = nil
+                        }
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) {
+                                Button("关闭") { detailBook = nil }
+                            }
+                        }
+                    }
+                }
+                .readingPushDestination(item: $activeBook) { book in
+                    switch book.kind {
+                    case .localPDF:
+                        PureReadPDFReaderView(book: book).environmentObject(container)
+                    case .localComic:
+                        PureReadComicReaderView(book: book).environmentObject(container)
+                    default:
+                        PureReadReaderView(book: book, usesNavigationPush: true).environmentObject(container)
+                    }
+                }
+                .alert("提示", isPresented: Binding(
+                    get: { container.statusBanner != nil },
+                    set: { if !$0 { container.statusBanner = nil } }
+                )) {
+                    Button("确定", role: .cancel) { container.statusBanner = nil }
+                } message: {
+                    Text(container.statusBanner ?? "")
+                }
+        )
     }
 
     private var searchBar: some View {

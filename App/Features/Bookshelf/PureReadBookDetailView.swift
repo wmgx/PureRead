@@ -1,4 +1,5 @@
 import PureReadFoundation
+import PureReadLocalBook
 import PureReadModels
 import SwiftUI
 
@@ -32,6 +33,10 @@ struct PureReadBookDetailView: View {
     @State private var pendingReaderChapterIndex: Int? = nil
     @State private var pendingReaderBookTarget: PureReadBook? = nil
     @State private var pendingOpenFullTOC = false
+    @State private var isExportingBook = false
+    @State private var exportedShareURL: URL? = nil
+    @State private var pendingExportFormat: PureReadBookExportFormat? = nil
+    @State private var downloadedChapterIndices: Set<Int> = []
 
     private var savedBook: PureReadBook? {
         container.books.first { $0.bookUrl == (currentBookOverride?.bookUrl ?? book.bookUrl) }
@@ -44,6 +49,14 @@ struct PureReadBookDetailView: View {
 
     private var isOnShelf: Bool {
         savedBook != nil
+    }
+
+    private var supportsTextExport: Bool {
+        !displayBook.isLocal
+            || displayBook.kind == .localTXT
+            || displayBook.kind == .localEPUB
+            || displayBook.kind == .localDOCX
+            || displayBook.kind == .localMOBI
     }
 
     var body: some View {
@@ -71,49 +84,73 @@ struct PureReadBookDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                Menu {
-                    Button {
-                        Task { await refreshRemoteTOC() }
-                    } label: {
-                        Label("刷新目录", systemImage: "arrow.clockwise")
+                HStack(spacing: 10) {
+                    if isExportingBook {
+                        ProgressView()
+                            .controlSize(.small)
                     }
-                    if !displayBook.isLocal {
+                    Menu {
                         Button {
-                            showChangeSourceSheet = true
+                            Task { await refreshRemoteTOC() }
                         } label: {
-                            Label("切换书源", systemImage: "arrow.triangle.2.circlepath")
+                            Label("刷新目录", systemImage: "arrow.clockwise")
                         }
-                    }
-                    Button {
-                        showEditInfoSheet = true
-                    } label: {
-                        Label("编辑书籍信息", systemImage: "pencil")
-                    }
-                    if isOnShelf {
-                        Button {
-                            Task {
-                                await container.togglePrivate(displayBook)
-                                Toast.show(displayBook.isPrivate ? "已移回普通书架" : "已移入私密书架")
+                        if !displayBook.isLocal {
+                            Button {
+                                showChangeSourceSheet = true
+                            } label: {
+                                Label("切换书源", systemImage: "arrow.triangle.2.circlepath")
                             }
-                        } label: {
-                            Label(displayBook.isPrivate ? "移出私密书架" : "移入私密书架", systemImage: "lock.shield")
                         }
-                    }
-                    Button {
-                        let text = "《\(displayBook.name)》- \(displayBook.author.isEmpty ? "未知作者" : displayBook.author)\n\(displayBook.bookUrl)"
-                        UIPasteboard.general.string = text
-                        Toast.show("已复制书籍分享信息")
+                        if supportsTextExport {
+                            Menu {
+                                Button {
+                                    Task { await exportBook(format: .epub) }
+                                } label: {
+                                    Label("导出为 EPUB", systemImage: "book.closed")
+                                }
+                                Button {
+                                    Task { await exportBook(format: .txt) }
+                                } label: {
+                                    Label("导出为 TXT", systemImage: "doc.plaintext")
+                                }
+                            } label: {
+                                Label("导出书籍", systemImage: "square.and.arrow.up.on.square")
+                            }
+                            .disabled(isExportingBook)
+                        }
+                        Button {
+                            showEditInfoSheet = true
+                        } label: {
+                            Label("编辑书籍信息", systemImage: "pencil")
+                        }
+                        if isOnShelf {
+                            Button {
+                                Task {
+                                    await container.togglePrivate(displayBook)
+                                    Toast.show(displayBook.isPrivate ? "已移回普通书架" : "已移入私密书架")
+                                }
+                            } label: {
+                                Label(displayBook.isPrivate ? "移出私密书架" : "移入私密书架", systemImage: "lock.shield")
+                            }
+                        }
+                        Button {
+                            let text = "《\(displayBook.name)》- \(displayBook.author.isEmpty ? "未知作者" : displayBook.author)\n\(displayBook.bookUrl)"
+                            UIPasteboard.general.string = text
+                            Toast.show("已复制书籍分享信息")
+                        } label: {
+                            Label("复制分享信息", systemImage: "square.and.arrow.up")
+                        }
                     } label: {
-                        Label("复制分享信息", systemImage: "square.and.arrow.up")
+                        Image(systemName: "ellipsis.circle")
                     }
-                } label: {
-                    Image(systemName: "ellipsis.circle")
                 }
             }
         }
         .task {
             await loadTOCPreview()
             await loadFootprints()
+            await refreshDownloadedIndices()
         }
         .readingPushDestination(item: $activeReaderBook) { target in
             switch target.kind {
@@ -136,13 +173,22 @@ struct PureReadBookDetailView: View {
                     updated.currentChapterIndex = targetIndex
                     currentBookOverride = updated
                     chapters = newChapters
+                    Task { await refreshDownloadedIndices() }
                     Toast.show("已切换至「\(newBook.originName)」")
                 }
             )
             .environmentObject(container)
         }
-        .sheet(isPresented: $showDownloadOptionsSheet) {
+        .sheet(isPresented: $showDownloadOptionsSheet, onDismiss: flushPendingModalNavigation) {
             downloadOptionsSheet
+        }
+        .sheet(isPresented: Binding(
+            get: { exportedShareURL != nil },
+            set: { if !$0 { exportedShareURL = nil } }
+        )) {
+            if let url = exportedShareURL {
+                PureReadActivityShareSheet(items: [url])
+            }
         }
         .sheet(isPresented: $showFullTOCSheet, onDismiss: flushPendingModalNavigation) {
             PureReadFullTOCSheet(
@@ -346,6 +392,28 @@ struct PureReadBookDetailView: View {
                     .readingSecondaryButtonStyle()
                 }
 
+                if displayBook.isLocal && supportsTextExport {
+                    Menu {
+                        Button {
+                            Task { await exportBook(format: .epub) }
+                        } label: {
+                            Label("导出为 EPUB", systemImage: "book.closed")
+                        }
+                        Button {
+                            Task { await exportBook(format: .txt) }
+                        } label: {
+                            Label("导出为 TXT", systemImage: "doc.plaintext")
+                        }
+                    } label: {
+                        Label(isExportingBook ? "导出中…" : "导出书籍", systemImage: "square.and.arrow.up.on.square")
+                            .font(.caption.weight(.medium))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                    }
+                    .readingSecondaryButtonStyle()
+                    .disabled(isExportingBook)
+                }
+
                 if !chapters.isEmpty && !displayBook.isLocal {
                     Button {
                         showDownloadOptionsSheet = true
@@ -538,9 +606,14 @@ struct PureReadBookDetailView: View {
     }
 
     private var downloadOptionsSheet: some View {
-        ReadingNavigationStack {
+        let readableChapters = chapters.filter { !$0.isVolume }
+        let readableCount = readableChapters.count
+        let downloadedCount = readableChapters.filter { downloadedChapterIndices.contains($0.index) }.count
+        let activeSnapshot = container.downloadSnapshots[displayBook.bookUrl]
+
+        return ReadingNavigationStack {
             Form {
-                if let snap = container.downloadSnapshots[displayBook.bookUrl] {
+                if let snap = activeSnapshot {
                     Section("当前任务") {
                         PureReadLabeledRow("成功 / 目标", value: "\(snap.completedCount) / \(snap.totalTargetCount) 章")
                         if snap.failedCount > 0 {
@@ -569,7 +642,7 @@ struct PureReadBookDetailView: View {
                     }
                 }
                 Section("选择下载范围（自动跳过卷标题）") {
-                    Button("下载整本书（从首章开始 · 共 \(chapters.filter { !$0.isVolume }.count) 章）") {
+                    Button("下载整本书（从首章开始 · 共 \(readableCount) 章）") {
                         Task {
                             await container.startBookDownload(book: displayBook, chapters: chapters, scope: .wholeBook)
                             Toast.show("已开始整本离线下载")
@@ -596,6 +669,25 @@ struct PureReadBookDetailView: View {
                         }
                     }
                 }
+                if supportsTextExport {
+                    Section("导出已离线章节（当前 \(downloadedCount) / \(readableCount) 章）") {
+                        Button {
+                            pendingExportFormat = .epub
+                            showDownloadOptionsSheet = false
+                        } label: {
+                            Label("导出为 EPUB", systemImage: "book.closed")
+                        }
+                        .disabled(isExportingBook)
+
+                        Button {
+                            pendingExportFormat = .txt
+                            showDownloadOptionsSheet = false
+                        } label: {
+                            Label("导出为 TXT", systemImage: "doc.plaintext")
+                        }
+                        .disabled(isExportingBook)
+                    }
+                }
             }
             .navigationTitle("离线下载选项")
             .navigationBarTitleDisplayMode(.inline)
@@ -603,6 +695,12 @@ struct PureReadBookDetailView: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") { showDownloadOptionsSheet = false }
                 }
+            }
+            .task {
+                await refreshDownloadedIndices()
+            }
+            .onChange(of: activeSnapshot?.completedCount ?? 0) { _ in
+                Task { await refreshDownloadedIndices() }
             }
         }
         .readingScrollableHalfSheet(fraction: 0.56)
@@ -743,7 +841,39 @@ struct PureReadBookDetailView: View {
         } else if pendingOpenFullTOC {
             pendingOpenFullTOC = false
             showFullTOCSheet = true
+        } else if let format = pendingExportFormat {
+            pendingExportFormat = nil
+            Task { await exportBook(format: format) }
         }
+    }
+
+    private func exportBook(format: PureReadBookExportFormat) async {
+        guard supportsTextExport, !isExportingBook else { return }
+        isExportingBook = true
+        defer { isExportingBook = false }
+        do {
+            let result = try await container.exportBookFile(book: displayBook, format: format)
+            if result.isPartial {
+                Toast.show("已导出离线可用的 \(result.exportedChapters) / \(result.totalChapters) 章", kind: .information)
+            }
+            exportedShareURL = result.url
+        } catch PureReadLocalBookError.emptyContent {
+            if displayBook.isLocal {
+                Toast.show("本书暂无可导出的文本内容", kind: .warning)
+            } else {
+                Toast.show("请先离线下载章节后再导出", kind: .warning)
+            }
+        } catch {
+            Toast.show("导出失败：\(error.localizedDescription)", kind: .warning)
+        }
+    }
+
+    private func refreshDownloadedIndices() async {
+        guard !displayBook.isLocal else {
+            downloadedChapterIndices = []
+            return
+        }
+        downloadedChapterIndices = await container.chapterCacheStore.downloadedIndices(bookUrl: displayBook.bookUrl)
     }
 
     private func openAtBook(_ target: PureReadBook) {

@@ -17,9 +17,25 @@ struct PureReadAISettingsAndUsageView: View {
 
     // 阅读联动偏好
     @AppStorage("pureread.aiShowFloatingOrb") private var showFloatingOrb = true
+    @AppStorage("pureread.aiEntityLinksEnabled") private var aiEntityLinksEnabled = true
+    @AppStorage("pureread.aiDailyTokenLimit") private var dailyLimit = 0
+    @AppStorage("pureread.aiMonthlyTokenLimit") private var monthlyLimit = 0
 
     private var totalTokens: Int {
         PureReadAIService.summarize(records: records).totalTokens
+    }
+
+    private var budgetLimitSummary: String {
+        switch (dailyLimit > 0, monthlyLimit > 0) {
+        case (true, true):
+            return "日限 \(formatCompactLimit(dailyLimit)) · 月限 \(formatCompactLimit(monthlyLimit))"
+        case (true, false):
+            return "日限 \(formatCompactLimit(dailyLimit))"
+        case (false, true):
+            return "月限 \(formatCompactLimit(monthlyLimit))"
+        case (false, false):
+            return "不限"
+        }
     }
 
     private var canTestConnection: Bool {
@@ -159,12 +175,12 @@ struct PureReadAISettingsAndUsageView: View {
             if let modelFetchError {
                 Text(modelFetchError)
                     .font(.caption)
-                    .foregroundStyle(.red)
+                    .foregroundStyle(ReadingTheme.statusDanger)
             }
             if let testStatus {
                 Text(testStatus)
                     .font(.caption)
-                    .foregroundStyle(testStatus.hasPrefix("连接正常") ? Color.green : Color.red)
+                    .foregroundStyle(testStatus.hasPrefix("连接正常") ? ReadingTheme.statusHealthy : ReadingTheme.statusDanger)
             }
         } header: {
             Text("接口").textCase(nil)
@@ -220,32 +236,50 @@ struct PureReadAISettingsAndUsageView: View {
         Section {
             Toggle("呼出菜单时显示 AI 悬浮球", isOn: $showFloatingOrb)
                 .tint(ReadingTheme.toggleTint)
+            Toggle("正文中点击人名与设定词查看卡片", isOn: $aiEntityLinksEnabled)
+                .tint(ReadingTheme.toggleTint)
         } header: {
             Text("阅读联动").textCase(nil)
         } footer: {
-            Text("阅读界面呼出菜单时显示快捷 AI 入口，正常阅读时自动隐退。")
+            Text("阅读界面呼出菜单时显示快捷 AI 入口，正常阅读时自动隐退；开启词条联动后，已识别的人名与世界观设定词会在正文以柔和虚线下划线标注，轻点即可查看档案卡片。")
         }
     }
 
-    // MARK: - 4. 用量
+    // MARK: - 4. 用量与预算
 
     private var usageEntrySection: some View {
         Section {
             NavigationLink {
-                PureReadAIUsageAndBudgetView()
+                PureReadStatisticsView(initialMode: .aiLedger, showBudgetShortcut: false)
                     .environmentObject(container)
             } label: {
-                HStack {
-                    Text("用量统计")
+                HStack(spacing: 8) {
+                    Text("AI 算力趋势大盘")
                         .foregroundStyle(ReadingTheme.ink)
-                    Spacer()
-                    Text(totalTokens > 0 ? "\(formatTokens(totalTokens)) token" : "无")
+                    Spacer(minLength: 8)
+                    Text(totalTokens > 0 ? "\(formatTokens(totalTokens)) token" : "查看趋势")
                         .font(.subheadline.monospacedDigit())
                         .foregroundStyle(ReadingTheme.secondaryInk)
+                        .lineLimit(1)
+                }
+            }
+
+            NavigationLink {
+                PureReadAIUsageAndBudgetView(showStatisticsShortcut: false)
+                    .environmentObject(container)
+            } label: {
+                HStack(spacing: 8) {
+                    Text("用量上限与请求明细")
+                        .foregroundStyle(ReadingTheme.ink)
+                    Spacer(minLength: 8)
+                    Text(budgetLimitSummary)
+                        .font(.subheadline.monospacedDigit())
+                        .foregroundStyle(ReadingTheme.secondaryInk)
+                        .lineLimit(1)
                 }
             }
         } header: {
-            Text("用量").textCase(nil)
+            Text("用量与预算").textCase(nil)
         }
     }
 
@@ -403,7 +437,7 @@ struct PureReadAIFeatureOverrideView: View {
                     if let testMessage {
                         Text(testMessage)
                             .font(.caption)
-                            .foregroundStyle(testMessage.hasPrefix("连接正常") ? Color.green : Color.red)
+                            .foregroundStyle(testMessage.hasPrefix("连接正常") ? ReadingTheme.statusHealthy : ReadingTheme.statusDanger)
                     }
                 }
             }
@@ -449,10 +483,27 @@ struct PureReadAIFeatureOverrideView: View {
 // MARK: - AI 用量与预算熔断子页
 
 struct PureReadAIUsageAndBudgetView: View {
+    private enum PriceFocusField: Hashable {
+        case inputPrice
+        case outputPrice
+    }
+
+    private struct AnalyticsLoadKey: Equatable {
+        let inputPrice: String
+        let outputPrice: String
+        let reloadTick: Int
+    }
+
+    var showStatisticsShortcut: Bool = false
+
     @EnvironmentObject private var container: PureReadAppContainer
 
     @State private var records: [PureReadAIUsageRecord] = []
+    @State private var monthlyAnalytics: PureReadAIAnalyticsSnapshot? = nil
+    @State private var analyticsReloadTick: Int = 0
+    @State private var showRecentRequests = false
     @State private var showClearConfirm = false
+    @FocusState private var focusedPriceField: PriceFocusField?
 
     @AppStorage("pureread.aiDailyTokenLimit") private var dailyLimit = 0
     @AppStorage("pureread.aiMonthlyTokenLimit") private var monthlyLimit = 0
@@ -461,16 +512,34 @@ struct PureReadAIUsageAndBudgetView: View {
     @AppStorage("pureread.aiPriceInputPerM") private var inputPricePerM = ""
     @AppStorage("pureread.aiPriceOutputPerM") private var outputPricePerM = ""
 
-    private var summary: PureReadAIUsageSummary {
-        PureReadAIService.summarize(records: records)
+    private static func parseUnitPrice(_ raw: String) -> Double {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let value = Double(trimmed), value.isFinite, value >= 0 else { return 0 }
+        return value
     }
 
-    private var todayTokens: Int {
+    private var parsedInputPricePerM: Double {
+        Self.parseUnitPrice(inputPricePerM)
+    }
+
+    private var parsedOutputPricePerM: Double {
+        Self.parseUnitPrice(outputPricePerM)
+    }
+
+    private var analyticsLoadKey: AnalyticsLoadKey {
+        AnalyticsLoadKey(
+            inputPrice: inputPricePerM,
+            outputPrice: outputPricePerM,
+            reloadTick: analyticsReloadTick
+        )
+    }
+
+    private var fallbackTodayTokens: Int {
         let cal = Calendar.current
         return records.filter { cal.isDateInToday($0.timestamp) }.reduce(0) { $0 + $1.totalTokens }
     }
 
-    private var monthRecords: [PureReadAIUsageRecord] {
+    private var fallbackMonthRecords: [PureReadAIUsageRecord] {
         let cal = Calendar.current
         let now = Date()
         return records.filter {
@@ -479,21 +548,58 @@ struct PureReadAIUsageAndBudgetView: View {
         }
     }
 
-    private var monthSummary: PureReadAIUsageSummary {
-        PureReadAIService.summarize(records: monthRecords)
+    private var fallbackMonthSummary: PureReadAIUsageSummary {
+        PureReadAIService.summarize(records: fallbackMonthRecords)
     }
 
-    private var monthTokens: Int {
-        monthSummary.totalTokens
+    private var todayTokens: Int {
+        monthlyAnalytics?.todayTokens ?? fallbackTodayTokens
+    }
+
+    private var calendarMonthTokens: Int {
+        monthlyAnalytics?.monthTokens ?? fallbackMonthSummary.totalTokens
+    }
+
+    private var periodTotalTokens: Int {
+        monthlyAnalytics?.totalTokens ?? fallbackMonthSummary.totalTokens
+    }
+
+    private var periodRequests: Int {
+        monthlyAnalytics?.totalRequests ?? fallbackMonthSummary.totalRequests
+    }
+
+    private var periodPromptTokens: Int {
+        monthlyAnalytics?.totalPromptTokens ?? fallbackMonthSummary.totalPromptTokens
+    }
+
+    private var periodCompletionTokens: Int {
+        monthlyAnalytics?.totalCompletionTokens ?? fallbackMonthSummary.totalCompletionTokens
+    }
+
+    private var periodCachedTokens: Int {
+        monthlyAnalytics?.totalCachedTokens ?? fallbackMonthRecords.reduce(0) { $0 + $1.cachedTokens }
+    }
+
+    private var totalCachedTokens: Int {
+        max(periodCachedTokens, records.reduce(0) { $0 + $1.cachedTokens })
+    }
+
+    private var costEstimate: (costYuan: Double?, cacheSavingsYuan: Double?) {
+        PureReadAIAnalyticsSnapshot.estimateCostYuan(
+            promptTokens: periodPromptTokens,
+            completionTokens: periodCompletionTokens,
+            cachedTokens: periodCachedTokens,
+            inputPricePerM: parsedInputPricePerM,
+            outputPricePerM: parsedOutputPricePerM
+        )
     }
 
     private var estimatedCostYuan: Double? {
-        let inPrice = Double(inputPricePerM) ?? 0
-        let outPrice = Double(outputPricePerM) ?? 0
-        guard inPrice > 0 || outPrice > 0 else { return nil }
-        let inTok = Double(monthRecords.reduce(0) { $0 + $1.promptTokens })
-        let outTok = Double(monthRecords.reduce(0) { $0 + $1.completionTokens })
-        return (inTok * inPrice + outTok * outPrice) / 1_000_000.0
+        costEstimate.costYuan
+    }
+
+    private var estimatedCacheSavingsYuan: Double? {
+        costEstimate.cacheSavingsYuan
     }
 
     private var byModelStats: [(model: String, count: Int, tokens: Int)] {
@@ -520,21 +626,21 @@ struct PureReadAIUsageAndBudgetView: View {
 
     var body: some View {
         Form {
-            // 本月用量主卡
+            // 近 30 天用量主卡（与 AI 账本「月」视图同源 SQLite 聚合）
             Section {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
-                        Text("本月用量")
+                        Text("近 30 天用量")
                             .font(.caption.weight(.medium))
                             .foregroundStyle(.white.opacity(0.75))
                         Spacer()
                         if let cost = estimatedCostYuan {
-                            Text(String(format: "约 ¥%.2f", cost))
+                            Text("约 \(formatYuan(cost))")
                                 .font(.caption.weight(.semibold).monospacedDigit())
                                 .foregroundStyle(.white.opacity(0.9))
                         }
                     }
-                    Text("\(formatTokens(monthTokens)) token")
+                    Text("\(formatTokens(periodTotalTokens)) token")
                         .font(.system(size: 28, weight: .bold, design: .rounded).monospacedDigit())
                         .foregroundStyle(.white)
 
@@ -542,24 +648,66 @@ struct PureReadAIUsageAndBudgetView: View {
                         budgetBar(label: "今日预算", used: todayTokens, limit: dailyLimit)
                     }
                     if monthlyLimit > 0 {
-                        budgetBar(label: "本月预算", used: monthTokens, limit: monthlyLimit)
+                        budgetBar(label: "本月预算", used: calendarMonthTokens, limit: monthlyLimit)
                     }
 
                     HStack(spacing: 12) {
-                        Text("本月请求 \(monthSummary.totalRequests) 次")
+                        Text("近 30 天请求 \(periodRequests) 次")
                         Text("·")
-                        Text("输入 \(formatTokens(monthSummary.totalPromptTokens))")
+                        Text("输入 \(formatTokens(periodPromptTokens))")
                         Text("·")
-                        Text("输出 \(formatTokens(monthSummary.totalCompletionTokens))")
+                        Text("输出 \(formatTokens(periodCompletionTokens))")
                     }
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.white.opacity(0.72))
+
+                    if totalCachedTokens > 0 {
+                        let cachedSummary: String = {
+                            if let savings = estimatedCacheSavingsYuan, savings > 0, periodCachedTokens > 0 {
+                                return "近 30 天缓存命中 \(formatTokens(periodCachedTokens)) · 约省 \(formatYuan(savings))"
+                            }
+                            if periodCachedTokens > 0 && totalCachedTokens > periodCachedTokens {
+                                return "缓存命中：近 30 天 \(formatTokens(periodCachedTokens)) · 累计 \(formatTokens(totalCachedTokens))"
+                            }
+                            if periodCachedTokens > 0 {
+                                return "近 30 天缓存命中 \(formatTokens(periodCachedTokens)) token"
+                            }
+                            return "累计缓存命中 \(formatTokens(totalCachedTokens)) token"
+                        }()
+                        Label(cachedSummary, systemImage: "bolt.fill")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.white.opacity(0.78))
+                    }
                 }
                 .padding(16)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(ReadingTheme.emphasisSurface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                 .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
                 .listRowBackground(Color.clear)
+            }
+
+            if showStatisticsShortcut {
+                Section {
+                    NavigationLink {
+                        PureReadStatisticsView(initialMode: .aiLedger, showBudgetShortcut: false)
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "chart.bar.xaxis")
+                                .font(.body.weight(.medium))
+                                .foregroundStyle(ReadingTheme.accent)
+                                .frame(width: 24)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("查看完整 AI 算力趋势大盘")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(ReadingTheme.ink)
+                                Text("周/月/年多周期图表、书籍消耗排行与账本导出")
+                                    .font(.caption)
+                                    .foregroundStyle(ReadingTheme.secondaryInk)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
             }
 
             // Token 预算与熔断
@@ -609,12 +757,14 @@ struct PureReadAIUsageAndBudgetView: View {
                     TextField("输入", text: $inputPricePerM)
                         .keyboardType(.decimalPad)
                         .multilineTextAlignment(.trailing)
-                        .frame(width: 60)
+                        .frame(width: 64)
+                        .focused($focusedPriceField, equals: .inputPrice)
                     Text("/").foregroundStyle(.secondary)
                     TextField("输出", text: $outputPricePerM)
                         .keyboardType(.decimalPad)
                         .multilineTextAlignment(.trailing)
-                        .frame(width: 60)
+                        .frame(width: 64)
+                        .focused($focusedPriceField, equals: .outputPrice)
                 }
             } header: {
                 Text("用量限额").textCase(nil)
@@ -625,12 +775,15 @@ struct PureReadAIUsageAndBudgetView: View {
             if !byModelStats.isEmpty {
                 Section("按模型") {
                     ForEach(byModelStats, id: \.model) { row in
-                        HStack {
-                            Text(row.model).font(.subheadline)
-                            Spacer()
+                        HStack(spacing: 8) {
+                            Text(row.model)
+                                .font(.subheadline)
+                                .lineLimit(1)
+                            Spacer(minLength: 8)
                             Text("\(row.count) 次 · \(formatTokens(row.tokens))")
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(ReadingTheme.secondaryInk)
+                                .fixedSize(horizontal: true, vertical: false)
                         }
                     }
                 }
@@ -639,50 +792,92 @@ struct PureReadAIUsageAndBudgetView: View {
             if !byFeatureStats.isEmpty {
                 Section("按功能") {
                     ForEach(byFeatureStats, id: \.feature) { row in
-                        HStack {
-                            Text(row.feature).font(.subheadline)
-                            Spacer()
+                        HStack(spacing: 8) {
+                            Text(row.feature)
+                                .font(.subheadline)
+                                .lineLimit(1)
+                            Spacer(minLength: 8)
                             Text("\(row.count) 次 · \(formatTokens(row.tokens)) token")
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(ReadingTheme.secondaryInk)
+                                .fixedSize(horizontal: true, vertical: false)
                         }
                     }
                 }
             }
 
             if !records.isEmpty {
-                Section("最近请求明细") {
-                    ForEach(Array(records.prefix(20))) { rec in
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("\(rec.taskKind) · \(rec.model)")
-                                    .font(.caption.weight(.medium))
-                                Text("\(rec.latencyMs) ms")
-                                    .font(.caption2)
-                                    .foregroundStyle(ReadingTheme.secondaryInk)
+                Section {
+                    DisclosureGroup(isExpanded: $showRecentRequests) {
+                        ForEach(Array(records.prefix(20))) { rec in
+                            HStack(alignment: .center, spacing: 8) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(resolvedBookDisplayTitle(for: rec))
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(ReadingTheme.ink)
+                                        .lineLimit(1)
+                                    Text("\(rec.taskKind) · \(rec.model) · \(rec.latencyMs) ms · \(shortTimestamp(rec.timestamp))")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(ReadingTheme.secondaryInk)
+                                        .lineLimit(1)
+                                }
+                                Spacer(minLength: 8)
+                                Text(rec.succeeded ? "\(rec.totalTokens) tok" : "失败")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(rec.succeeded ? ReadingTheme.secondaryInk : ReadingTheme.statusDanger)
+                                    .fixedSize(horizontal: true, vertical: false)
                             }
-                            Spacer()
-                            Text(rec.succeeded ? "\(rec.totalTokens) tok" : "失败")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(rec.succeeded ? ReadingTheme.secondaryInk : Color.red)
+                            .padding(.vertical, 2)
                         }
+                        if records.count > 20 {
+                            Text("仅展示最近 20 条，共 \(records.count) 条记录")
+                                .font(.caption2)
+                                .foregroundStyle(ReadingTheme.secondaryInk)
+                        }
+                    } label: {
+                        Text("最近请求明细（\(records.count) 条）")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(ReadingTheme.ink)
                     }
+                }
+
+                Section {
                     Button("清除用量记录", role: .destructive) {
                         showClearConfirm = true
                     }
                 }
             }
         }
+        .readingDismissKeyboardOnScroll()
         .navigationTitle("AI 用量与预算")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                Button("完成") {
+                    focusedPriceField = nil
+                }
+            }
+        }
         .task {
             records = await container.aiService.loadUsageRecords()
+        }
+        .task(id: analyticsLoadKey) {
+            let loaded = await container.aiService.loadAnalytics(
+                period: .month,
+                inputPricePerM: parsedInputPricePerM,
+                outputPricePerM: parsedOutputPricePerM
+            )
+            guard !Task.isCancelled else { return }
+            monthlyAnalytics = loaded
         }
         .confirmationDialog("清除全部 AI 用量记录？", isPresented: $showClearConfirm, titleVisibility: .visible) {
             Button("清除", role: .destructive) {
                 Task {
                     await container.aiService.clearUsageRecords()
                     records = []
+                    monthlyAnalytics = .empty(period: .month)
+                    analyticsReloadTick &+= 1
                     Toast.show("已清除 AI 用量记录")
                 }
             }
@@ -690,9 +885,61 @@ struct PureReadAIUsageAndBudgetView: View {
         }
     }
 
+    private func resolvedBookDisplayTitle(for record: PureReadAIUsageRecord) -> String {
+        if let rawTitle = record.bookTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawTitle.isEmpty,
+           rawTitle != "未知书籍" {
+            return formatBookTitle(rawTitle)
+        }
+        if let rawUrl = record.bookUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawUrl.isEmpty,
+           let matched = container.books.first(where: { $0.bookUrl == rawUrl })
+            ?? container.privateBooks.first(where: { $0.bookUrl == rawUrl }) {
+            let matchedName = matched.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !matchedName.isEmpty && matchedName != "未知书籍" {
+                return formatBookTitle(matchedName)
+            }
+        }
+        return "通用 / 连通测试"
+    }
+
+    private func formatBookTitle(_ raw: String) -> String {
+        if raw.hasPrefix("《") && raw.hasSuffix("》") {
+            return raw
+        }
+        return "《\(raw)》"
+    }
+
+    private func shortTimestamp(_ date: Date) -> String {
+        let cal = Calendar.current
+        let comps = cal.dateComponents([.year, .month, .day, .hour, .minute], from: date)
+        let hour = comps.hour ?? 0
+        let minute = comps.minute ?? 0
+        if cal.isDateInToday(date) {
+            return String(format: "%02d:%02d", hour, minute)
+        }
+        let month = comps.month ?? 1
+        let day = comps.day ?? 1
+        let currentYear = cal.component(.year, from: Date())
+        if (comps.year ?? currentYear) == currentYear {
+            return String(format: "%d/%d %02d:%02d", month, day, hour, minute)
+        }
+        return String(format: "%d/%d/%d", comps.year ?? currentYear, month, day)
+    }
+
+    private func formatYuan(_ value: Double) -> String {
+        guard value.isFinite, value >= 0 else { return "¥0.00" }
+        if value > 0 && value < 0.01 {
+            return String(format: "¥%.3f", value)
+        }
+        return String(format: "¥%.2f", value)
+    }
+
     private func budgetBar(label: String, used: Int, limit: Int) -> some View {
         let ratio = min(1.0, Double(used) / Double(max(1, limit)))
-        let barColor: Color = ratio >= 1.0 ? .red : (ratio * 100 >= Double(bgStopPercent) ? .orange : .white)
+        let barColor: Color = ratio >= 1.0
+            ? ReadingTheme.statusDanger
+            : (ratio * 100 >= Double(bgStopPercent) ? ReadingTheme.statusWarning : .white)
         return VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Text(label).font(.caption2).foregroundStyle(.white.opacity(0.75))
@@ -710,6 +957,20 @@ struct PureReadAIUsageAndBudgetView: View {
             .frame(height: 5)
         }
     }
+}
+
+private func formatCompactLimit(_ n: Int) -> String {
+    if n >= 1_000_000 {
+        return n % 1_000_000 == 0
+            ? "\(n / 1_000_000)M"
+            : String(format: "%.1fM", Double(n) / 1_000_000.0)
+    }
+    if n >= 1_000 {
+        return n % 1_000 == 0
+            ? "\(n / 1_000)k"
+            : String(format: "%.1fk", Double(n) / 1_000.0)
+    }
+    return "\(n)"
 }
 
 private func formatTokens(_ n: Int) -> String {

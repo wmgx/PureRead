@@ -25,19 +25,43 @@ struct PureReadSourcesView: View {
         var id: String { rawValue }
     }
 
+    enum SourceHealthFilter: String, CaseIterable, Identifiable {
+        case all = "全部"
+        case usable = "可用"
+        case fakeAlive = "不可读"
+        case failed = "不可用"
+        case slow = "偏慢"
+        case duplicate = "重复启用"
+        var id: String { rawValue }
+    }
+
+    private struct HealthSummaryCounts {
+        var checked = 0
+        var usable = 0
+        var fakeAlive = 0
+        var failed = 0
+        var slow = 0
+        var duplicate = 0
+        var enabledAbnormal = 0
+    }
+
     @EnvironmentObject private var container: PureReadAppContainer
 
     @State private var searchText = ""
     @State private var statusFilter: StatusFilter = .all
     @State private var selectedGroup: String = "全部"
     @State private var sortMode: SortMode = .order
+    @State private var healthFilter: SourceHealthFilter = .all
+    @State private var checkMode: PureReadSourceHealthCheckMode = .quick
+    @State private var checkConcurrency: Int = 8
+    @State private var showHealthBanner: Bool = true
 
     @State private var isSelecting = false
     @State private var selectedURLs: Set<String> = []
     @State private var isBatchChecking = false
     @State private var batchCheckProgress: (done: Int, total: Int) = (0, 0)
     @State private var batchCheckTask: Task<Void, Never>? = nil
-    @State private var checkResults: [String: String] = [:]
+    @State private var batchCheckGeneration = UUID()
     @State private var showBatchGroupSheet = false
     @State private var showBatchDeleteConfirm = false
     @State private var batchGroupName = ""
@@ -77,9 +101,9 @@ struct PureReadSourcesView: View {
             .filter { !$0.isEmpty }
     }
 
-    private var availableGroups: [String] {
+    private func computeAvailableGroups(from sources: [PureReadBookSource]) -> [String] {
         var set = Set<String>()
-        for src in container.sources {
+        for src in sources {
             for token in Self.parseGroupTokens(from: src.bookSourceGroup) {
                 set.insert(token)
             }
@@ -87,8 +111,56 @@ struct PureReadSourcesView: View {
         return ["全部"] + set.sorted()
     }
 
-    private var filteredSources: [PureReadBookSource] {
-        let base = container.sources.filter { src in
+    private func computeDuplicateHostURLs(from sources: [PureReadBookSource]) -> Set<String> {
+        var hostBuckets: [String: [String]] = [:]
+        for src in sources where src.enabled {
+            let host = src.host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !host.isEmpty else { continue }
+            hostBuckets[host, default: []].append(src.bookSourceUrl)
+        }
+        var duplicates = Set<String>()
+        for urls in hostBuckets.values where urls.count > 1 {
+            duplicates.formUnion(urls)
+        }
+        return duplicates
+    }
+
+    private func computeHealthSummaryCounts(
+        sources: [PureReadBookSource],
+        reports: [String: PureReadSourceHealthReport],
+        duplicateURLs: Set<String>
+    ) -> HealthSummaryCounts {
+        var counts = HealthSummaryCounts()
+        counts.duplicate = duplicateURLs.count
+        for src in sources {
+            guard let rep = reports[src.bookSourceUrl] else { continue }
+            counts.checked += 1
+            if rep.isUsable { counts.usable += 1 }
+            switch rep.status {
+            case .slow:
+                counts.slow += 1
+            case .fakeAliveNoTOC, .fakeAliveEmptyBody:
+                counts.fakeAlive += 1
+                if src.enabled { counts.enabledAbnormal += 1 }
+            case .failed:
+                counts.failed += 1
+                if src.enabled { counts.enabledAbnormal += 1 }
+            case .circuitOpen:
+                counts.failed += 1
+            case .healthy:
+                break
+            }
+        }
+        return counts
+    }
+
+    private func computeFilteredSources(
+        sources: [PureReadBookSource],
+        reports: [String: PureReadSourceHealthReport],
+        duplicateURLs: Set<String>
+    ) -> [PureReadBookSource] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let base = sources.filter { src in
             switch statusFilter {
             case .all: break
             case .enabled: guard src.enabled else { return false }
@@ -97,7 +169,22 @@ struct PureReadSourcesView: View {
             if selectedGroup != "全部" {
                 guard Self.parseGroupTokens(from: src.bookSourceGroup).contains(selectedGroup) else { return false }
             }
-            let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+            switch healthFilter {
+            case .all:
+                break
+            case .usable:
+                guard reports[src.bookSourceUrl]?.isUsable == true else { return false }
+            case .fakeAlive:
+                guard let status = reports[src.bookSourceUrl]?.status,
+                      status == .fakeAliveNoTOC || status == .fakeAliveEmptyBody else { return false }
+            case .failed:
+                guard let status = reports[src.bookSourceUrl]?.status,
+                      status == .failed || status == .circuitOpen else { return false }
+            case .slow:
+                guard reports[src.bookSourceUrl]?.status == .slow else { return false }
+            case .duplicate:
+                guard duplicateURLs.contains(src.bookSourceUrl) else { return false }
+            }
             guard !q.isEmpty else { return true }
             return src.bookSourceName.localizedCaseInsensitiveContains(q)
                 || src.bookSourceUrl.localizedCaseInsensitiveContains(q)
@@ -122,13 +209,71 @@ struct PureReadSourcesView: View {
         }
     }
 
+    @ViewBuilder
+    private func healthCheckMenuItems(targets: [PureReadBookSource]) -> some View {
+        Button {
+            runHealthCheck(targets: targets, mode: .quick)
+        } label: {
+            Label("快速检测（仅测搜索）", systemImage: "bolt")
+        }
+        .disabled(targets.isEmpty || isBatchChecking)
+
+        Button {
+            runHealthCheck(targets: targets, mode: .deep)
+        } label: {
+            Label("完整体检（测搜索、目录与正文）", systemImage: "stethoscope")
+        }
+        .disabled(targets.isEmpty || isBatchChecking)
+
+        Divider()
+
+        Menu("同时检测（\(checkConcurrency) 路）") {
+            ForEach([4, 8, 16], id: \.self) { conc in
+                Button {
+                    checkConcurrency = conc
+                } label: {
+                    if checkConcurrency == conc {
+                        Label("\(conc) 路并发", systemImage: "checkmark")
+                    } else {
+                        Text("\(conc) 路并发")
+                    }
+                }
+            }
+        }
+    }
+
     var body: some View {
-        VStack(spacing: 0) {
-            if !container.sources.isEmpty {
-                searchAndFilterHeader
+        let allSources = container.sources
+        let enabledCount = allSources.reduce(0) { $0 + ($1.enabled ? 1 : 0) }
+        let disabledCount = allSources.count - enabledCount
+        let groups = computeAvailableGroups(from: allSources)
+        let dupURLs = computeDuplicateHostURLs(from: allSources)
+        let counts = computeHealthSummaryCounts(
+            sources: allSources,
+            reports: container.sourceHealthReports,
+            duplicateURLs: dupURLs
+        )
+        let currentFiltered = computeFilteredSources(
+            sources: allSources,
+            reports: container.sourceHealthReports,
+            duplicateURLs: dupURLs
+        )
+        let checkTargets = currentFiltered.isEmpty ? allSources : currentFiltered
+
+        return VStack(spacing: 0) {
+            if !allSources.isEmpty {
+                searchAndFilterHeader(
+                    totalCount: allSources.count,
+                    enabledCount: enabledCount,
+                    disabledCount: disabledCount,
+                    groups: groups
+                )
+                if isBatchChecking || !container.sourceHealthReports.isEmpty {
+                    healthSummaryStrip(counts: counts, duplicateURLs: dupURLs)
+                }
             }
 
-            if container.sources.isEmpty {
+            if allSources.isEmpty {
                 VStack(spacing: 14) {
                     Image(systemName: "globe")
                         .font(.largeTitle)
@@ -149,36 +294,30 @@ struct PureReadSourcesView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if filteredSources.isEmpty {
-                VStack(spacing: 8) {
+            } else if currentFiltered.isEmpty {
+                VStack(spacing: 10) {
                     Text("当前筛选下无匹配书源")
                         .font(.subheadline)
                         .foregroundStyle(ReadingTheme.secondaryInk)
+                    if healthFilter != .all {
+                        Button("显示全部体检状态") {
+                            healthFilter = .all
+                        }
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(ReadingTheme.accent)
+                    }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 List {
                     Section {
-                        ForEach(filteredSources) { source in
+                        ForEach(currentFiltered) { source in
                             sourceRow(source)
                         }
                     } header: {
-                        HStack(spacing: 8) {
-                            Text("共 \(filteredSources.count) 条书源（已启用 \(container.sources.filter(\.enabled).count)）")
-                                .textCase(nil)
-                            if isBatchChecking {
-                                Spacer()
-                                ProgressView().controlSize(.mini)
-                                Text("\(batchCheckProgress.done)/\(batchCheckProgress.total)")
-                                    .font(.caption2.monospacedDigit())
-                                Button("取消") {
-                                    batchCheckTask?.cancel()
-                                    isBatchChecking = false
-                                }
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(.red)
-                            }
-                        }
+                        Text("共 \(currentFiltered.count) 条书源（已启用 \(enabledCount)）")
+                            .font(.caption.monospacedDigit())
+                            .textCase(nil)
                     }
                 }
                 .listStyle(.insetGrouped)
@@ -186,12 +325,15 @@ struct PureReadSourcesView: View {
             }
 
             if isSelecting {
-                batchActionBar
+                batchActionBar(filteredSources: currentFiltered)
             }
         }
         .background(ReadingTheme.canvas.ignoresSafeArea())
         .navigationTitle(isSelecting ? "已选 \(selectedURLs.count) 条" : "书源管理")
         .navigationBarTitleDisplayMode(.inline)
+        .onDisappear {
+            stopHealthCheck()
+        }
         .toolbar {
             ToolbarItemGroup(placement: .navigationBarTrailing) {
                 if isSelecting {
@@ -201,6 +343,15 @@ struct PureReadSourcesView: View {
                     }
                     .font(.subheadline.weight(.semibold))
                 } else {
+                    if !allSources.isEmpty {
+                        Menu {
+                            healthCheckMenuItems(targets: checkTargets)
+                        } label: {
+                            Image(systemName: "stethoscope")
+                        }
+                        .accessibilityLabel("书源体检")
+                    }
+
                     Menu {
                         Picker("排序方式", selection: $sortMode) {
                             ForEach(SortMode.allCases) { m in
@@ -208,11 +359,18 @@ struct PureReadSourcesView: View {
                             }
                         }
                         Divider()
+                        Menu {
+                            healthCheckMenuItems(targets: checkTargets)
+                        } label: {
+                            Label("书源体检", systemImage: "stethoscope")
+                        }
+                        .disabled(allSources.isEmpty)
+                        Divider()
                         Button {
                             isSelecting = true
                             selectedURLs.removeAll()
                         } label: {
-                            Label("批量管理 / 校验 / 导出", systemImage: "checkmark.circle")
+                            Label("批量管理 / 检测 / 导出", systemImage: "checkmark.circle")
                         }
                         Button {
                             showExpressionDebuggerSheet = true
@@ -220,7 +378,7 @@ struct PureReadSourcesView: View {
                             Label("表达式规则调试台", systemImage: "wrench.and.screwdriver")
                         }
                         Button {
-                            exportSourcesToClipboard(container.sources)
+                            exportSourcesToClipboard(allSources)
                         } label: {
                             Label("导出全部书源 JSON", systemImage: "square.and.arrow.up")
                         }
@@ -303,12 +461,14 @@ struct PureReadSourcesView: View {
         }
         .confirmationDialog("批量删除书源", isPresented: $showBatchDeleteConfirm, titleVisibility: .visible) {
             Button("删除所选 \(selectedURLs.count) 条书源", role: .destructive) {
-                let targets = container.sources.filter { selectedURLs.contains($0.bookSourceUrl) }
+                let urlsToDelete = container.sources
+                    .filter { selectedURLs.contains($0.bookSourceUrl) }
+                    .map(\.bookSourceUrl)
                 Task {
-                    for s in targets { await container.deleteSource(s) }
+                    await container.deleteSources(urls: urlsToDelete)
                     isSelecting = false
                     selectedURLs.removeAll()
-                    Toast.show("已删除 \(targets.count) 条书源")
+                    Toast.show("已删除 \(urlsToDelete.count) 条书源")
                 }
             }
             Button("取消", role: .cancel) {}
@@ -415,12 +575,17 @@ struct PureReadSourcesView: View {
                     editingSource = source
                 }
             } label: {
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(source.bookSourceName)
+                        .font(.body)
+                        .foregroundStyle(source.enabled ? ReadingTheme.ink : ReadingTheme.secondaryInk)
+                        .lineLimit(1)
+                        .layoutPriority(1)
+
                     HStack(spacing: 6) {
-                        Text(source.bookSourceName)
-                            .font(.body)
-                            .foregroundStyle(source.enabled ? ReadingTheme.ink : ReadingTheme.secondaryInk)
-                            .lineLimit(1)
+                        if let report = container.sourceHealthReports[source.bookSourceUrl] {
+                            healthBadge(for: report)
+                        }
                         if let grp = source.bookSourceGroup, !grp.isEmpty {
                             Text(grp)
                                 .font(.caption2)
@@ -430,16 +595,12 @@ struct PureReadSourcesView: View {
                                 .background(ReadingTheme.accentSoft, in: Capsule())
                                 .lineLimit(1)
                         }
-                        if let status = checkResults[source.bookSourceUrl] {
-                            Text(status)
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(status.hasPrefix("✓") ? .green : .orange)
-                        }
+                        Text(source.host.isEmpty ? source.bookSourceUrl : source.host)
+                            .font(.caption2)
+                            .foregroundStyle(ReadingTheme.secondaryInk)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
                     }
-                    Text(source.bookSourceUrl)
-                        .font(.caption2)
-                        .foregroundStyle(ReadingTheme.secondaryInk)
-                        .lineLimit(1)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
@@ -503,7 +664,244 @@ struct PureReadSourcesView: View {
         }
     }
 
-    private var searchAndFilterHeader: some View {
+    @ViewBuilder
+    private func healthBadge(for report: PureReadSourceHealthReport) -> some View {
+        let style: (fg: Color, bg: Color) = {
+            switch report.status {
+            case .healthy:
+                return (ReadingTheme.statusHealthy, ReadingTheme.statusHealthy.opacity(0.12))
+            case .slow:
+                return (ReadingTheme.statusWarning, ReadingTheme.statusWarning.opacity(0.14))
+            case .fakeAliveNoTOC, .fakeAliveEmptyBody, .failed:
+                return (ReadingTheme.statusDanger, ReadingTheme.statusDanger.opacity(0.12))
+            case .circuitOpen:
+                return (ReadingTheme.statusMutedInfo, ReadingTheme.statusMutedInfo.opacity(0.12))
+            }
+        }()
+
+        Text(report.shortBadgeText)
+            .font(.caption2.monospacedDigit().weight(.medium))
+            .foregroundStyle(style.fg)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 1.5)
+            .background(style.bg, in: Capsule())
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private func healthSummaryStrip(counts: HealthSummaryCounts, duplicateURLs: Set<String>) -> some View {
+        let abnormalCount = counts.enabledAbnormal
+        return VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                if isBatchChecking {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            showHealthBanner.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            ProgressView()
+                                .controlSize(.mini)
+                            Text("\(checkMode == .deep ? "完整体检" : "快速检测") \(batchCheckProgress.done)/\(batchCheckProgress.total)")
+                                .font(.caption.monospacedDigit().weight(.medium))
+                                .foregroundStyle(ReadingTheme.ink)
+                                .lineLimit(1)
+                            Image(systemName: showHealthBanner ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(ReadingTheme.secondaryInk)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button("停止") {
+                        stopHealthCheck()
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(ReadingTheme.statusDanger)
+                    .padding(.horizontal, 8)
+                    .frame(minHeight: 36)
+                    .contentShape(Rectangle())
+                } else {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            showHealthBanner.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "waveform.path.ecg")
+                                .font(.caption)
+                                .foregroundStyle(ReadingTheme.secondaryInk)
+                            Text("体检概览 · 已测 \(counts.checked) 条")
+                                .font(.caption.monospacedDigit().weight(.medium))
+                                .foregroundStyle(ReadingTheme.ink)
+                                .lineLimit(1)
+                            Image(systemName: showHealthBanner ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(ReadingTheme.secondaryInk)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Menu {
+                    Button {
+                        Task {
+                            let reports = Array(container.sourceHealthReports.values)
+                            let n = await container.applyHealthWeights(for: reports)
+                            Toast.show(n > 0 ? "已按速度优先调整 \(n) 条书源排序" : "所有书源排序已是最新")
+                        }
+                    } label: {
+                        Label("按速度优先排序", systemImage: "slider.horizontal.3")
+                    }
+                    .disabled(container.sourceHealthReports.isEmpty || isBatchChecking)
+
+                    Button {
+                        Task {
+                            let reports = Array(container.sourceHealthReports.values)
+                            let n = await container.demoteSlowSources(from: reports)
+                            Toast.show(n > 0 ? "已将 \(n) 条偏慢书源排到后面" : "暂无需要调整的偏慢书源")
+                        }
+                    } label: {
+                        Label("把慢源排到后面", systemImage: "tortoise")
+                    }
+                    .disabled(counts.slow == 0 || isBatchChecking)
+
+                    Button {
+                        Task {
+                            let reports = Array(container.sourceHealthReports.values)
+                            let n = await container.disableUnhealthySources(from: reports)
+                            Toast.show(n > 0 ? "已停用 \(n) 条不可用书源" : "暂无需要停用的不可用书源")
+                        }
+                    } label: {
+                        Label("停用不可用书源", systemImage: "nosign")
+                    }
+                    .disabled((counts.failed + counts.fakeAlive) == 0 || counts.enabledAbnormal == 0 || isBatchChecking)
+
+                    Button {
+                        Task {
+                            let n = await container.disableDuplicateHostSources()
+                            Toast.show(n > 0 ? "已停用 \(n) 条同站点重复源" : "暂无同站点重复启用源")
+                        }
+                    } label: {
+                        Label("停用同站点重复源", systemImage: "doc.on.doc")
+                    }
+                    .disabled(duplicateURLs.isEmpty || isBatchChecking)
+
+                    Divider()
+
+                    Button(role: .destructive) {
+                        Task {
+                            healthFilter = .all
+                            await container.saveSourceHealthReports([:])
+                            Toast.show("已清除体检结果")
+                        }
+                    } label: {
+                        Label("清除体检结果", systemImage: "trash")
+                    }
+                    .disabled(container.sourceHealthReports.isEmpty || isBatchChecking)
+                } label: {
+                    HStack(spacing: 3) {
+                        Text("一键整理")
+                            .font(.caption.weight(.medium))
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9, weight: .semibold))
+                    }
+                    .foregroundStyle(ReadingTheme.ink)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(ReadingTheme.accentSoft, in: Capsule())
+                }
+            }
+            .padding(.horizontal, 16)
+
+            if isBatchChecking {
+                ProgressView(
+                    value: Double(min(batchCheckProgress.done, max(1, batchCheckProgress.total))),
+                    total: Double(max(1, batchCheckProgress.total))
+                )
+                .progressViewStyle(.linear)
+                .tint(ReadingTheme.accent)
+                .padding(.horizontal, 16)
+            }
+
+            if !isBatchChecking && abnormalCount > 0 {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.circle")
+                        .font(.caption)
+                        .foregroundStyle(ReadingTheme.statusDanger)
+                    Text("发现 \(abnormalCount) 条不可用书源")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(ReadingTheme.secondaryInk)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Button {
+                        Task {
+                            let reports = Array(container.sourceHealthReports.values)
+                            let n = await container.disableUnhealthySources(from: reports)
+                            Toast.show(n > 0 ? "已停用 \(n) 条不可用书源" : "暂无需要停用的不可用书源")
+                        }
+                    } label: {
+                        Text("一键停用")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(ReadingTheme.statusDanger)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(ReadingTheme.statusDanger.opacity(0.12), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 16)
+            }
+
+            if showHealthBanner {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(SourceHealthFilter.allCases) { f in
+                            let selected = healthFilter == f
+                            let pillText: String = {
+                                switch f {
+                                case .all: return "全部"
+                                case .usable: return "可用 \(counts.usable)"
+                                case .fakeAlive: return "不可读 \(counts.fakeAlive)"
+                                case .failed: return "不可用 \(counts.failed)"
+                                case .slow: return "偏慢 \(counts.slow)"
+                                case .duplicate: return "重复启用 \(counts.duplicate)"
+                                }
+                            }()
+                            Button {
+                                healthFilter = (selected && f != .all) ? .all : f
+                            } label: {
+                                Text(pillText)
+                                    .font(.caption2.monospacedDigit().weight(selected ? .semibold : .medium))
+                                    .foregroundStyle(selected ? ReadingTheme.onAccent : ReadingTheme.ink)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(selected ? ReadingTheme.accentFill : ReadingTheme.flatCard, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                }
+            }
+        }
+        .padding(.bottom, 8)
+        .background(ReadingTheme.surface)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(ReadingTheme.separator).frame(height: 0.5)
+        }
+    }
+
+    private func searchAndFilterHeader(
+        totalCount: Int,
+        enabledCount: Int,
+        disabledCount: Int,
+        groups: [String]
+    ) -> some View {
         VStack(spacing: 10) {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
@@ -530,9 +928,9 @@ struct PureReadSourcesView: View {
                         let selected = statusFilter == f
                         let num: Int = {
                             switch f {
-                            case .all: return container.sources.count
-                            case .enabled: return container.sources.filter(\.enabled).count
-                            case .disabled: return container.sources.filter { !$0.enabled }.count
+                            case .all: return totalCount
+                            case .enabled: return enabledCount
+                            case .disabled: return disabledCount
                             }
                         }()
                         Button {
@@ -548,9 +946,9 @@ struct PureReadSourcesView: View {
                         .buttonStyle(.plain)
                     }
 
-                    if availableGroups.count > 1 {
+                    if groups.count > 1 {
                         Divider().frame(height: 18)
-                        ForEach(availableGroups.dropFirst(), id: \.self) { grp in
+                        ForEach(groups.dropFirst(), id: \.self) { grp in
                             let active = selectedGroup == grp
                             Button {
                                 selectedGroup = active ? "全部" : grp
@@ -572,7 +970,7 @@ struct PureReadSourcesView: View {
         .padding(.vertical, 10)
     }
 
-    private var batchActionBar: some View {
+    private func batchActionBar(filteredSources: [PureReadBookSource]) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 14) {
                 Button("全选") {
@@ -599,10 +997,13 @@ struct PureReadSourcesView: View {
                 .font(.subheadline)
                 .disabled(selectedURLs.isEmpty)
 
-                Button("检测") {
-                    Task { await batchCheckSelected() }
+                Menu {
+                    let targets = container.sources.filter { selectedURLs.contains($0.bookSourceUrl) }
+                    healthCheckMenuItems(targets: targets)
+                } label: {
+                    Text("检测")
+                        .font(.subheadline)
                 }
-                .font(.subheadline)
                 .disabled(selectedURLs.isEmpty || isBatchChecking)
 
                 Button("导出") {
@@ -674,56 +1075,92 @@ struct PureReadSourcesView: View {
         Toast.show(enabled ? "已批量启用 \(targets.count) 条书源" : "已批量停用 \(targets.count) 条书源")
     }
 
-    private func batchCheckSelected() async {
-        let targets = container.sources.filter { selectedURLs.contains($0.bookSourceUrl) }
-        guard !targets.isEmpty else { return }
+    private func stopHealthCheck() {
+        guard isBatchChecking else { return }
         batchCheckTask?.cancel()
+        isBatchChecking = false
+    }
+
+    private func runHealthCheck(targets: [PureReadBookSource], mode: PureReadSourceHealthCheckMode) {
+        let searchableTargets = targets.filter { src in
+            !(src.searchUrl ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        guard !searchableTargets.isEmpty else {
+            Toast.show("当前范围内没有支持搜索的书源", kind: .information)
+            return
+        }
+
+        batchCheckTask?.cancel()
+        let gen = UUID()
+        batchCheckGeneration = gen
+        checkMode = mode
+        showHealthBanner = true
         isBatchChecking = true
-        batchCheckProgress = (0, targets.count)
+        batchCheckProgress = (0, searchableTargets.count)
+
         let service = container.sourceService
-        let task = Task { @MainActor in
-            defer { isBatchChecking = false }
-            var okCount = 0
-            var doneCount = 0
-            let maxConcurrent = 6
-            await withTaskGroup(of: (String, String, Bool).self) { group in
-                var iterator = targets.makeIterator()
-                for _ in 0..<min(maxConcurrent, targets.count) {
-                    if let src = iterator.next() {
-                        group.addTask {
-                            let start = Date()
-                            if let hits = try? await service.search(keyword: "汉", source: src), !hits.isEmpty {
-                                let ms = Int(Date().timeIntervalSince(start) * 1000)
-                                return (src.bookSourceUrl, "✓ \(ms)ms", true)
-                            }
-                            return (src.bookSourceUrl, "× 无命中", false)
-                        }
-                    }
+        let concurrency = checkConcurrency
+        let initialReports = container.sourceHealthReports
+        let containerRef = container
+
+        batchCheckTask = Task { @MainActor in
+            defer {
+                if batchCheckGeneration == gen {
+                    isBatchChecking = false
                 }
-                for await (url, status, ok) in group {
-                    if Task.isCancelled { break }
-                    checkResults[url] = status
-                    if ok { okCount += 1 }
-                    doneCount += 1
-                    batchCheckProgress = (doneCount, targets.count)
-                    if let nextSrc = iterator.next(), !Task.isCancelled {
-                        group.addTask {
-                            let start = Date()
-                            if let hits = try? await service.search(keyword: "汉", source: nextSrc), !hits.isEmpty {
-                                let ms = Int(Date().timeIntervalSince(start) * 1000)
-                                return (nextSrc.bookSourceUrl, "✓ \(ms)ms", true)
-                            }
-                            return (nextSrc.bookSourceUrl, "× 无命中", false)
-                        }
+            }
+
+            var merged = initialReports
+            var doneCount = 0
+            var usableCount = 0
+            var hasPendingFlush = false
+            var lastFlushTime = Date.distantPast
+            let flushInterval: TimeInterval = 0.25
+
+            let stream = service.checkSourcesHealthStream(
+                sources: searchableTargets,
+                mode: mode,
+                maxConcurrency: concurrency,
+                perSourceTimeoutSeconds: 12
+            )
+
+            for await report in stream {
+                if Task.isCancelled || batchCheckGeneration != gen { break }
+                merged[report.sourceID] = report
+                doneCount += 1
+                if report.isUsable { usableCount += 1 }
+                hasPendingFlush = true
+
+                let now = Date()
+                if now.timeIntervalSince(lastFlushTime) >= flushInterval {
+                    guard batchCheckGeneration == gen else { break }
+                    containerRef.sourceHealthReports = merged
+                    batchCheckProgress = (doneCount, searchableTargets.count)
+                    hasPendingFlush = false
+                    lastFlushTime = now
+                }
+            }
+
+            guard batchCheckGeneration == gen else { return }
+            if hasPendingFlush {
+                containerRef.sourceHealthReports = merged
+                batchCheckProgress = (doneCount, searchableTargets.count)
+            }
+            if doneCount > 0 {
+                let finalSnapshot = merged
+                if Task.isCancelled {
+                    Task.detached {
+                        await containerRef.saveSourceHealthReports(finalSnapshot)
                     }
+                } else {
+                    await containerRef.saveSourceHealthReports(finalSnapshot)
                 }
             }
             if !Task.isCancelled {
-                Toast.show("校验完成：\(okCount) / \(targets.count) 条书源搜索可用")
+                let modeLabel = mode == .deep ? "完整体检" : "快速检测"
+                Toast.show("\(modeLabel)完成：\(usableCount) / \(searchableTargets.count) 条书源可用")
             }
         }
-        batchCheckTask = task
-        await task.value
     }
 
     private func exportSourcesToClipboard(_ list: [PureReadBookSource]) {

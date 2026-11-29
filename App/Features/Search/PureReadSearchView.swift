@@ -1,5 +1,6 @@
 import PureReadModels
 import PureReadRuleEngine
+import PureReadSearch
 import SwiftUI
 
 /// 「找书」发现与聚合搜索页：支持精准搜索、分组/单源作用域筛选、多源选择器、分页加载、真实「按书源浏览」分类频道与常逛榜单、OPDS 书库。
@@ -28,12 +29,14 @@ struct PureReadSearchView: View {
 
     @EnvironmentObject private var container: PureReadAppContainer
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.pureReadRootEdgeBack) private var parentRootEdgeBack
     @AppStorage("pureread.searchHistoryJSON") private var historyJSON: String = "[]"
     @AppStorage("pureread.pinnedExploreChannelsJSON") private var pinnedChannelsJSON: String = "[]"
 
     @State private var keyword = ""
     @State private var isSearchActive = false
-    @State private var rawHits: [PureReadSearchResult] = []
+    @State private var originsByKey: [String: [PureReadSearchResult]] = [:]
+    @State private var seenOriginKeys: Set<String> = []
     @State private var groupedResults: [PureReadSearchResult] = []
     @State private var hasSearched = false
     @State private var isSearching = false
@@ -42,6 +45,11 @@ struct PureReadSearchView: View {
     @State private var scope: SearchScope = .allEnabled
     @State private var sortMode: ResultSort = .relevance
     @State private var searchTask: Task<Void, Never>? = nil
+    @State private var searchGeneration = UUID()
+    @State private var searchDoneCount = 0
+    @State private var searchTotalCount = 0
+    @State private var searchHitSourceCount = 0
+    @State private var sourceLatenciesMs: [String: Int] = [:]
     @State private var showScopeSheet = false
     @State private var scopeSearch = ""
     @State private var cachedExploreReadyCount = 0
@@ -50,8 +58,31 @@ struct PureReadSearchView: View {
     @State private var directSelectedBook: PureReadBook? = nil
     @FocusState private var searchFocused: Bool
 
+    private static let concurrencyPresets: [(value: Int, shortLabel: String, menuLabel: String)] = [
+        (4, "省流", "省流（4 路）"),
+        (8, "均衡", "均衡（8 路）"),
+        (16, "快速", "快速（16 路）"),
+        (24, "极速", "极速（24 路）")
+    ]
+
+    private var speedLabel: String {
+        Self.concurrencyPresets.first(where: { $0.value == container.searchConcurrency })?.shortLabel
+            ?? "\(container.searchConcurrency) 路"
+    }
+
+    private var speedIconName: String {
+        if #available(iOS 16.0, *) {
+            return "gauge.medium"
+        }
+        return "gauge"
+    }
+
     private var enabledSources: [PureReadBookSource] {
         container.sources.filter(\.enabled)
+    }
+
+    private var searchableScopedSources: [PureReadBookSource] {
+        scopedSources.filter { $0.enabled && !($0.searchUrl ?? "").isEmpty }
     }
 
     private var scopedSources: [PureReadBookSource] {
@@ -99,8 +130,33 @@ struct PureReadSearchView: View {
         }
     }
 
+    private func collapseSearchToDiscoveryHome() {
+        searchGeneration = UUID()
+        searchTask?.cancel()
+        isSearching = false
+        isSearchActive = false
+        hasSearched = false
+        keyword = ""
+        originsByKey = [:]
+        seenOriginKeys = []
+        groupedResults = []
+        sourceLatenciesMs = [:]
+        searchDoneCount = 0
+        searchTotalCount = 0
+        searchHitSourceCount = 0
+        searchFocused = false
+    }
+
+    private func handleSearchEdgeBack() {
+        if isSearchActive || hasSearched || isSearching || searchFocused {
+            collapseSearchToDiscoveryHome()
+        } else {
+            parentRootEdgeBack?()
+        }
+    }
+
     var body: some View {
-        ReadingNavigationStack {
+        ReadingNavigationStack(onRootEdgeBack: { handleSearchEdgeBack() }) {
             VStack(spacing: 0) {
                 PureReadPageHeader(title: "找书") {
                     EmptyView()
@@ -114,18 +170,27 @@ struct PureReadSearchView: View {
                 }
 
                 if isSearching {
-                    HStack(spacing: 10) {
-                        ProgressView().controlSize(.small)
-                        Text("正在检索 \(scopedSources.count) 条书源（第 \(currentPage) 页）…")
-                            .font(.caption)
-                            .foregroundStyle(ReadingTheme.secondaryInk)
-                        Spacer()
-                        Button("停止") {
-                            searchTask?.cancel()
-                            isSearching = false
+                    VStack(spacing: 6) {
+                        HStack(spacing: 10) {
+                            ProgressView().controlSize(.small)
+                            Text("正在检索 \(searchDoneCount)/\(searchTotalCount) 源 · 已命中 \(searchHitSourceCount) 源")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(ReadingTheme.secondaryInk)
+                                .lineLimit(1)
+                            Spacer()
+                            Button("停止") {
+                                searchTask?.cancel()
+                                isSearching = false
+                            }
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(ReadingTheme.accent)
                         }
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(ReadingTheme.accent)
+                        ProgressView(
+                            value: Double(min(searchDoneCount, max(1, searchTotalCount))),
+                            total: Double(max(1, searchTotalCount))
+                        )
+                        .progressViewStyle(.linear)
+                        .tint(ReadingTheme.accent)
                     }
                     .padding(.horizontal, 20)
                     .padding(.bottom, 8)
@@ -140,10 +205,13 @@ struct PureReadSearchView: View {
             .background(ReadingTheme.canvas.ignoresSafeArea())
             .readingHideNavBar(when: horizontalSizeClass != .regular)
             .task {
-                cachedExploreReadyCount = enabledSources.filter { !PureReadBookSourceService.exploreCategories(for: $0).isEmpty }.count
+                refreshExploreReadyCount()
+            }
+            .onChange(of: enabledSources.count) { _ in
+                refreshExploreReadyCount()
             }
             .onChange(of: container.sources.count) { _ in
-                cachedExploreReadyCount = enabledSources.filter { !PureReadBookSourceService.exploreCategories(for: $0).isEmpty }.count
+                refreshExploreReadyCount()
             }
             .sheet(isPresented: $showScopeSheet) {
                 scopePickerSheet
@@ -158,18 +226,42 @@ struct PureReadSearchView: View {
                 }
             }) {
                 if let target = sourcePickerTarget {
+                    let sortedOrigins = target.origins.sorted { lhs, rhs in
+                        let lMs = sourceLatenciesMs[lhs.sourceID] ?? Int.max
+                        let rMs = sourceLatenciesMs[rhs.sourceID] ?? Int.max
+                        if lMs != rMs { return lMs < rMs }
+                        return lhs.sourceName.localizedStandardCompare(rhs.sourceName) == .orderedAscending
+                    }
                     ReadingNavigationStack {
-                        List(target.origins) { origin in
+                        List(sortedOrigins) { origin in
                             Button {
                                 pendingDirectBook = origin.toBook()
                                 sourcePickerTarget = nil
                             } label: {
                                 VStack(alignment: .leading, spacing: 4) {
-                                    HStack {
+                                    HStack(spacing: 6) {
                                         Text(origin.sourceName)
                                             .font(.subheadline.weight(.semibold))
                                             .foregroundStyle(ReadingTheme.ink)
+                                            .lineLimit(1)
                                         Spacer()
+                                        if let ms = sourceLatenciesMs[origin.sourceID] {
+                                            let latencyText = ms < 1_000
+                                                ? "\(ms)ms"
+                                                : String(format: "%.1fs", Double(ms) / 1_000.0)
+                                            let fgColor: Color = ms < 1_500
+                                                ? ReadingTheme.statusHealthy
+                                                : (ms < 3_500 ? ReadingTheme.secondaryInk : ReadingTheme.statusWarning)
+                                            let bgColor: Color = ms < 1_500
+                                                ? ReadingTheme.statusHealthy.opacity(0.12)
+                                                : (ms < 3_500 ? ReadingTheme.accentSoft : ReadingTheme.statusWarning.opacity(0.14))
+                                            Text(latencyText)
+                                                .font(.caption2.monospacedDigit().weight(.medium))
+                                                .foregroundStyle(fgColor)
+                                                .padding(.horizontal, 7)
+                                                .padding(.vertical, 2)
+                                                .background(bgColor, in: Capsule())
+                                        }
                                         Image(systemName: "chevron.right")
                                             .font(.caption2)
                                             .foregroundStyle(ReadingTheme.secondaryInk)
@@ -184,7 +276,7 @@ struct PureReadSearchView: View {
                                 .padding(.vertical, 2)
                             }
                         }
-                        .navigationTitle("\(target.title)（\(target.origins.count) 源）")
+                        .navigationTitle("\(target.title)（\(sortedOrigins.count) 源）")
                         .navigationBarTitleDisplayMode(.inline)
                         .toolbar {
                             ToolbarItem(placement: .confirmationAction) {
@@ -248,9 +340,17 @@ struct PureReadSearchView: View {
                     .onSubmit { triggerSearch(reset: true) }
                 if !keyword.isEmpty {
                     Button {
+                        searchGeneration = UUID()
+                        searchTask?.cancel()
+                        isSearching = false
                         keyword = ""
-                        rawHits = []
+                        originsByKey = [:]
+                        seenOriginKeys = []
                         groupedResults = []
+                        sourceLatenciesMs = [:]
+                        searchDoneCount = 0
+                        searchTotalCount = 0
+                        searchHitSourceCount = 0
                         hasSearched = false
                     } label: {
                         Image(systemName: "xmark.circle.fill")
@@ -264,14 +364,7 @@ struct PureReadSearchView: View {
             .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
             Button("取消") {
-                searchTask?.cancel()
-                isSearching = false
-                isSearchActive = false
-                hasSearched = false
-                keyword = ""
-                rawHits = []
-                groupedResults = []
-                searchFocused = false
+                collapseSearchToDiscoveryHome()
             }
             .font(.subheadline.weight(.medium))
             .foregroundStyle(ReadingTheme.ink)
@@ -314,10 +407,39 @@ struct PureReadSearchView: View {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
                 .background(preciseMatch ? ReadingTheme.accentFill : ReadingTheme.flatCard, in: Capsule())
+                .fixedSize(horizontal: true, vertical: false)
             }
             .buttonStyle(.plain)
 
-            Spacer()
+            Spacer(minLength: 4)
+
+            Menu {
+                ForEach(Self.concurrencyPresets, id: \.value) { preset in
+                    Button {
+                        container.searchConcurrency = preset.value
+                    } label: {
+                        if container.searchConcurrency == preset.value {
+                            Label(preset.menuLabel, systemImage: "checkmark")
+                        } else {
+                            Text(preset.menuLabel)
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: speedIconName)
+                        .font(.caption2)
+                        .foregroundStyle(ReadingTheme.secondaryInk)
+                    Text(speedLabel)
+                        .font(.caption.weight(.medium))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(ReadingTheme.ink)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(ReadingTheme.flatCard, in: Capsule())
+                .fixedSize(horizontal: true, vertical: false)
+            }
         }
         .padding(.horizontal, 20)
         .padding(.bottom, 10)
@@ -508,11 +630,17 @@ struct PureReadSearchView: View {
     }
 
     private var resultsBody: some View {
-        VStack(spacing: 0) {
-            if !displayedResults.isEmpty {
+        let results = displayedResults
+        let shelfBookURLs = Set(container.books.map(\.bookUrl))
+        let shelfBookKeys = Set(container.books.map {
+            "\($0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())|\($0.author.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())"
+        })
+
+        return VStack(spacing: 0) {
+            if !results.isEmpty {
                 HStack {
-                    Text("找到 \(displayedResults.count) 本")
-                        .font(.caption)
+                    Text("找到 \(results.count) 本")
+                        .font(.caption.monospacedDigit())
                         .foregroundStyle(ReadingTheme.secondaryInk)
                     Spacer()
                     Picker("排序", selection: $sortMode) {
@@ -527,15 +655,46 @@ struct PureReadSearchView: View {
                 .padding(.bottom, 8)
             }
 
-            if displayedResults.isEmpty && !isSearching {
+            if results.isEmpty && !isSearching {
                 VStack(spacing: 12) {
-                    Image(systemName: "doc.text.magnifyingglass")
+                    Image(systemName: enabledSources.isEmpty ? "globe" : "doc.text.magnifyingglass")
                         .font(.title2)
                         .foregroundStyle(ReadingTheme.secondaryInk)
-                    Text(scopedSources.isEmpty ? "当前范围内无可用书源，请先导入或切换范围" : "未找到与「\(keyword)」相关的书籍")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(ReadingTheme.ink)
-                    if !scopedSources.isEmpty {
+                    if enabledSources.isEmpty {
+                        Text("暂无已启用的书源")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(ReadingTheme.ink)
+                        Text("请先导入或启用至少一条书源后再进行聚合搜索")
+                            .font(.caption)
+                            .foregroundStyle(ReadingTheme.secondaryInk)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 32)
+                        NavigationLink {
+                            PureReadSourcesView()
+                        } label: {
+                            Label("前往管理书源", systemImage: "globe")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(ReadingTheme.onAccent)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 10)
+                                .background(ReadingTheme.accentFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    } else if searchableScopedSources.isEmpty {
+                        Text("当前范围内无支持搜索的启用书源")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(ReadingTheme.ink)
+                        Text("可切换搜索范围，或检查书源是否已启用并配置搜索规则")
+                            .font(.caption)
+                            .foregroundStyle(ReadingTheme.secondaryInk)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 32)
+                        Button("切换搜索范围") { showScopeSheet = true }
+                            .readingSecondaryButtonStyle()
+                    } else {
+                        Text("未找到与「\(keyword)」相关的书籍")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(ReadingTheme.ink)
                         Button("重新搜索") { triggerSearch(reset: true) }
                             .readingSecondaryButtonStyle()
                     }
@@ -544,8 +703,9 @@ struct PureReadSearchView: View {
             } else {
                 ScrollView {
                     LazyVStack(spacing: 0) {
-                        ForEach(Array(displayedResults.enumerated()), id: \.element.id) { idx, hit in
-                            let onShelf = container.books.contains { $0.bookUrl == hit.bookUrl || ($0.name == hit.title && $0.author == hit.author) }
+                        ForEach(Array(results.enumerated()), id: \.element.id) { idx, hit in
+                            let onShelf = shelfBookURLs.contains(hit.bookUrl)
+                                || shelfBookKeys.contains(Self.mergeKey(for: hit))
                             let matchingOrigins = originsFor(hit)
                             HStack(alignment: .top, spacing: 10) {
                                 NavigationLink {
@@ -617,7 +777,7 @@ struct PureReadSearchView: View {
                             .padding(.horizontal, 20)
                             .padding(.vertical, 12)
 
-                            if idx < displayedResults.count - 1 {
+                            if idx < results.count - 1 {
                                 Rectangle()
                                     .fill(ReadingTheme.separator)
                                     .frame(height: 0.5)
@@ -626,7 +786,7 @@ struct PureReadSearchView: View {
                             }
                         }
 
-                        if !isSearching && !displayedResults.isEmpty {
+                        if !isSearching && !results.isEmpty {
                             Button {
                                 triggerSearch(reset: false)
                             } label: {
@@ -714,60 +874,152 @@ struct PureReadSearchView: View {
         }
     }
 
+    private func refreshExploreReadyCount() {
+        cachedExploreReadyCount = enabledSources.filter { !PureReadBookSourceService.exploreCategories(for: $0).isEmpty }.count
+    }
+
+    private static func mergeKey(for hit: PureReadSearchResult) -> String {
+        "\(hit.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())|\(hit.author.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())"
+    }
+
     private func originsFor(_ hit: PureReadSearchResult) -> [PureReadSearchResult] {
-        let matched = rawHits.filter { $0.title == hit.title && ($0.author == hit.author || hit.author.isEmpty || $0.author.isEmpty) }
-        return matched.isEmpty ? [hit] : matched
+        originsByKey[Self.mergeKey(for: hit)] ?? [hit]
     }
 
     private func triggerSearch(reset: Bool) {
         let q = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return }
         saveSearchHistory(q)
+        let gen = UUID()
+        searchGeneration = gen
         searchTask?.cancel()
+
         if reset {
             currentPage = 1
-            rawHits = []
+            originsByKey = [:]
+            seenOriginKeys = []
             groupedResults = []
+            sourceLatenciesMs = [:]
         } else {
             currentPage += 1
         }
+
         let targetPage = currentPage
-        let targets = scopedSources
-        searchTask = Task {
-            isSearching = true
-            hasSearched = true
-            defer { isSearching = false }
-            let hits = await container.sourceService.searchAllRaw(
+        let targets = searchableScopedSources
+        let baseGrouped = reset ? [] : groupedResults
+        let baseOrigins = reset ? [:] : originsByKey
+        let baseSeenOrigins = reset ? Set<String>() : seenOriginKeys
+        let baseLatencies = reset ? [:] : sourceLatenciesMs
+
+        hasSearched = true
+        searchDoneCount = 0
+        searchTotalCount = targets.count
+        searchHitSourceCount = 0
+
+        guard !targets.isEmpty else {
+            isSearching = false
+            return
+        }
+
+        isSearching = true
+        let service = container.sourceService
+        let maxConcurrency = container.searchConcurrency
+
+        searchTask = Task { @MainActor in
+            defer {
+                if searchGeneration == gen {
+                    isSearching = false
+                }
+            }
+
+            var mergedList = baseGrouped
+            var bucketMap = baseOrigins
+            var seenOrigins = baseSeenOrigins
+            var keyToGroupIndex: [String: Int] = [:]
+            keyToGroupIndex.reserveCapacity(mergedList.count)
+            for (idx, item) in mergedList.enumerated() {
+                keyToGroupIndex[Self.mergeKey(for: item)] = idx
+            }
+            var sourceIDsByKey: [String: Set<String>] = [:]
+            sourceIDsByKey.reserveCapacity(bucketMap.count)
+            for (key, origins) in bucketMap {
+                sourceIDsByKey[key] = Set(origins.map(\.sourceID))
+            }
+
+            var latencies = baseLatencies
+            var doneCount = 0
+            var hitSourceCount = 0
+            var hasDirtyChanges = false
+            var hasFlushedFirstHit = !baseGrouped.isEmpty
+            var lastFlushTime = Date.distantPast
+            let flushInterval: TimeInterval = 0.14
+
+            @MainActor
+            func flushToState() {
+                guard searchGeneration == gen else { return }
+                originsByKey = bucketMap
+                seenOriginKeys = seenOrigins
+                groupedResults = mergedList
+                searchDoneCount = doneCount
+                searchHitSourceCount = hitSourceCount
+                sourceLatenciesMs = latencies
+                hasDirtyChanges = false
+                lastFlushTime = Date()
+            }
+
+            let stream = service.searchStream(
                 keyword: q,
                 page: targetPage,
-                sources: targets
+                sources: targets,
+                maxConcurrency: maxConcurrency,
+                perSourceTimeoutSeconds: 10
             )
-            if !Task.isCancelled {
-                if reset {
-                    rawHits = hits
-                } else {
-                    rawHits.append(contentsOf: hits)
-                }
-                groupedResults = Self.mergeResults(rawHits)
-            }
-        }
-    }
 
-    private static func mergeResults(_ hits: [PureReadSearchResult]) -> [PureReadSearchResult] {
-        var order: [String] = []
-        var bucket: [String: [PureReadSearchResult]] = [:]
-        for h in hits {
-            let key = "\(h.title.lowercased())|\(h.author.lowercased())"
-            if bucket[key] == nil {
-                order.append(key)
+            for await outcome in stream {
+                if Task.isCancelled || searchGeneration != gen { break }
+                doneCount += 1
+                if outcome.latencySeconds > 0 {
+                    latencies[outcome.sourceID] = max(1, Int((outcome.latencySeconds * 1000.0).rounded()))
+                }
+                var shouldFlushImmediately = false
+                if !outcome.payload.isEmpty {
+                    hitSourceCount += 1
+                    var addedNewHit = false
+                    for hit in outcome.payload {
+                        let originKey = "\(hit.sourceID)|\(hit.bookUrl)"
+                        guard seenOrigins.insert(originKey).inserted else { continue }
+                        addedNewHit = true
+                        let key = Self.mergeKey(for: hit)
+                        if let existingIdx = keyToGroupIndex[key] {
+                            bucketMap[key, default: []].append(hit)
+                            if sourceIDsByKey[key, default: []].insert(hit.sourceID).inserted {
+                                mergedList[existingIdx].originCount = sourceIDsByKey[key]?.count ?? mergedList[existingIdx].originCount
+                            }
+                        } else {
+                            var representative = hit
+                            representative.originCount = 1
+                            keyToGroupIndex[key] = mergedList.count
+                            mergedList.append(representative)
+                            bucketMap[key] = [hit]
+                            sourceIDsByKey[key] = [hit.sourceID]
+                        }
+                    }
+                    if addedNewHit && !hasFlushedFirstHit {
+                        hasFlushedFirstHit = true
+                        shouldFlushImmediately = true
+                    }
+                }
+                hasDirtyChanges = true
+
+                let now = Date()
+                if shouldFlushImmediately || now.timeIntervalSince(lastFlushTime) >= flushInterval {
+                    flushToState()
+                }
             }
-            bucket[key, default: []].append(h)
-        }
-        return order.compactMap { key -> PureReadSearchResult? in
-            guard var best = bucket[key]?.first else { return nil }
-            let all = bucket[key] ?? []
-            best.originCount = Set(all.map(\.sourceID)).count
-            return best
+
+            if searchGeneration == gen && hasDirtyChanges {
+                flushToState()
+            }
         }
     }
 
