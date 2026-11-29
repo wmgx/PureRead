@@ -63,6 +63,8 @@
 	</dict>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>用于连接您配置的局域网书源与语音朗读服务。</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>用于将您生成的金句卡片与阅读统计海报保存到系统相册。</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

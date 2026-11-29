@@ -112,20 +112,55 @@ final class PureReadE2EUITests: XCTestCase {
         XCTAssertTrue(textView.waitForExistence(timeout: 8), "阅读器原生文本画布未渲染")
         saveScreenshot(named: "02-reader-page")
 
+        let pageIndicator = app.staticTexts["reader.pageIndicator"].firstMatch
+        let initialPageLabel = pageIndicator.waitForExistence(timeout: 5) ? pageIndicator.label : ""
+        XCTAssertTrue(initialPageLabel.hasPrefix("1/"), "打开阅读器后首屏应停留在第 1 页，实际：\(initialPageLabel)")
+
+        // 左滑翻下一页（必须在正文区内生效且实际页码推进到第 2 页）
         textView.swipeLeft()
         sleep(1)
+        let afterSwipeLeftLabel = pageIndicator.label
+        XCTAssertNotEqual(afterSwipeLeftLabel, initialPageLabel, "左滑翻页未生效！页码仍停留在 \(afterSwipeLeftLabel)")
+        XCTAssertTrue(afterSwipeLeftLabel.hasPrefix("2/"), "左滑一次后应前进到第 2 页，实际：\(afterSwipeLeftLabel)")
         saveScreenshot(named: "02-reader-after-swipe-left")
+
+        // 右滑返回上一页（必须回到第 1 页）
+        textView.swipeRight()
+        sleep(1)
+        let afterSwipeRightLabel = pageIndicator.label
+        XCTAssertEqual(afterSwipeRightLabel, initialPageLabel, "右滑回翻未生效！页码为 \(afterSwipeRightLabel)，预期 \(initialPageLabel)")
+        saveScreenshot(named: "02-reader-after-swipe-right")
+
+        // 右侧点击翻页推进到第 2 页
         let rightTap = app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.5))
         rightTap.tap()
         sleep(1)
+        let afterTapRightLabel = pageIndicator.label
+        XCTAssertTrue(afterTapRightLabel.hasPrefix("2/"), "右侧点击翻页应前进到第 2 页，实际：\(afterTapRightLabel)")
         saveScreenshot(named: "02-reader-after-tap-right")
-        textView.swipeRight()
+
+        // 模拟单手弧线轻滑（略带纵向偏移）回翻到第 1 页，再从右侧页边距区域左滑翻到第 2 页
+        let arcStart = app.coordinate(withNormalizedOffset: CGVector(dx: 0.25, dy: 0.55))
+        let arcEnd = app.coordinate(withNormalizedOffset: CGVector(dx: 0.72, dy: 0.45))
+        arcStart.press(forDuration: 0.02, thenDragTo: arcEnd)
         sleep(1)
-        saveScreenshot(named: "02-reader-after-swipe-right")
-        // 验证第 2 页正文长按选区（必须命中当前页正文而非章首标题）
+        XCTAssertTrue(pageIndicator.label.hasPrefix("1/"), "单手微斜右滑应回翻到第 1 页，实际：\(pageIndicator.label)")
+
+        let marginStart = app.coordinate(withNormalizedOffset: CGVector(dx: 0.94, dy: 0.50))
+        let marginEnd = app.coordinate(withNormalizedOffset: CGVector(dx: 0.35, dy: 0.52))
+        marginStart.press(forDuration: 0.02, thenDragTo: marginEnd)
+        sleep(1)
+        XCTAssertTrue(pageIndicator.label.hasPrefix("2/"), "从右侧页边距左滑应翻到第 2 页，实际：\(pageIndicator.label)")
+
+        // 验证第 2 页正文长按选区仍正常弹出（滑动翻页绝不抢占长按选词）
         textView.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.45)).press(forDuration: 0.9)
         sleep(1)
         saveScreenshot(named: "02-reader-page2-selection")
+        XCTAssertTrue(
+            app.buttons["复制"].firstMatch.waitForExistence(timeout: 3)
+                || app.buttons["取消"].firstMatch.exists,
+            "修复滑动翻页后，长按正文选区菜单必须依然正常弹出"
+        )
         if app.buttons["取消"].firstMatch.exists {
             app.buttons["取消"].firstMatch.tap()
             sleep(1)

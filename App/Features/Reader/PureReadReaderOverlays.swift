@@ -2,10 +2,11 @@ import PureReadFoundation
 import PureReadLibrary
 import PureReadModels
 import PureReadRuleEngine
+import PureReadSearch
 import SwiftUI
 import UIKit
 
-// MARK: - 1. 换源面板（实时搜索启用书源 + 智能章节匹配 + 一键无损切源）
+// MARK: - 1. 换源面板（流式实时搜索启用书源 + 耗时标签 + 智能章节匹配 + 一键无损切源）
 
 struct PureReadChangeSourceSheet: View {
     @Environment(\.dismiss) private var dismiss
@@ -18,6 +19,10 @@ struct PureReadChangeSourceSheet: View {
     let onSwitchCompleted: (PureReadBook, [PureReadChapter], Int) -> Void
 
     @State private var candidates: [PureReadSearchResult] = []
+    @State private var latenciesMs: [String: Int] = [:]
+    @State private var searchedSourceCount: Int = 0
+    @State private var totalSearchableSourceCount: Int = 0
+    @State private var searchGeneration: UUID = UUID()
     @State private var isSearching = false
     @State private var switchingID: String? = nil
     @State private var statusMessage: String? = nil
@@ -27,13 +32,17 @@ struct PureReadChangeSourceSheet: View {
         container.sources.filter(\.enabled)
     }
 
+    private var searchableSources: [PureReadBookSource] {
+        enabledSources.filter { !($0.searchUrl ?? "").isEmpty }
+    }
+
     var body: some View {
         ReadingNavigationStack {
             List {
                 Section("当前书源") {
                     HStack(spacing: 12) {
                         Image(systemName: "checkmark.circle.fill")
-                            .foregroundStyle(Color.green)
+                            .foregroundStyle(ReadingTheme.statusHealthy)
                         VStack(alignment: .leading, spacing: 3) {
                             Text(currentBook.originName.isEmpty ? currentBook.origin : currentBook.originName)
                                 .font(.subheadline.weight(.semibold))
@@ -46,10 +55,10 @@ struct PureReadChangeSourceSheet: View {
                         Spacer()
                         Text("使用中")
                             .font(.caption2.weight(.semibold))
-                            .foregroundStyle(Color.green)
+                            .foregroundStyle(ReadingTheme.statusHealthy)
                             .padding(.horizontal, 8)
                             .padding(.vertical, 3)
-                            .background(Color.green.opacity(0.14), in: Capsule())
+                            .background(ReadingTheme.statusHealthy.opacity(0.14), in: Capsule())
                     }
                     .padding(.vertical, 2)
                 }
@@ -79,8 +88,13 @@ struct PureReadChangeSourceSheet: View {
                         }
                     }
                 } header: {
-                    HStack {
-                        Text("可用书源（\(candidates.count)）")
+                    HStack(spacing: 6) {
+                        if totalSearchableSourceCount > 0 {
+                            Text("可用书源（\(candidates.count)）· 已搜 \(searchedSourceCount)/\(totalSearchableSourceCount)")
+                                .monospacedDigit()
+                        } else {
+                            Text("可用书源（\(candidates.count)）")
+                        }
                         if isSearching {
                             Spacer()
                             ProgressView().controlSize(.mini)
@@ -143,10 +157,13 @@ struct PureReadChangeSourceSheet: View {
                         if isCurrent {
                             Text("当前")
                                 .font(.caption2.weight(.medium))
-                                .foregroundStyle(Color.green)
+                                .foregroundStyle(ReadingTheme.statusHealthy)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 1.5)
-                                .background(Color.green.opacity(0.14), in: Capsule())
+                                .background(ReadingTheme.statusHealthy.opacity(0.14), in: Capsule())
+                        }
+                        if let ms = latenciesMs[item.sourceID] {
+                            latencyBadge(ms: ms)
                         }
                     }
                     HStack(spacing: 6) {
@@ -184,32 +201,126 @@ struct PureReadChangeSourceSheet: View {
         .disabled(switchingID != nil)
     }
 
+    private func latencyBadge(ms: Int) -> some View {
+        let label = ms < 1000
+            ? "\(ms)ms"
+            : String(format: "%.1fs", Double(ms) / 1000.0)
+        let fg: Color = ms < 800
+            ? ReadingTheme.statusHealthy
+            : (ms < 2500 ? ReadingTheme.secondaryInk : ReadingTheme.statusWarning)
+        let bg: Color = ms < 800
+            ? ReadingTheme.statusHealthy.opacity(0.14)
+            : (ms < 2500 ? ReadingTheme.flatCard : ReadingTheme.statusWarning.opacity(0.15))
+
+        return Text(label)
+            .font(.caption2.monospacedDigit().weight(.medium))
+            .foregroundStyle(fg)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 1.5)
+            .background(bg, in: Capsule())
+    }
+
     private func startSearch() {
         searchTask?.cancel()
         statusMessage = nil
         let targetName = currentBook.name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !targetName.isEmpty, !enabledSources.isEmpty else { return }
+        let sources = searchableSources
+        guard !targetName.isEmpty, !sources.isEmpty else {
+            candidates = []
+            latenciesMs = [:]
+            searchedSourceCount = 0
+            totalSearchableSourceCount = sources.count
+            isSearching = false
+            return
+        }
 
+        let generation = UUID()
+        searchGeneration = generation
+        candidates = []
+        latenciesMs = [:]
+        searchedSourceCount = 0
+        totalSearchableSourceCount = sources.count
         isSearching = true
+
+        let targetAuthor = currentBook.author
+        let concurrency = container.searchConcurrency
+        let sourceService = container.sourceService
+
         searchTask = Task {
-            let hits = await container.sourceService.searchAll(
+            let stream = sourceService.searchStream(
                 keyword: targetName,
                 page: 1,
-                sources: enabledSources
+                sources: sources,
+                maxConcurrency: concurrency,
+                perSourceTimeoutSeconds: 10
             )
-            let filtered = hits.filter { hit in
-                hit.title.localizedCaseInsensitiveContains(targetName)
-                    || targetName.localizedCaseInsensitiveContains(hit.title)
+            var rawHits: [PureReadSearchResult] = []
+            var seenKeys: Set<String> = []
+            var measuredLatencies: [String: Int] = [:]
+            var completed = 0
+            var lastFlush = Date.distantPast
+            var flushedHitCount = 0
+
+            func rank(_ hits: [PureReadSearchResult], latencies: [String: Int]) -> [PureReadSearchResult] {
+                let filtered = hits.filter { hit in
+                    hit.title.localizedCaseInsensitiveContains(targetName)
+                        || targetName.localizedCaseInsensitiveContains(hit.title)
+                }
+                return (filtered.isEmpty ? hits : filtered).sorted { lhs, rhs in
+                    let lExact = lhs.title == targetName && (targetAuthor.isEmpty || lhs.author.contains(targetAuthor))
+                    let rExact = rhs.title == targetName && (targetAuthor.isEmpty || rhs.author.contains(targetAuthor))
+                    if lExact != rExact { return lExact }
+                    if lhs.originCount != rhs.originCount { return lhs.originCount > rhs.originCount }
+                    let lMs = latencies[lhs.sourceID] ?? Int.max
+                    let rMs = latencies[rhs.sourceID] ?? Int.max
+                    if lMs != rMs { return lMs < rMs }
+                    return lhs.sourceName < rhs.sourceName
+                }
             }
-            let ranked = (filtered.isEmpty ? hits : filtered).sorted { lhs, rhs in
-                let lExact = lhs.title == targetName && (currentBook.author.isEmpty || lhs.author.contains(currentBook.author))
-                let rExact = rhs.title == targetName && (currentBook.author.isEmpty || rhs.author.contains(currentBook.author))
-                if lExact != rExact { return lExact }
-                if lhs.originCount != rhs.originCount { return lhs.originCount > rhs.originCount }
-                return lhs.sourceName < rhs.sourceName
+
+            for await outcome in stream {
+                if Task.isCancelled { break }
+                completed += 1
+                measuredLatencies[outcome.sourceID] = max(1, Int(round(outcome.latencySeconds * 1000)))
+                for hit in outcome.payload {
+                    let dedupeKey = "\(hit.sourceID)|\(hit.bookUrl)"
+                    if seenKeys.insert(dedupeKey).inserted {
+                        rawHits.append(hit)
+                    }
+                }
+                let now = Date()
+                let firstBatchArrived = flushedHitCount == 0 && !rawHits.isEmpty
+                if firstBatchArrived || now.timeIntervalSince(lastFlush) >= 0.15 {
+                    lastFlush = now
+                    flushedHitCount = rawHits.count
+                    let ranked = rank(rawHits, latencies: measuredLatencies)
+                    let snapLatencies = measuredLatencies
+                    let snapCompleted = completed
+                    await MainActor.run {
+                        guard self.searchGeneration == generation else { return }
+                        self.candidates = ranked
+                        self.latenciesMs = snapLatencies
+                        self.searchedSourceCount = snapCompleted
+                    }
+                }
             }
+
+            if Task.isCancelled {
+                await MainActor.run {
+                    if self.searchGeneration == generation {
+                        self.isSearching = false
+                    }
+                }
+                return
+            }
+            let finalRanked = rank(rawHits, latencies: measuredLatencies)
+            let finalLatencies = measuredLatencies
+            let finalCompleted = completed
             await MainActor.run {
-                self.candidates = ranked
+                guard self.searchGeneration == generation else { return }
+                self.candidates = finalRanked
+                self.latenciesMs = finalLatencies
+                self.searchedSourceCount = finalCompleted
                 self.isSearching = false
             }
         }
@@ -220,6 +331,8 @@ struct PureReadChangeSourceSheet: View {
             statusMessage = "未找到对应书源配置"
             return
         }
+        searchTask?.cancel()
+        isSearching = false
         switchingID = item.id
         statusMessage = "正在拉取「\(source.bookSourceName)」目录并校验章节…"
         defer { switchingID = nil }
@@ -256,12 +369,19 @@ struct PureReadChangeSourceSheet: View {
             draft.currentChapterTitle = newChapters[matchedIndex].title
             draft.lastReadAt = Date()
 
-            // 若 bookUrl 发生变化，平滑迁移旧书架记录避免重复书籍
-            if currentBook.bookUrl != draft.bookUrl {
-                try? await container.libraryStore.deleteBook(bookUrl: currentBook.bookUrl)
-            }
+            // 先中止旧书源残留的离线下载与后台任务，避免切源后旧任务覆写状态
+            await container.prepareForSourceSwitch(oldBookUrl: currentBook.bookUrl)
+
+            // 零丢书事务顺序：先持久化新书与新目录，确认落盘成功后再迁移划线/书签/已读/AI图鉴并删除旧源记录
             try await container.libraryStore.upsertBook(draft)
             try await container.libraryStore.replaceChapters(newChapters, forBookUrl: draft.bookUrl)
+            if currentBook.bookUrl != draft.bookUrl {
+                await container.migrateBookMetadataAfterSourceSwitch(
+                    from: currentBook.bookUrl,
+                    to: draft.bookUrl
+                )
+                try? await container.libraryStore.deleteBook(bookUrl: currentBook.bookUrl)
+            }
             await container.reloadAll()
 
             Toast.show("已切换至「\(source.bookSourceName)」")
@@ -272,58 +392,19 @@ struct PureReadChangeSourceSheet: View {
         }
     }
 
-    /// 智能匹配目标书源章节：精确标题 -> 去噪标题 -> 章号提取 -> 同比例索引兜底。
-    static func matchChapterIndex(
+    /// 智能匹配目标书源章节（复用非隔离预编译匹配器，自动跳过卷标题）。
+    nonisolated static func matchChapterIndex(
         oldIndex: Int,
         oldTotal: Int,
         oldTitle: String?,
         newChapters: [PureReadChapter]
     ) -> Int {
-        guard !newChapters.isEmpty else { return 0 }
-        let normOld = normalizeTitle(oldTitle ?? "")
-        if !normOld.isEmpty {
-            // 1. 规范化标题完全一致（多个重名时取距离最近）
-            let exactMatches = newChapters.enumerated().filter { normalizeTitle($0.element.title) == normOld }
-            if let best = exactMatches.min(by: { abs($0.offset - oldIndex) < abs($1.offset - oldIndex) }) {
-                return best.offset
-            }
-            // 2. 包含匹配
-            let containsMatches = newChapters.enumerated().filter {
-                let n = normalizeTitle($0.element.title)
-                return !n.isEmpty && (n.contains(normOld) || normOld.contains(n))
-            }
-            if let best = containsMatches.min(by: { abs($0.offset - oldIndex) < abs($1.offset - oldIndex) }) {
-                return best.offset
-            }
-            // 3. 阿拉伯数字章号匹配
-            if let num = extractChapterNumber(oldTitle ?? "") {
-                let numMatches = newChapters.enumerated().filter { extractChapterNumber($0.element.title) == num }
-                if let best = numMatches.min(by: { abs($0.offset - oldIndex) < abs($1.offset - oldIndex) }) {
-                    return best.offset
-                }
-            }
-        }
-        // 4. 按全书阅读比例回退
-        guard oldTotal > 1 else { return min(max(0, oldIndex), newChapters.count - 1) }
-        let ratio = Double(oldIndex) / Double(max(1, oldTotal - 1))
-        let mapped = Int((ratio * Double(newChapters.count - 1)).rounded())
-        return min(max(0, mapped), newChapters.count - 1)
-    }
-
-    private static func normalizeTitle(_ raw: String) -> String {
-        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        s = s.replacingOccurrences(of: #"[（(\[【][^）)\]】]{1,20}[）)\]】]"#, with: "", options: .regularExpression)
-        s = s.replacingOccurrences(of: #"[\s　·•\-_—:：,，.。!！?？]+"#, with: "", options: .regularExpression)
-        return s.lowercased()
-    }
-
-    private static func extractChapterNumber(_ raw: String) -> Int? {
-        guard let regex = try? NSRegularExpression(pattern: #"第\s*(\d{1,5})\s*[章回节卷]"#),
-              let match = regex.firstMatch(in: raw, range: NSRange(raw.startIndex..., in: raw)),
-              let range = Range(match.range(at: 1), in: raw) else {
-            return nil
-        }
-        return Int(raw[range])
+        PureReadAppContainer.matchAlternativeChapterIndex(
+            oldIndex: oldIndex,
+            oldTotal: oldTotal,
+            oldTitle: oldTitle,
+            newChapters: newChapters
+        )
     }
 }
 
@@ -849,104 +930,778 @@ struct PureReadDictionarySheet: UIViewControllerRepresentable {
     func updateUIViewController(_ uiViewController: UIReferenceLibraryViewController, context: Context) {}
 }
 
+enum PureReadQuoteCardTemplate: String, CaseIterable, Identifiable, Sendable {
+    case xuanPaper
+    case minimalWhite
+    case midnightInk
+    case bambooGreen
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .xuanPaper: return "素雅宣纸"
+        case .minimalWhite: return "极简纯白"
+        case .midnightInk: return "深夜墨韵"
+        case .bambooGreen: return "青竹护眼"
+        }
+    }
+
+    var backgroundHex: UInt32 {
+        switch self {
+        case .xuanPaper: return 0xF7F1E3
+        case .minimalWhite: return 0xFFFFFF
+        case .midnightInk: return 0x171A20
+        case .bambooGreen: return 0xE7F1E7
+        }
+    }
+
+    var subtleTintHex: UInt32 {
+        switch self {
+        case .xuanPaper: return 0xEFE5CE
+        case .minimalWhite: return 0xF8F8FA
+        case .midnightInk: return 0x111318
+        case .bambooGreen: return 0xDCEADC
+        }
+    }
+
+    var borderHex: UInt32 {
+        switch self {
+        case .xuanPaper: return 0xD8CBB3
+        case .minimalWhite: return 0xE6E6E8
+        case .midnightInk: return 0x2E3440
+        case .bambooGreen: return 0xC2D7C3
+        }
+    }
+
+    var inkHex: UInt32 {
+        switch self {
+        case .xuanPaper: return 0x2D241C
+        case .minimalWhite: return 0x18181A
+        case .midnightInk: return 0xEAE7E0
+        case .bambooGreen: return 0x1E3224
+        }
+    }
+
+    var secondaryInkHex: UInt32 {
+        switch self {
+        case .xuanPaper: return 0x7A6D5D
+        case .minimalWhite: return 0x6E6E73
+        case .midnightInk: return 0x979EA8
+        case .bambooGreen: return 0x5A7361
+        }
+    }
+
+    var accentHex: UInt32 {
+        switch self {
+        case .xuanPaper: return 0xA87C4F
+        case .minimalWhite: return 0xC45B3F
+        case .midnightInk: return 0xD4AF6A
+        case .bambooGreen: return 0x467E5B
+        }
+    }
+
+    var noteSurfaceHex: UInt32 {
+        switch self {
+        case .xuanPaper: return 0xEFE6D3
+        case .minimalWhite: return 0xF5F5F7
+        case .midnightInk: return 0x222630
+        case .bambooGreen: return 0xDAE8DA
+        }
+    }
+
+    var hasDoubleFrame: Bool {
+        self == .xuanPaper
+    }
+
+    var swatchColor: Color {
+        Color(uiColor: Self.uiColor(backgroundHex))
+    }
+
+    var swatchAccent: Color {
+        Color(uiColor: Self.uiColor(accentHex))
+    }
+
+    fileprivate static func uiColor(_ hex: UInt32, alpha: CGFloat = 1) -> UIColor {
+        UIColor(
+            red: CGFloat((hex >> 16) & 0xFF) / 255.0,
+            green: CGFloat((hex >> 8) & 0xFF) / 255.0,
+            blue: CGFloat(hex & 0xFF) / 255.0,
+            alpha: alpha
+        )
+    }
+}
+
+struct PureReadQuoteCardData: Hashable, Identifiable, Sendable {
+    let id = UUID()
+    let quote: String
+    let note: String
+    let tags: [String]
+    let bookName: String
+    let bookAuthor: String
+    let chapterTitle: String
+    let createdAt: Date
+
+    init(
+        quote: String,
+        note: String = "",
+        tags: [String] = [],
+        bookName: String,
+        bookAuthor: String = "",
+        chapterTitle: String = "",
+        createdAt: Date = Date()
+    ) {
+        self.quote = quote
+        self.note = note
+        self.tags = tags
+        self.bookName = bookName
+        self.bookAuthor = bookAuthor
+        self.chapterTitle = chapterTitle
+        self.createdAt = createdAt
+    }
+
+    init(highlight: ReadingHighlight) {
+        self.quote = highlight.quote
+        self.note = highlight.note
+        self.tags = highlight.tags
+        self.bookName = highlight.bookName
+        self.bookAuthor = highlight.bookAuthor
+        self.chapterTitle = highlight.chapterTitle
+        self.createdAt = Date(timeIntervalSince1970: TimeInterval(highlight.createdAt) / 1_000.0)
+    }
+
+    var trimmedQuote: String {
+        quote.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var trimmedNote: String {
+        note.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var hasNote: Bool {
+        !trimmedNote.isEmpty
+    }
+
+    var hasChapter: Bool {
+        !chapterTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+}
+
+enum PureReadQuoteCardRenderer {
+    static let logicalWidth: CGFloat = 375
+    private static let minimumHeight: CGFloat = 468
+
+    private static let dateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy.MM.dd"
+        formatter.locale = Locale(identifier: "zh_Hans_CN")
+        return formatter
+    }()
+
+    static func render(
+        data: PureReadQuoteCardData,
+        template: PureReadQuoteCardTemplate,
+        showNote: Bool = true,
+        showChapter: Bool = true,
+        scale: CGFloat = 3.0
+    ) -> UIImage {
+        let width = logicalWidth
+        let outerInset: CGFloat = 18
+        let horizontalPadding: CGFloat = 38
+        let textWidth = width - horizontalPadding * 2
+
+        let bgColor = PureReadQuoteCardTemplate.uiColor(template.backgroundHex)
+        let tintColor = PureReadQuoteCardTemplate.uiColor(template.subtleTintHex)
+        let borderColor = PureReadQuoteCardTemplate.uiColor(template.borderHex)
+        let inkColor = PureReadQuoteCardTemplate.uiColor(template.inkHex)
+        let secondaryColor = PureReadQuoteCardTemplate.uiColor(template.secondaryInkHex)
+        let accentColor = PureReadQuoteCardTemplate.uiColor(template.accentHex)
+        let noteSurfaceColor = PureReadQuoteCardTemplate.uiColor(template.noteSurfaceHex)
+
+        let quoteText = data.trimmedQuote.isEmpty ? " " : data.trimmedQuote
+        let quoteFontSize: CGFloat = quoteText.count > 220 ? 16.5 : 18.5
+        let quoteFont = serifFont(size: quoteFontSize, bold: false)
+        let quoteParagraph = NSMutableParagraphStyle()
+        quoteParagraph.lineSpacing = 10
+        quoteParagraph.paragraphSpacing = 8
+        quoteParagraph.lineBreakMode = .byWordWrapping
+        let quoteAttributed = NSAttributedString(
+            string: quoteText,
+            attributes: [
+                .font: quoteFont,
+                .foregroundColor: inkColor,
+                .paragraphStyle: quoteParagraph
+            ]
+        )
+        let quoteSize = quoteAttributed.boundingRect(
+            with: CGSize(width: textWidth, height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            context: nil
+        ).integral.size
+
+        let displaysNote = showNote && data.hasNote
+        let noteHorizontalPadding: CGFloat = 14
+        let noteInnerWidth = textWidth - noteHorizontalPadding * 2 - 4
+        let noteHeaderAttributed = NSAttributedString(
+            string: "读后想法",
+            attributes: [
+                .font: UIFont.systemFont(ofSize: 11, weight: .semibold),
+                .foregroundColor: accentColor
+            ]
+        )
+        let noteParagraph = NSMutableParagraphStyle()
+        noteParagraph.lineSpacing = 6
+        noteParagraph.lineBreakMode = .byWordWrapping
+        let noteBodyAttributed = NSAttributedString(
+            string: data.trimmedNote,
+            attributes: [
+                .font: UIFont.systemFont(ofSize: 14, weight: .regular),
+                .foregroundColor: inkColor.withAlphaComponent(0.9),
+                .paragraphStyle: noteParagraph
+            ]
+        )
+        let noteBodySize = displaysNote
+            ? noteBodyAttributed.boundingRect(
+                with: CGSize(width: noteInnerWidth, height: .greatestFiniteMagnitude),
+                options: [.usesLineFragmentOrigin, .usesFontLeading],
+                context: nil
+            ).integral.size
+            : .zero
+        let noteBoxHeight: CGFloat = displaysNote ? (12 + 16 + 6 + noteBodySize.height + 12) : 0
+
+        let bookDisplay = data.bookName.isEmpty ? "阅读摘录" : "《\(data.bookName)》"
+        let titleParagraph = NSMutableParagraphStyle()
+        titleParagraph.lineSpacing = 4
+        titleParagraph.lineBreakMode = .byWordWrapping
+        let bookTitleAttributed = NSAttributedString(
+            string: bookDisplay,
+            attributes: [
+                .font: serifFont(size: 15.5, bold: true),
+                .foregroundColor: inkColor,
+                .paragraphStyle: titleParagraph
+            ]
+        )
+        let bookTitleSize = bookTitleAttributed.boundingRect(
+            with: CGSize(width: textWidth, height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            context: nil
+        ).integral.size
+
+        var metaParts: [String] = []
+        let author = data.bookAuthor.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !author.isEmpty { metaParts.append(author) }
+        let chapter = data.chapterTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if showChapter && !chapter.isEmpty { metaParts.append(chapter) }
+        if !data.tags.isEmpty {
+            metaParts.append(data.tags.prefix(3).map { "#\($0)" }.joined(separator: " "))
+        }
+        let metaText = metaParts.joined(separator: " · ")
+        let metaParagraph = NSMutableParagraphStyle()
+        metaParagraph.lineSpacing = 3
+        metaParagraph.lineBreakMode = .byTruncatingTail
+        let metaAttributed = NSAttributedString(
+            string: metaText,
+            attributes: [
+                .font: UIFont.systemFont(ofSize: 12.5, weight: .regular),
+                .foregroundColor: secondaryColor,
+                .paragraphStyle: metaParagraph
+            ]
+        )
+        let metaSize = metaText.isEmpty
+            ? .zero
+            : metaAttributed.boundingRect(
+                with: CGSize(width: textWidth, height: 38),
+                options: [.usesLineFragmentOrigin, .usesFontLeading],
+                context: nil
+            ).integral.size
+
+        let topPadding: CGFloat = 44
+        let quoteMarkHeight: CGFloat = 34
+        let afterQuoteSpacing: CGFloat = displaysNote ? 22 : 28
+        let afterNoteSpacing: CGFloat = displaysNote ? 26 : 0
+        let dividerBlockHeight: CGFloat = 24
+        let metaTopSpacing: CGFloat = 14
+        let metaInternalSpacing: CGFloat = metaText.isEmpty ? 0 : 6
+        let colophonTopSpacing: CGFloat = 32
+        let colophonHeight: CGFloat = 30
+        let bottomPadding: CGFloat = 34
+
+        let naturalHeight = topPadding
+            + quoteMarkHeight
+            + quoteSize.height
+            + afterQuoteSpacing
+            + noteBoxHeight
+            + afterNoteSpacing
+            + dividerBlockHeight
+            + metaTopSpacing
+            + bookTitleSize.height
+            + metaInternalSpacing
+            + metaSize.height
+            + colophonTopSpacing
+            + colophonHeight
+            + bottomPadding
+
+        let totalHeight = max(minimumHeight, ceil(naturalHeight))
+        let extraBreathing = max(0, totalHeight - naturalHeight)
+
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = scale
+        format.opaque = true
+
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: width, height: totalHeight), format: format)
+        return renderer.image { rendererContext in
+            let cg = rendererContext.cgContext
+            let canvas = CGRect(x: 0, y: 0, width: width, height: totalHeight)
+
+            // 纸张纵向柔光渐变
+            let colorSpace = CGColorSpaceCreateDeviceRGB()
+            if let gradient = CGGradient(
+                colorsSpace: colorSpace,
+                colors: [bgColor.cgColor, tintColor.cgColor] as CFArray,
+                locations: [0.0, 1.0]
+            ) {
+                cg.drawLinearGradient(
+                    gradient,
+                    start: CGPoint(x: 0, y: 0),
+                    end: CGPoint(x: 0, y: totalHeight),
+                    options: []
+                )
+            } else {
+                bgColor.setFill()
+                cg.fill(canvas)
+            }
+
+            // 出版级边框（宣纸含内层细双线框）
+            let outerFrame = canvas.insetBy(dx: outerInset, dy: outerInset)
+            borderColor.setStroke()
+            let outerPath = UIBezierPath(roundedRect: outerFrame, cornerRadius: 8)
+            outerPath.lineWidth = 1.0
+            outerPath.stroke()
+
+            if template.hasDoubleFrame {
+                let innerFrame = outerFrame.insetBy(dx: 4, dy: 4)
+                borderColor.withAlphaComponent(0.65).setStroke()
+                let innerPath = UIBezierPath(roundedRect: innerFrame, cornerRadius: 5)
+                innerPath.lineWidth = 0.6
+                innerPath.stroke()
+            }
+
+            // 右上角朱印圆点
+            let cornerMarkRect = CGRect(x: width - outerInset - 22, y: outerInset + 14, width: 8, height: 8)
+            accentColor.withAlphaComponent(0.28).setFill()
+            UIBezierPath(ovalIn: cornerMarkRect).fill()
+
+            var cursorY = topPadding + extraBreathing * 0.25
+
+            // 装饰大引号
+            let quoteMark = NSAttributedString(
+                string: "“",
+                attributes: [
+                    .font: UIFont(name: "Georgia-Bold", size: 54) ?? serifFont(size: 54, bold: true),
+                    .foregroundColor: accentColor.withAlphaComponent(0.38)
+                ]
+            )
+            quoteMark.draw(at: CGPoint(x: horizontalPadding - 4, y: cursorY - 12))
+            cursorY += quoteMarkHeight
+
+            // 正文宋体摘录
+            quoteAttributed.draw(in: CGRect(x: horizontalPadding, y: cursorY, width: textWidth, height: quoteSize.height + 4))
+            cursorY += quoteSize.height + afterQuoteSpacing
+
+            // 读后想法内嵌卡
+            if displaysNote {
+                let noteRect = CGRect(x: horizontalPadding, y: cursorY, width: textWidth, height: noteBoxHeight)
+                noteSurfaceColor.setFill()
+                UIBezierPath(roundedRect: noteRect, cornerRadius: 10).fill()
+
+                let accentBarRect = CGRect(x: noteRect.minX + 10, y: noteRect.minY + 12, width: 3, height: noteRect.height - 24)
+                accentColor.withAlphaComponent(0.85).setFill()
+                UIBezierPath(roundedRect: accentBarRect, cornerRadius: 1.5).fill()
+
+                let textX = noteRect.minX + 20
+                noteHeaderAttributed.draw(at: CGPoint(x: textX, y: noteRect.minY + 11))
+                noteBodyAttributed.draw(
+                    in: CGRect(
+                        x: textX,
+                        y: noteRect.minY + 32,
+                        width: noteInnerWidth,
+                        height: noteBodySize.height + 4
+                    )
+                )
+                cursorY += noteBoxHeight + afterNoteSpacing
+            }
+
+            cursorY += extraBreathing * 0.75
+
+            // 居中菱形分隔饰线（— ◆ —）
+            let dividerY = cursorY + dividerBlockHeight / 2
+            let centerX = width / 2
+            let diamondRadius: CGFloat = 3.5
+
+            borderColor.setStroke()
+            let leftLine = UIBezierPath()
+            leftLine.move(to: CGPoint(x: horizontalPadding, y: dividerY))
+            leftLine.addLine(to: CGPoint(x: centerX - 12, y: dividerY))
+            leftLine.lineWidth = 0.75
+            leftLine.stroke()
+
+            let rightLine = UIBezierPath()
+            rightLine.move(to: CGPoint(x: centerX + 12, y: dividerY))
+            rightLine.addLine(to: CGPoint(x: width - horizontalPadding, y: dividerY))
+            rightLine.lineWidth = 0.75
+            rightLine.stroke()
+
+            let diamond = UIBezierPath()
+            diamond.move(to: CGPoint(x: centerX, y: dividerY - diamondRadius))
+            diamond.addLine(to: CGPoint(x: centerX + diamondRadius, y: dividerY))
+            diamond.addLine(to: CGPoint(x: centerX, y: dividerY + diamondRadius))
+            diamond.addLine(to: CGPoint(x: centerX - diamondRadius, y: dividerY))
+            diamond.close()
+            accentColor.withAlphaComponent(0.65).setFill()
+            diamond.fill()
+
+            cursorY += dividerBlockHeight + metaTopSpacing
+
+            // 书名与作者/章节
+            bookTitleAttributed.draw(
+                in: CGRect(x: horizontalPadding, y: cursorY, width: textWidth, height: bookTitleSize.height + 2)
+            )
+            cursorY += bookTitleSize.height
+
+            if !metaText.isEmpty {
+                cursorY += metaInternalSpacing
+                metaAttributed.draw(
+                    in: CGRect(x: horizontalPadding, y: cursorY, width: textWidth, height: metaSize.height + 2)
+                )
+            }
+
+            // 底部书牌落款
+            let footerY = totalHeight - bottomPadding - colophonHeight
+            let footerRule = UIBezierPath()
+            footerRule.move(to: CGPoint(x: horizontalPadding, y: footerY))
+            footerRule.addLine(to: CGPoint(x: width - horizontalPadding, y: footerY))
+            footerRule.lineWidth = 0.5
+            borderColor.withAlphaComponent(0.75).setStroke()
+            footerRule.stroke()
+
+            let colophonBaselineY = footerY + 12
+            let iconConfig = UIImage.SymbolConfiguration(pointSize: 10.5, weight: .medium)
+            if let bookIcon = UIImage(systemName: "book.closed.fill", withConfiguration: iconConfig)?
+                .withTintColor(accentColor.withAlphaComponent(0.85), renderingMode: .alwaysOriginal) {
+                bookIcon.draw(in: CGRect(x: horizontalPadding, y: colophonBaselineY + 1, width: 12, height: 12))
+            }
+
+            let colophonAttributed = NSAttributedString(
+                string: "纯阅",
+                attributes: [
+                    .font: UIFont.systemFont(ofSize: 11.5, weight: .medium),
+                    .foregroundColor: secondaryColor
+                ]
+            )
+            colophonAttributed.draw(at: CGPoint(x: horizontalPadding + 17, y: colophonBaselineY))
+
+            let dateText = dateFormatter.string(from: data.createdAt)
+            let dateAttributed = NSAttributedString(
+                string: dateText,
+                attributes: [
+                    .font: UIFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular),
+                    .foregroundColor: secondaryColor.withAlphaComponent(0.82)
+                ]
+            )
+            let dateSize = dateAttributed.size()
+            dateAttributed.draw(
+                at: CGPoint(x: width - horizontalPadding - dateSize.width, y: colophonBaselineY + 0.5)
+            )
+        }
+    }
+
+    private static func serifFont(size: CGFloat, bold: Bool) -> UIFont {
+        if bold {
+            if let font = UIFont(name: "STSongti-SC-Bold", size: size) { return font }
+            return UIFont.systemFont(ofSize: size, weight: .semibold)
+        } else {
+            if let font = UIFont(name: "STSongti-SC-Regular", size: size) { return font }
+            return UIFont.systemFont(ofSize: size, weight: .regular)
+        }
+    }
+}
+
+@MainActor
+private final class PureReadQuoteCardPhotoSaver: NSObject {
+    private static var activeSavers: Set<PureReadQuoteCardPhotoSaver> = []
+    private let completion: @MainActor (String?) -> Void
+
+    init(completion: @escaping @MainActor (String?) -> Void) {
+        self.completion = completion
+    }
+
+    func save(_ image: UIImage) {
+        Self.activeSavers.insert(self)
+        UIImageWriteToSavedPhotosAlbum(
+            image,
+            self,
+            #selector(handleSave(_:didFinishSavingWithError:contextInfo:)),
+            nil
+        )
+    }
+
+    @objc nonisolated private func handleSave(
+        _ image: UIImage,
+        didFinishSavingWithError error: Error?,
+        contextInfo: UnsafeRawPointer?
+    ) {
+        let message = error?.localizedDescription
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            Self.activeSavers.remove(self)
+            self.completion(message)
+        }
+    }
+}
+
+/// 出版级金句分享卡片页（阅读器与知识库统一使用）：四套典雅模板、所见即所得 3x 高清渲染、保存到相册、系统图片分享与文案复制。
 struct PureReadReaderQuoteCardSheet: View {
+    private struct ShareableQuoteImage: Identifiable {
+        let id = UUID()
+        let image: UIImage
+    }
+
     @Environment(\.dismiss) private var dismiss
 
-    let bookName: String
-    let author: String
-    let chapterTitle: String
-    let quote: String
-    @State private var cardStyleIndex = 0
+    let data: PureReadQuoteCardData
+    @State private var selectedTemplate: PureReadQuoteCardTemplate = .xuanPaper
+    @State private var showNote = true
+    @State private var showChapter = true
+    @State private var previewImage: UIImage? = nil
+    @State private var shareItem: ShareableQuoteImage? = nil
+    @State private var isSavingPhoto = false
 
-    private let styles: [(name: String, bg: Color, fg: Color, sub: Color)] = [
-        ("纸墨", Color(red: 0.98, green: 0.97, blue: 0.94), Color(red: 0.14, green: 0.14, blue: 0.14), Color(red: 0.46, green: 0.44, blue: 0.41)),
-        ("羊皮", Color(red: 0.95, green: 0.91, blue: 0.82), Color(red: 0.18, green: 0.15, blue: 0.12), Color(red: 0.48, green: 0.42, blue: 0.34)),
-        ("墨夜", Color(red: 0.11, green: 0.11, blue: 0.13), Color(red: 0.92, green: 0.92, blue: 0.94), Color(red: 0.62, green: 0.62, blue: 0.66))
-    ]
+    init(data: PureReadQuoteCardData) {
+        self.data = data
+    }
+
+    init(highlight: ReadingHighlight) {
+        self.data = PureReadQuoteCardData(highlight: highlight)
+    }
+
+    init(
+        bookName: String,
+        author: String,
+        chapterTitle: String,
+        quote: String,
+        note: String = ""
+    ) {
+        self.data = PureReadQuoteCardData(
+            quote: quote,
+            note: note,
+            bookName: bookName,
+            bookAuthor: author,
+            chapterTitle: chapterTitle
+        )
+    }
+
+    private var renderKey: String {
+        "\(selectedTemplate.rawValue)|\(showNote)|\(showChapter)|\(data.quote.hashValue)|\(data.note.hashValue)"
+    }
 
     var body: some View {
         ReadingNavigationStack {
-            VStack(spacing: 18) {
-                let s = styles[cardStyleIndex]
-                VStack(alignment: .leading, spacing: 18) {
-                    Image(systemName: "quote.opening")
-                        .font(.title2)
-                        .foregroundStyle(s.sub.opacity(0.6))
-
-                    Text(quote)
-                        .font(.system(size: 18, weight: .regular, design: .serif))
-                        .foregroundStyle(s.fg)
-                        .lineSpacing(8)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    Rectangle()
-                        .fill(s.sub.opacity(0.25))
-                        .frame(height: 0.5)
-
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("《\(bookName)》")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(s.fg)
-                            Text([author, chapterTitle].filter { !$0.isEmpty }.joined(separator: " · "))
-                                .font(.caption)
-                                .foregroundStyle(s.sub)
-                                .lineLimit(1)
-                        }
-                        Spacer()
-                        Text("纯阅摘录")
-                            .font(.caption2)
-                            .foregroundStyle(s.sub.opacity(0.8))
+            VStack(spacing: 0) {
+                ScrollView {
+                    VStack(spacing: 20) {
+                        cardPreview
+                            .padding(.top, 16)
+                            .padding(.horizontal, 20)
                     }
+                    .frame(maxWidth: .infinity)
+                    .padding(.bottom, 20)
                 }
-                .padding(24)
-                .background(s.bg, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 20, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.6)
-                }
-                .shadow(color: .black.opacity(0.08), radius: 14, y: 4)
+                .background(ReadingTheme.flatCard.opacity(0.45))
 
-                HStack(spacing: 10) {
-                    ForEach(Array(styles.enumerated()), id: \.offset) { idx, item in
-                        Button {
-                            cardStyleIndex = idx
-                        } label: {
-                            Text(item.name)
-                                .font(.caption.weight(cardStyleIndex == idx ? .semibold : .regular))
-                                .foregroundStyle(cardStyleIndex == idx ? ReadingTheme.onAccent : ReadingTheme.ink)
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 7)
-                                .background(cardStyleIndex == idx ? ReadingTheme.accentFill : ReadingTheme.flatCard, in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-
-                Button {
-                    let formatted = "「\(quote)」\n—— \(author.isEmpty ? "" : "\(author) ")《\(bookName)》· \(chapterTitle)"
-                    UIPasteboard.general.string = formatted
-                    Toast.show("已复制金句卡片文案")
-                } label: {
-                    Label("复制金句文案", systemImage: "doc.on.doc")
-                        .font(.subheadline.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                }
-                .readingProminentButtonStyle()
-
-                Spacer(minLength: 0)
+                controlPanel
             }
-            .padding(20)
-            .background(ReadingTheme.canvas.ignoresSafeArea())
-            .navigationTitle("金句卡")
+            .navigationTitle("金句分享")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { dismiss() }
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        let authorPrefix = data.bookAuthor.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            ? ""
+                            : "\(data.bookAuthor) "
+                        let chapterSuffix = (showChapter && data.hasChapter) ? " · \(data.chapterTitle)" : ""
+                        let noteSuffix = (showNote && data.hasNote) ? "\n\n想法：\(data.trimmedNote)" : ""
+                        let formatted = "「\(data.trimmedQuote)」\(noteSuffix)\n—— \(authorPrefix)《\(data.bookName)》\(chapterSuffix)"
+                        UIPasteboard.general.string = formatted
+                        Toast.show("已复制金句文案")
+                    } label: {
+                        Label("复制文案", systemImage: "doc.on.doc")
+                    }
                 }
             }
+            .onAppear { refreshPreview() }
+            .onChange(of: renderKey) { _ in refreshPreview() }
+            .sheet(item: $shareItem) { item in
+                PureReadActivityShareSheet(items: [item.image])
+            }
         }
-        .readingScrollableHalfSheet(fraction: 0.68)
+    }
+
+    private var cardPreview: some View {
+        Group {
+            if let previewImage {
+                Image(uiImage: previewImage)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxWidth: 420)
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .shadow(color: .black.opacity(0.14), radius: 18, y: 8)
+                    .accessibilityLabel("金句卡片预览：\(data.trimmedQuote)，出自\(data.bookName)，模板\(selectedTemplate.title)")
+            } else {
+                ProgressView()
+                    .frame(width: 300, height: 380)
+            }
+        }
+    }
+
+    private var controlPanel: some View {
+        VStack(spacing: 14) {
+            Divider()
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 10) {
+                    ForEach(PureReadQuoteCardTemplate.allCases) { template in
+                        let selected = selectedTemplate == template
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                selectedTemplate = template
+                            }
+                        } label: {
+                            HStack(spacing: 8) {
+                                Circle()
+                                    .fill(template.swatchColor)
+                                    .frame(width: 20, height: 20)
+                                    .overlay {
+                                        Circle()
+                                            .strokeBorder(template.swatchAccent, lineWidth: 1.5)
+                                    }
+                                Text(template.title)
+                                    .font(.subheadline.weight(selected ? .semibold : .regular))
+                                    .foregroundStyle(ReadingTheme.ink)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(
+                                selected ? ReadingTheme.accentSoft : ReadingTheme.flatCard,
+                                in: Capsule()
+                            )
+                            .overlay {
+                                Capsule()
+                                    .strokeBorder(
+                                        selected ? ReadingTheme.accent : ReadingTheme.separator,
+                                        lineWidth: selected ? 1.5 : 0.75
+                                    )
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
+
+            if data.hasNote || data.hasChapter {
+                HStack(spacing: 10) {
+                    if data.hasNote {
+                        toggleChip(title: "显示想法", isOn: $showNote)
+                    }
+                    if data.hasChapter {
+                        toggleChip(title: "显示章节", isOn: $showChapter)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 16)
+            }
+
+            HStack(spacing: 12) {
+                Button {
+                    saveToPhotoLibrary()
+                } label: {
+                    Label(isSavingPhoto ? "正在保存…" : "保存到相册", systemImage: "square.and.arrow.down")
+                        .font(.subheadline.weight(.medium))
+                        .frame(maxWidth: .infinity, minHeight: 42)
+                }
+                .readingSecondaryButtonStyle()
+                .disabled(isSavingPhoto)
+
+                Button {
+                    shareItem = ShareableQuoteImage(image: highResCardImage())
+                } label: {
+                    Label("分享图片", systemImage: "square.and.arrow.up")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity, minHeight: 42)
+                }
+                .readingProminentButtonStyle()
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 14)
+        }
+        .background(ReadingTheme.canvas)
+    }
+
+    private func toggleChip(title: String, isOn: Binding<Bool>) -> some View {
+        Button {
+            isOn.wrappedValue.toggle()
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: isOn.wrappedValue ? "checkmark.circle.fill" : "circle")
+                    .font(.caption)
+                Text(title)
+                    .font(.caption.weight(.medium))
+            }
+            .foregroundStyle(isOn.wrappedValue ? ReadingTheme.accent : ReadingTheme.secondaryInk)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(ReadingTheme.flatCard, in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func refreshPreview() {
+        previewImage = PureReadQuoteCardRenderer.render(
+            data: data,
+            template: selectedTemplate,
+            showNote: showNote,
+            showChapter: showChapter,
+            scale: 2.0
+        )
+    }
+
+    private func highResCardImage() -> UIImage {
+        PureReadQuoteCardRenderer.render(
+            data: data,
+            template: selectedTemplate,
+            showNote: showNote,
+            showChapter: showChapter,
+            scale: 3.0
+        )
+    }
+
+    private func saveToPhotoLibrary() {
+        guard !isSavingPhoto else { return }
+        isSavingPhoto = true
+        let image = highResCardImage()
+        let saver = PureReadQuoteCardPhotoSaver { errorMessage in
+            isSavingPhoto = false
+            if let errorMessage {
+                Toast.show("保存失败：\(errorMessage)", kind: .warning)
+            } else {
+                Toast.show("已保存到相册")
+            }
+        }
+        saver.save(image)
     }
 }
 
@@ -1035,5 +1790,182 @@ struct PureReadFloatingAIOrb: View {
             )
             .coordinateSpace(name: "readerAIOrbSpace")
         }
+    }
+}
+
+// MARK: - EPUB 内联插图全屏缩放灯箱（1x–4x 捏合/双击缩放 + 夜间柔光防刺眼开关）
+
+struct PureReadImageLightboxOverlay: View {
+    let image: UIImage
+    let caption: String
+    let defaultSoftenInDark: Bool
+    let onClose: () -> Void
+
+    @State private var scale: CGFloat = 1.0
+    @State private var liveMagnification: CGFloat = 1.0
+    @State private var offset: CGSize = .zero
+    @State private var liveDrag: CGSize = .zero
+    @State private var softenBrightness: Bool = false
+
+    private var effectiveScale: CGFloat {
+        min(4.0, max(1.0, scale * liveMagnification))
+    }
+
+    /// 过滤空串与内部图片文件名（如 img_001.png），仅展示有意义的插图说明。
+    private var displayCaption: String? {
+        let trimmed = caption.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let lower = trimmed.lowercased()
+        let imageExtensions = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg", ".heic", ".avif", ".tif", ".tiff"]
+        let looksLikeInternalFilename = imageExtensions.contains(where: { lower.hasSuffix($0) })
+            && !trimmed.contains(" ")
+            && trimmed.unicodeScalars.allSatisfy { $0.isASCII }
+        return looksLikeInternalFilename ? nil : trimmed
+    }
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.95)
+                .ignoresSafeArea()
+                .onTapGesture {
+                    if effectiveScale <= 1.02 {
+                        onClose()
+                    }
+                }
+
+            GeometryReader { geo in
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .brightness(softenBrightness ? -0.18 : 0)
+                    .scaleEffect(effectiveScale)
+                    .offset(
+                        x: offset.width + liveDrag.width,
+                        y: offset.height + liveDrag.height
+                    )
+                    .frame(width: geo.size.width, height: geo.size.height)
+                    .contentShape(Rectangle())
+                    .gesture(
+                        MagnificationGesture()
+                            .onChanged { value in
+                                liveMagnification = value
+                            }
+                            .onEnded { value in
+                                let next = min(4.0, max(1.0, scale * value))
+                                withAnimation(.spring(response: 0.25, dampingFraction: 0.86)) {
+                                    scale = next
+                                    liveMagnification = 1.0
+                                    if next <= 1.02 {
+                                        scale = 1.0
+                                        offset = .zero
+                                    }
+                                }
+                            }
+                    )
+                    .simultaneousGesture(
+                        DragGesture()
+                            .onChanged { value in
+                                guard effectiveScale > 1.02 else { return }
+                                liveDrag = value.translation
+                            }
+                            .onEnded { value in
+                                guard effectiveScale > 1.02 else {
+                                    liveDrag = .zero
+                                    return
+                                }
+                                let maxX = geo.size.width * (effectiveScale - 1) * 0.5
+                                let maxY = geo.size.height * (effectiveScale - 1) * 0.5
+                                let clampedX = min(maxX, max(-maxX, offset.width + value.translation.width))
+                                let clampedY = min(maxY, max(-maxY, offset.height + value.translation.height))
+                                withAnimation(.spring(response: 0.25, dampingFraction: 0.88)) {
+                                    offset = CGSize(width: clampedX, height: clampedY)
+                                    liveDrag = .zero
+                                }
+                            }
+                    )
+                    .onTapGesture(count: 2) {
+                        withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
+                            if scale > 1.2 {
+                                scale = 1.0
+                                offset = .zero
+                            } else {
+                                scale = 2.4
+                            }
+                        }
+                    }
+            }
+
+            VStack {
+                HStack(spacing: 12) {
+                    Button {
+                        onClose()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 34, height: 34)
+                            .background(Color.white.opacity(0.16), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("关闭插图预览")
+
+                    if let visibleCaption = displayCaption {
+                        Text(visibleCaption)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.white.opacity(0.84))
+                            .lineLimit(1)
+                    }
+
+                    Spacer()
+
+                    if effectiveScale > 1.05 {
+                        Button {
+                            withAnimation(.spring(response: 0.25, dampingFraction: 0.86)) {
+                                scale = 1.0
+                                offset = .zero
+                            }
+                        } label: {
+                            Text(String(format: "%.1fx", effectiveScale))
+                                .font(.caption2.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(Color.white.opacity(0.18), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            softenBrightness.toggle()
+                        }
+                    } label: {
+                        Label(softenBrightness ? "已柔光" : "夜间柔光", systemImage: softenBrightness ? "moon.fill" : "sun.max")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(
+                                softenBrightness ? ReadingTheme.coral.opacity(0.76) : Color.white.opacity(0.16),
+                                in: Capsule()
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 12)
+
+                Spacer()
+
+                Text("双指缩放（1x–4x）· 双击快速放大")
+                    .font(.caption2)
+                    .foregroundStyle(.white.opacity(0.55))
+                    .padding(.bottom, 20)
+            }
+        }
+        .onAppear {
+            softenBrightness = defaultSoftenInDark
+        }
+        .transition(.opacity)
     }
 }

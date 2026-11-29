@@ -1,3 +1,4 @@
+import PureReadFoundation
 import PureReadModels
 import SwiftUI
 import UIKit
@@ -260,8 +261,15 @@ struct PureReadComicReaderView: View {
         .navigationBarBackButtonHidden(true)
         .readingHideNavBar()
         .readingHideTabBar()
-        .onAppear { container.isReaderPresented = true }
-        .onDisappear { container.isReaderPresented = false }
+        .onAppear {
+            container.isReaderPresented = true
+            PureReadCrashReporter.shared.setBreadcrumb("comic.open 《\(book.name)》 page=\(book.currentChapterIndex + 1)")
+            PureReadDiagnostics.shared.record(.info, category: "reader", message: "打开漫画：《\(book.name)》")
+        }
+        .onDisappear {
+            container.isReaderPresented = false
+            PureReadCrashReporter.shared.setBreadcrumb("bookshelf")
+        }
         .task {
             pageURLs = await container.localBookStore.comicPageURLs(bookUrl: book.bookUrl)
             currentPageIndex = min(max(0, book.currentChapterIndex), max(0, pageURLs.count - 1))

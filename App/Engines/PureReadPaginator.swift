@@ -54,7 +54,7 @@ enum PureReadReaderFont: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-/// 简繁转换模式。
+/// 简繁转换模式（自动保护 `[[IMG:...]]` 插图标记与 `[注N]` 脚注标记不被误转）。
 enum PureReadChineseConvertMode: String, CaseIterable, Identifiable, Sendable {
     case original = "原文"
     case simplified = "转简体"
@@ -62,18 +62,46 @@ enum PureReadChineseConvertMode: String, CaseIterable, Identifiable, Sendable {
 
     var id: String { rawValue }
 
+    private static let protectedTokenRegex = try? NSRegularExpression(pattern: #"\[\[IMG:[^\]]+\]\]|\[注\d+\]"#)
+
     func convert(_ text: String) -> String {
+        let transformName: CFString
         switch self {
         case .original: return text
-        case .simplified:
-            let mutable = NSMutableString(string: text)
-            CFStringTransform(mutable, nil, "Traditional-Simplified" as CFString, false)
-            return mutable as String
-        case .traditional:
-            let mutable = NSMutableString(string: text)
-            CFStringTransform(mutable, nil, "Simplified-Traditional" as CFString, false)
+        case .simplified: transformName = "Traditional-Simplified" as CFString
+        case .traditional: transformName = "Simplified-Traditional" as CFString
+        }
+        guard !text.isEmpty else { return text }
+
+        func transformPlain(_ segment: String) -> String {
+            guard !segment.isEmpty else { return segment }
+            let mutable = NSMutableString(string: segment)
+            CFStringTransform(mutable, nil, transformName, false)
             return mutable as String
         }
+
+        if (text.contains("[[IMG:") || text.contains("[注")), let regex = Self.protectedTokenRegex {
+            let ns = text as NSString
+            let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
+            if !matches.isEmpty {
+                var result = ""
+                result.reserveCapacity(text.count)
+                var cursor = 0
+                for match in matches {
+                    if match.range.location > cursor {
+                        let segment = ns.substring(with: NSRange(location: cursor, length: match.range.location - cursor))
+                        result += transformPlain(segment)
+                    }
+                    result += ns.substring(with: match.range)
+                    cursor = NSMaxRange(match.range)
+                }
+                if cursor < ns.length {
+                    result += transformPlain(ns.substring(from: cursor))
+                }
+                return result
+            }
+        }
+        return transformPlain(text)
     }
 }
 
@@ -117,6 +145,157 @@ struct PureReadTypographySpec: Equatable, Sendable {
     }
 }
 
+extension NSAttributedString.Key {
+    static let pureReadFootnoteLabel = NSAttributedString.Key("PureReadFootnoteLabel")
+    static let pureReadImageFilename = NSAttributedString.Key("PureReadImageFilename")
+    static let pureReadImageAlt = NSAttributedString.Key("PureReadImageAlt")
+}
+
+/// 正文中已识别实体（人物 / 势力 / 器物 / 设定）的非重排虚线下划线标记（UTF-16 `NSRange` 坐标与整章 `fullText` 一致）。
+struct PureReadInlineEntityMark: Hashable, Sendable {
+    let entityID: String
+    let isLore: Bool
+    let range: NSRange
+}
+
+/// 非重排实体虚线下划线 `NSLayoutManager`：
+/// 在 `drawBackground` 阶段紧贴字符行底绘制 1pt 圆帽虚线，绝不改动 `textStorage`，零重排、零行高跳动；
+/// 同时服务于主正文 `UITextView` 与离屏分页/3D 卷页快照。
+final class PureReadEntityUnderlineLayoutManager: NSLayoutManager {
+    private var entityMarks: [PureReadInlineEntityMark] = []
+    private var underlineColor: UIColor = UIColor.label.withAlphaComponent(0.38)
+    private var loreUnderlineColor: UIColor = PureReadEntityUnderlineLayoutManager.derivedLoreColor(
+        from: UIColor.label.withAlphaComponent(0.38)
+    )
+    private var lastColorKey: String = ""
+
+    func updateEntityMarks(_ marks: [PureReadInlineEntityMark], color: UIColor) {
+        let colorKey = PureReadPaginator.rgbaCacheKey(color)
+        guard marks != entityMarks || colorKey != lastColorKey else { return }
+        entityMarks = marks
+        underlineColor = color
+        loreUnderlineColor = Self.derivedLoreColor(from: color)
+        lastColorKey = colorKey
+        if let storage = textStorage, storage.length > 0 {
+            invalidateDisplay(forCharacterRange: NSRange(location: 0, length: storage.length))
+        }
+    }
+
+    func entityID(atCharacterIndex charIndex: Int) -> String? {
+        guard charIndex >= 0, !entityMarks.isEmpty else { return nil }
+        for mark in entityMarks {
+            if mark.range.location != NSNotFound,
+               mark.range.length > 0,
+               NSLocationInRange(charIndex, mark.range) {
+                return mark.entityID
+            }
+        }
+        return nil
+    }
+
+    override func drawBackground(forGlyphRange glyphsToShow: NSRange, at origin: CGPoint) {
+        super.drawBackground(forGlyphRange: glyphsToShow, at: origin)
+        guard !entityMarks.isEmpty,
+              glyphsToShow.length > 0,
+              let storage = textStorage,
+              storage.length > 0,
+              let ctx = UIGraphicsGetCurrentContext() else {
+            return
+        }
+
+        let visibleCharRange = characterRange(forGlyphRange: glyphsToShow, actualGlyphRange: nil)
+        guard visibleCharRange.location != NSNotFound, visibleCharRange.length > 0 else { return }
+        let visibleEnd = NSMaxRange(visibleCharRange)
+        let totalGlyphs = numberOfGlyphs
+        guard totalGlyphs > 0 else { return }
+
+        var savedState = false
+        for mark in entityMarks {
+            guard mark.range.location != NSNotFound, mark.range.length > 0 else { continue }
+            let clampedLoc = max(0, min(mark.range.location, storage.length))
+            let clampedEnd = max(clampedLoc, min(NSMaxRange(mark.range), storage.length))
+            guard clampedEnd > clampedLoc else { continue }
+            guard clampedEnd > visibleCharRange.location && clampedLoc < visibleEnd else { continue }
+
+            let intersectLoc = max(clampedLoc, visibleCharRange.location)
+            let intersectEnd = min(clampedEnd, visibleEnd)
+            let safeCharRange = NSRange(location: intersectLoc, length: intersectEnd - intersectLoc)
+            guard safeCharRange.length > 0 else { continue }
+
+            let markGlyphRange = glyphRange(forCharacterRange: safeCharRange, actualCharacterRange: nil)
+            guard markGlyphRange.location != NSNotFound,
+                  markGlyphRange.length > 0,
+                  NSMaxRange(markGlyphRange) <= totalGlyphs else {
+                continue
+            }
+            guard let container = textContainer(forGlyphAt: markGlyphRange.location, effectiveRange: nil) ?? textContainers.first else {
+                continue
+            }
+
+            if !savedState {
+                ctx.saveGState()
+                ctx.setLineWidth(1.0)
+                ctx.setLineCap(.round)
+                ctx.setLineDash(phase: 0, lengths: [1.5, 2.5])
+                savedState = true
+            }
+
+            let fontLineH = (storage.attribute(.font, at: clampedLoc, effectiveRange: nil) as? UIFont)?.lineHeight
+            var strokeColor = mark.isLore ? loreUnderlineColor : underlineColor
+            if let fg = storage.attribute(.foregroundColor, at: clampedLoc, effectiveRange: nil) as? UIColor {
+                let fgAlpha = fg.cgColor.alpha
+                if fgAlpha < 0.8 {
+                    strokeColor = strokeColor.withAlphaComponent(strokeColor.cgColor.alpha * max(0.35, fgAlpha))
+                }
+            }
+            ctx.setStrokeColor(strokeColor.cgColor)
+
+            enumerateEnclosingRects(
+                forGlyphRange: markGlyphRange,
+                withinSelectedGlyphRange: NSRange(location: NSNotFound, length: 0),
+                in: container
+            ) { rect, _ in
+                guard rect.width > 1, rect.height > 1 else { return }
+                let lineH = fontLineH.map { min(rect.height, $0) } ?? rect.height
+                let y = origin.y + rect.minY + lineH - 0.5
+                let x1 = origin.x + rect.minX + 0.5
+                let x2 = origin.x + rect.maxX - 0.5
+                guard x2 > x1 else { return }
+                ctx.move(to: CGPoint(x: x1, y: y))
+                ctx.addLine(to: CGPoint(x: x2, y: y))
+                ctx.strokePath()
+            }
+        }
+
+        if savedState {
+            ctx.restoreGState()
+        }
+    }
+
+    private static func derivedLoreColor(from base: UIColor) -> UIColor {
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        if !base.getRed(&r, green: &g, blue: &b, alpha: &a) {
+            var w: CGFloat = 0
+            if base.getWhite(&w, alpha: &a) {
+                r = w; g = w; b = w
+            } else {
+                return base
+            }
+        }
+        let luminance = 0.299 * r + 0.587 * g + 0.114 * b
+        let warmR: CGFloat = luminance > 0.5 ? 0.88 : 0.62
+        let warmG: CGFloat = luminance > 0.5 ? 0.72 : 0.44
+        let warmB: CGFloat = luminance > 0.5 ? 0.44 : 0.18
+        let blend: CGFloat = 0.35
+        return UIColor(
+            red: r * (1 - blend) + warmR * blend,
+            green: g * (1 - blend) + warmG * blend,
+            blue: b * (1 - blend) + warmB * blend,
+            alpha: min(1.0, a + 0.04)
+        )
+    }
+}
+
 /// 单个分页片段（保存 TextKit 1 `NSLayoutManager` 精确行框垂直窗口，确保分页、正文视图与快照 100% 像素一致）。
 struct PureReadPageSlice: Identifiable, Hashable, Sendable {
     let index: Int
@@ -124,6 +303,8 @@ struct PureReadPageSlice: Identifiable, Hashable, Sendable {
     let text: String
     let originY: CGFloat
     let visibleHeight: CGFloat
+    var firstParagraphIndex: Int = 0
+    var lastParagraphIndex: Int = 0
     var id: Int { index }
 }
 
@@ -137,6 +318,10 @@ struct PureReadChapterLayout: Sendable {
 /// 基于 TextKit 1 (`NSLayoutManager`) 的单引擎精确分页与渲染器：
 /// 分页表、主正文 `UITextView`、跟手拖页快照与 3D 卷页全部共用同一套 `NSLayoutManager` 整章排版，彻底杜绝行距/段距/两端对齐跳变。
 enum PureReadPaginator {
+    private static let imageTokenRegex = try? NSRegularExpression(pattern: #"\[\[IMG:([^|\]]+)(?:\|([^\]]*))?\]\]"#)
+    private static let footnoteMarkerRegex = try? NSRegularExpression(pattern: #"\[注\d+\]"#)
+    private static let protectedTokenRegex = try? NSRegularExpression(pattern: #"\[\[IMG:[^\]]+\]\]|\[注\d+\]"#)
+
     @MainActor
     private static let snapshotCache: NSCache<NSString, UIImage> = {
         let c = NSCache<NSString, UIImage>()
@@ -144,8 +329,34 @@ enum PureReadPaginator {
         return c
     }()
 
-    /// 在中英文与数字边界自动插入轻量间距。
+    /// 在中英文与数字边界自动插入轻量间距（保护 EPUB `[[IMG:...]]` 与 `[注N]` 富媒体标记不被拆开）。
     static func applyCJKAutoSpacing(_ text: String) -> String {
+        guard !text.isEmpty else { return text }
+        if (text.contains("[[IMG:") || text.contains("[注")), let regex = protectedTokenRegex {
+            let ns = text as NSString
+            let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
+            if !matches.isEmpty {
+                var result = ""
+                result.reserveCapacity(text.count + text.count / 16)
+                var cursor = 0
+                for match in matches {
+                    if match.range.location > cursor {
+                        let segment = ns.substring(with: NSRange(location: cursor, length: match.range.location - cursor))
+                        result += applyCJKAutoSpacingPlain(segment)
+                    }
+                    result += ns.substring(with: match.range)
+                    cursor = NSMaxRange(match.range)
+                }
+                if cursor < ns.length {
+                    result += applyCJKAutoSpacingPlain(ns.substring(from: cursor))
+                }
+                return result
+            }
+        }
+        return applyCJKAutoSpacingPlain(text)
+    }
+
+    private static func applyCJKAutoSpacingPlain(_ text: String) -> String {
         guard !text.isEmpty else { return text }
         let scalars = Array(text.unicodeScalars)
         var out = String.UnicodeScalarView()
@@ -169,6 +380,22 @@ enum PureReadPaginator {
         return String(out)
     }
 
+    /// 返回按换行切分的 UTF-16 段落范围数组（用于逐段聚光灯与段落点击定位）。
+    static func paragraphRanges(in text: String) -> [NSRange] {
+        let ns = text as NSString
+        let total = ns.length
+        guard total > 0 else { return [] }
+        var ranges: [NSRange] = []
+        var cursor = 0
+        while cursor < total {
+            let para = ns.paragraphRange(for: NSRange(location: cursor, length: 0))
+            guard para.length > 0 else { break }
+            ranges.append(para)
+            cursor = NSMaxRange(para)
+        }
+        return ranges
+    }
+
     /// 唯一规范的富文本构造器（分页器、UITextView、跟手拖页与 3D 卷页全部共用）。
     static func buildAttributedString(
         text: String,
@@ -177,7 +404,8 @@ enum PureReadPaginator {
         textColor: UIColor,
         highlights: [PureReadInlineHighlight] = [],
         activeSpokenText: String? = nil,
-        isDark: Bool = false
+        isDark: Bool = false,
+        focusedParagraphIndex: Int? = nil
     ) -> NSAttributedString {
         let style = NSMutableParagraphStyle()
         style.lineSpacing = spec.lineSpacing
@@ -202,8 +430,55 @@ enum PureReadPaginator {
         }
 
         let attributed = NSMutableAttributedString(string: text, attributes: baseAttrs)
-        if spec.titleMode != 2, let title = chapterTitle, !title.isEmpty, text.hasPrefix(title) {
+
+        // 1. EPUB 插图标记 [[IMG:filename|alt]] -> 确定性文本样式插图胶囊（TextKit 1 排版零跳变）
+        if text.contains("[[IMG:"), let imgRegex = imageTokenRegex {
+            let rawNS = attributed.string as NSString
+            let matches = imgRegex.matches(in: attributed.string, range: NSRange(location: 0, length: rawNS.length))
+            let imgTint = isDark
+                ? UIColor(red: 0.62, green: 0.78, blue: 0.98, alpha: 1.0)
+                : UIColor(red: 0.15, green: 0.43, blue: 0.75, alpha: 1.0)
+            let imgBg = textColor.withAlphaComponent(isDark ? 0.14 : 0.07)
+            let imgFont = UIFont.systemFont(ofSize: max(12, spec.fontSize - 2), weight: .medium)
+            let imgParaStyle = NSMutableParagraphStyle()
+            imgParaStyle.lineSpacing = max(4, spec.lineSpacing * 0.6)
+            imgParaStyle.paragraphSpacingBefore = 4
+            imgParaStyle.paragraphSpacing = max(10, spec.paragraphSpacing)
+            imgParaStyle.alignment = .center
+
+            for match in matches.reversed() {
+                let filenameRange = match.range(at: 1)
+                guard filenameRange.location != NSNotFound else { continue }
+                let filename = rawNS.substring(with: filenameRange).trimmingCharacters(in: .whitespacesAndNewlines)
+                let altRange = match.range(at: 2)
+                let alt: String
+                if altRange.location != NSNotFound, altRange.length > 0 {
+                    alt = rawNS.substring(with: altRange).trimmingCharacters(in: .whitespacesAndNewlines)
+                } else {
+                    alt = ""
+                }
+                let caption = alt.isEmpty ? " 🖼 点击查看插图 " : " 🖼 点击查看插图：\(alt) "
+                let pillAttrs: [NSAttributedString.Key: Any] = [
+                    .font: imgFont,
+                    .foregroundColor: imgTint,
+                    .backgroundColor: imgBg,
+                    .paragraphStyle: imgParaStyle,
+                    .underlineStyle: 0,
+                    .pureReadImageFilename: filename,
+                    .pureReadImageAlt: alt
+                ]
+                attributed.replaceCharacters(in: match.range, with: NSAttributedString(string: caption, attributes: pillAttrs))
+            }
+        }
+
+        let finalString = attributed.string
+        let nsText = finalString as NSString
+
+        // 2. 章节标题样式
+        var titleEndLocation = 0
+        if spec.titleMode != 2, let title = chapterTitle, !title.isEmpty, finalString.hasPrefix(title) {
             let titleRange = NSRange(location: 0, length: (title as NSString).length)
+            titleEndLocation = NSMaxRange(titleRange)
             let titleStyle = NSMutableParagraphStyle()
             titleStyle.lineSpacing = max(4, spec.lineSpacing * 0.5)
             titleStyle.paragraphSpacingBefore = spec.titleTopSpacing
@@ -221,8 +496,59 @@ enum PureReadPaginator {
             attributed.addAttributes(titleAttrs, range: titleRange)
         }
 
+        // 3. EPUB 引文块（"▎ " 前缀行：缩进 + 柔和墨色）
+        let allParagraphs = paragraphRanges(in: finalString)
+        if finalString.contains("▎") {
+            let quoteStyle = NSMutableParagraphStyle()
+            quoteStyle.lineSpacing = spec.lineSpacing
+            quoteStyle.paragraphSpacing = spec.paragraphSpacing
+            quoteStyle.headIndent = 14
+            quoteStyle.firstLineHeadIndent = 10
+            quoteStyle.alignment = spec.justified ? .justified : .left
+            quoteStyle.lineBreakMode = .byWordWrapping
+            let quoteColor = textColor.withAlphaComponent(0.82)
+            let barColor = textColor.withAlphaComponent(0.46)
+
+            for paraRange in allParagraphs {
+                if paraRange.location < titleEndLocation { continue }
+                let paraStr = nsText.substring(with: paraRange)
+                let trimmedLeading = paraStr.drop(while: { $0 == "\u{3000}" || $0 == " " || $0 == "\t" })
+                if trimmedLeading.hasPrefix("▎") {
+                    attributed.addAttributes([
+                        .paragraphStyle: quoteStyle,
+                        .foregroundColor: quoteColor
+                    ], range: paraRange)
+                    let barRange = nsText.range(of: "▎", options: [], range: paraRange)
+                    if barRange.location != NSNotFound {
+                        attributed.addAttribute(.foregroundColor, value: barColor, range: barRange)
+                    }
+                }
+            }
+        }
+
+        // 4. EPUB 脚注标记 [注N]（强调色 + 轻点下划线 + 点击属性）
+        if finalString.contains("[注"), let fnRegex = footnoteMarkerRegex {
+            let fnTint = isDark
+                ? UIColor(red: 0.56, green: 0.77, blue: 0.99, alpha: 1.0)
+                : UIColor(red: 0.14, green: 0.44, blue: 0.78, alpha: 1.0)
+            let fnFont = UIFont.systemFont(ofSize: max(11, spec.fontSize - 2), weight: .semibold)
+            let matches = fnRegex.matches(in: finalString, range: NSRange(location: 0, length: nsText.length))
+            for match in matches {
+                let rawToken = nsText.substring(with: match.range)
+                let cleanLabel = rawToken.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+                attributed.addAttributes([
+                    .font: fnFont,
+                    .foregroundColor: fnTint,
+                    .underlineStyle: (NSUnderlineStyle.single.rawValue | NSUnderlineStyle.patternDot.rawValue),
+                    .underlineColor: fnTint.withAlphaComponent(0.65),
+                    .baselineOffset: 1.0,
+                    .pureReadFootnoteLabel: cleanLabel
+                ], range: match.range)
+            }
+        }
+
+        // 5. 划线高亮
         if !highlights.isEmpty {
-            let nsText = text as NSString
             for hl in highlights {
                 let needle = hl.quote.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !needle.isEmpty else { continue }
@@ -254,9 +580,9 @@ enum PureReadPaginator {
             }
         }
 
+        // 6. 朗读句背景高亮
         if let spokenRaw = activeSpokenText?.trimmingCharacters(in: .whitespacesAndNewlines),
            !spokenRaw.isEmpty {
-            let nsText = text as NSString
             let spokenBg = isDark
                 ? UIColor(red: 0.92, green: 0.72, blue: 0.30, alpha: 0.26)
                 : UIColor(red: 0.95, green: 0.78, blue: 0.32, alpha: 0.30)
@@ -276,6 +602,21 @@ enum PureReadPaginator {
                 }
             }
         }
+
+        // 7. 逐段聚光灯（非聚焦段平滑淡化至 0.36 墨色，不改变行高与字形排版）
+        if let focusIdx = focusedParagraphIndex, allParagraphs.indices.contains(focusIdx) {
+            let dimmedBase = textColor.withAlphaComponent(0.36)
+            for (idx, paraRange) in allParagraphs.enumerated() where idx != focusIdx {
+                attributed.enumerateAttribute(.foregroundColor, in: paraRange, options: []) { value, subRange, _ in
+                    if let existing = value as? UIColor {
+                        attributed.addAttribute(.foregroundColor, value: existing.withAlphaComponent(0.36), range: subRange)
+                    } else {
+                        attributed.addAttribute(.foregroundColor, value: dimmedBase, range: subRange)
+                    }
+                }
+            }
+        }
+
         return attributed
     }
 
@@ -293,28 +634,32 @@ enum PureReadPaginator {
         let chapterTitle: String? = effectiveTitle.isEmpty ? nil : effectiveTitle
         let fullText = effectiveTitle.isEmpty ? trimmed : "\(effectiveTitle)\n\(trimmed)"
 
-        guard !fullText.isEmpty, contentSize.width > 40, contentSize.height > 40 else {
-            return PureReadChapterLayout(
-                fullText: fullText,
-                chapterTitle: chapterTitle,
-                pages: [
-                    PureReadPageSlice(
-                        index: 0,
-                        range: NSRange(location: 0, length: (fullText as NSString).length),
-                        text: fullText,
-                        originY: 0,
-                        visibleHeight: max(1, contentSize.height)
-                    )
-                ]
-            )
-        }
-
         let attr = buildAttributedString(
             text: fullText,
             chapterTitle: chapterTitle,
             spec: spec,
             textColor: .label
         )
+
+        guard !fullText.isEmpty, contentSize.width > 40, contentSize.height > 40 else {
+            let renderedText = attr.string
+            let paraCount = paragraphRanges(in: renderedText).count
+            return PureReadChapterLayout(
+                fullText: fullText,
+                chapterTitle: chapterTitle,
+                pages: [
+                    PureReadPageSlice(
+                        index: 0,
+                        range: NSRange(location: 0, length: (renderedText as NSString).length),
+                        text: renderedText,
+                        originY: 0,
+                        visibleHeight: max(1, contentSize.height),
+                        firstParagraphIndex: 0,
+                        lastParagraphIndex: max(0, paraCount - 1)
+                    )
+                ]
+            )
+        }
         let storage = NSTextStorage()
         let layoutManager = NSLayoutManager()
         layoutManager.usesFontLeading = true
@@ -351,22 +696,28 @@ enum PureReadPaginator {
         }
 
         guard !lines.isEmpty else {
+            let renderedText = attr.string
+            let paraCount = paragraphRanges(in: renderedText).count
             return PureReadChapterLayout(
                 fullText: fullText,
                 chapterTitle: chapterTitle,
                 pages: [
                     PureReadPageSlice(
                         index: 0,
-                        range: NSRange(location: 0, length: (fullText as NSString).length),
-                        text: fullText,
+                        range: NSRange(location: 0, length: (renderedText as NSString).length),
+                        text: renderedText,
                         originY: 0,
-                        visibleHeight: contentSize.height
+                        visibleHeight: contentSize.height,
+                        firstParagraphIndex: 0,
+                        lastParagraphIndex: max(0, paraCount - 1)
                     )
                 ]
             )
         }
 
-        let nsText = fullText as NSString
+        let nsText = attr.string as NSString
+        let paraRanges = paragraphRanges(in: attr.string)
+        let hasLeadingTitlePara = (spec.titleMode != 2 && !(chapterTitle ?? "").isEmpty && paraRanges.count > 1)
         var pages: [PureReadPageSlice] = []
         var lineIdx = 0
         while lineIdx < lines.count {
@@ -385,7 +736,7 @@ enum PureReadPaginator {
 
             let firstRange = lines[startIdx].charRange
             let lastRange = lines[endIdx].charRange
-            let charLoc = firstRange.location
+            let charLoc = min(nsText.length, firstRange.location)
             let charEnd = min(nsText.length, lastRange.location + lastRange.length)
             let pageRange = NSRange(location: charLoc, length: max(0, charEnd - charLoc))
             let sliceText = nsText.substring(with: pageRange).trimmingCharacters(in: .newlines)
@@ -402,13 +753,38 @@ enum PureReadPaginator {
                 visibleHeight = max(1, min(contentSize.height, cutY))
             }
 
+            // 计算本页覆盖的首末段落索引（供逐段聚光灯快速定位与翻页重置）
+            var firstParaIdx = 0
+            var lastParaIdx = max(0, paraRanges.count - 1)
+            if !paraRanges.isEmpty {
+                var matchedIndices: [Int] = []
+                let pageEnd = NSMaxRange(pageRange)
+                for (pIdx, pRange) in paraRanges.enumerated() {
+                    if NSMaxRange(pRange) > pageRange.location && pRange.location < pageEnd {
+                        matchedIndices.append(pIdx)
+                    } else if pRange.location >= pageEnd {
+                        break
+                    }
+                }
+                if let first = matchedIndices.first, let last = matchedIndices.last {
+                    if pages.isEmpty && hasLeadingTitlePara && first == 0 && matchedIndices.count > 1 {
+                        firstParaIdx = matchedIndices[1]
+                    } else {
+                        firstParaIdx = first
+                    }
+                    lastParaIdx = last
+                }
+            }
+
             pages.append(
                 PureReadPageSlice(
                     index: pages.count,
                     range: pageRange,
                     text: sliceText,
                     originY: pageTop,
-                    visibleHeight: visibleHeight
+                    visibleHeight: visibleHeight,
+                    firstParagraphIndex: firstParaIdx,
+                    lastParagraphIndex: lastParaIdx
                 )
             )
             lineIdx = endIdx + 1
@@ -419,6 +795,32 @@ enum PureReadPaginator {
             chapterTitle: chapterTitle,
             pages: pages
         )
+    }
+
+    static func rgbaCacheKey(_ color: UIColor) -> String {
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        if color.getRed(&r, green: &g, blue: &b, alpha: &a) {
+            return "\(Int(round(r * 255)))-\(Int(round(g * 255)))-\(Int(round(b * 255)))-\(Int(round(a * 255)))"
+        }
+        var w: CGFloat = 0
+        if color.getWhite(&w, alpha: &a) {
+            let v = Int(round(w * 255))
+            return "\(v)-\(v)-\(v)-\(Int(round(a * 255)))"
+        }
+        return color.description
+    }
+
+    static func highlightsCacheKey(_ highlights: [PureReadInlineHighlight], trait: UITraitCollection) -> String {
+        guard !highlights.isEmpty else { return "" }
+        return highlights.map { hl in
+            let resolvedTint = hl.tint.resolvedColor(with: trait)
+            return "\(hl.quote.hashValue):\(hl.quote.count):\(hl.styleRaw):\(rgbaCacheKey(resolvedTint))"
+        }.joined(separator: ",")
+    }
+
+    static func entityMarksCacheKey(_ marks: [PureReadInlineEntityMark]) -> String {
+        guard !marks.isEmpty else { return "" }
+        return "\(marks.count):\(marks.hashValue)"
     }
 
     /// 使用与 `UITextView` 完全一致的 TextKit 1 `NSLayoutManager` 整章排版渲染指定页位图，确保拖页/卷页与落页零跳变。
@@ -434,14 +836,20 @@ enum PureReadPaginator {
         insets: UIEdgeInsets,
         highlights: [PureReadInlineHighlight] = [],
         activeSpokenText: String? = nil,
-        isDark: Bool = false
+        isDark: Bool = false,
+        focusedParagraphIndex: Int? = nil,
+        entityMarks: [PureReadInlineEntityMark] = []
     ) -> UIImage {
-        let resolvedBg = backgroundColor.resolvedColor(with: UITraitCollection(userInterfaceStyle: isDark ? .dark : .light))
-        let resolvedFg = textColor.resolvedColor(with: UITraitCollection(userInterfaceStyle: isDark ? .dark : .light))
-        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
-        resolvedBg.getRed(&r, green: &g, blue: &b, alpha: &a)
-        let hlSig = highlights.map { "\($0.quote.count):\($0.styleRaw)" }.joined(separator: ",")
-        let cacheKey = "\(fullText.hashValue)|p\(page.index)|\(Int(page.originY * 10))|\(Int(page.visibleHeight * 10))|\(Int(size.width))x\(Int(size.height))|\(spec.signature)|\(Int(insets.top))-\(Int(insets.left))-\(Int(insets.bottom))-\(Int(insets.right))|\(Int(r*255))-\(Int(g*255))-\(Int(b*255))|\(isDark)|\(hlSig)|\(activeSpokenText?.prefix(16) ?? "")" as NSString
+        let trait = UITraitCollection(userInterfaceStyle: isDark ? .dark : .light)
+        let resolvedBg = backgroundColor.resolvedColor(with: trait)
+        let resolvedFg = textColor.resolvedColor(with: trait)
+        let bgSig = rgbaCacheKey(resolvedBg)
+        let fgSig = rgbaCacheKey(resolvedFg)
+        let hlSig = highlightsCacheKey(highlights, trait: trait)
+        let spokenSig = activeSpokenText.map { "\($0.hashValue):\($0.count)" } ?? ""
+        let focusSig = focusedParagraphIndex.map(String.init) ?? "none"
+        let entitySig = entityMarksCacheKey(entityMarks)
+        let cacheKey = "\(fullText.hashValue)|\(fullText.count)|\(chapterTitle?.hashValue ?? 0)|p\(page.index)|\(Int(page.originY * 10))|\(Int(page.visibleHeight * 10))|\(Int(size.width))x\(Int(size.height))|\(spec.signature)|\(Int(insets.top))-\(Int(insets.left))-\(Int(insets.bottom))-\(Int(insets.right))|bg:\(bgSig)|fg:\(fgSig)|\(isDark)|hl:\(hlSig)|sp:\(spokenSig)|f:\(focusSig)|em:\(entitySig)" as NSString
         if let cached = snapshotCache.object(forKey: cacheKey) {
             return cached
         }
@@ -455,16 +863,23 @@ enum PureReadPaginator {
             textColor: resolvedFg,
             highlights: highlights,
             activeSpokenText: activeSpokenText,
-            isDark: isDark
+            isDark: isDark,
+            focusedParagraphIndex: focusedParagraphIndex
         )
         let storage = NSTextStorage(attributedString: attributed)
-        let layoutManager = NSLayoutManager()
+        let layoutManager = PureReadEntityUnderlineLayoutManager()
         layoutManager.usesFontLeading = true
         layoutManager.hyphenationFactor = 0
         let container = NSTextContainer(size: CGSize(width: drawWidth, height: .greatestFiniteMagnitude))
         container.lineFragmentPadding = 0
         layoutManager.addTextContainer(container)
         storage.addLayoutManager(layoutManager)
+        if !entityMarks.isEmpty {
+            layoutManager.updateEntityMarks(
+                entityMarks,
+                color: resolvedFg.withAlphaComponent(isDark ? 0.44 : 0.38)
+            )
+        }
         layoutManager.ensureLayout(for: container)
 
         let fullGlyphRange = layoutManager.glyphRange(for: container)
@@ -493,7 +908,12 @@ enum PureReadPaginator {
         spec: PureReadTypographySpec,
         backgroundColor: UIColor,
         textColor: UIColor,
-        insets: UIEdgeInsets
+        insets: UIEdgeInsets,
+        highlights: [PureReadInlineHighlight] = [],
+        activeSpokenText: String? = nil,
+        isDark: Bool = false,
+        focusedParagraphIndex: Int? = nil,
+        entityMarks: [PureReadInlineEntityMark] = []
     ) -> UIImageView {
         let img = renderPageImage(
             fullText: fullText,
@@ -503,7 +923,12 @@ enum PureReadPaginator {
             spec: spec,
             backgroundColor: backgroundColor,
             textColor: textColor,
-            insets: insets
+            insets: insets,
+            highlights: highlights,
+            activeSpokenText: activeSpokenText,
+            isDark: isDark,
+            focusedParagraphIndex: focusedParagraphIndex,
+            entityMarks: entityMarks
         )
         let iv = UIImageView(image: img)
         iv.frame = CGRect(origin: .zero, size: size)
@@ -532,6 +957,11 @@ struct PureReadMetalCurlCanvasView: UIViewRepresentable {
     let backgroundColor: UIColor
     let textColor: UIColor
     let insets: UIEdgeInsets
+    var highlights: [PureReadInlineHighlight] = []
+    var activeSpokenText: String? = nil
+    var isDark: Bool = false
+    var focusedParagraphIndex: Int? = nil
+    var entityMarks: [PureReadInlineEntityMark] = []
 
     final class Coordinator {
         var rig: ReaderPageCurlRigProtocol?
@@ -542,7 +972,8 @@ struct PureReadMetalCurlCanvasView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> UIView {
         let host = UIView()
-        host.backgroundColor = backgroundColor
+        let trait = UITraitCollection(userInterfaceStyle: isDark ? .dark : .light)
+        host.backgroundColor = backgroundColor.resolvedColor(with: trait)
         host.clipsToBounds = true
         return host
     }
@@ -550,11 +981,25 @@ struct PureReadMetalCurlCanvasView: UIViewRepresentable {
     func updateUIView(_ uiView: UIView, context: Context) {
         let size = uiView.bounds.size
         guard size.width > 10, size.height > 10 else { return }
+        let trait = UITraitCollection(userInterfaceStyle: isDark ? .dark : .light)
+        let resolvedBg = backgroundColor.resolvedColor(with: trait)
+        let resolvedFg = textColor.resolvedColor(with: trait)
+        uiView.backgroundColor = resolvedBg
+
         let movingPage = forward ? frontPage : backPage
         let underPage = forward ? backPage : frontPage
         let effectiveFraction = forward ? fraction : max(0, min(1, 1 - fraction))
+        let frontFocus = focusedParagraphIndex
+        let backFocus = focusedParagraphIndex != nil ? backPage.firstParagraphIndex : nil
+        let movingFocus = forward ? frontFocus : backFocus
+        let underFocus = forward ? backFocus : frontFocus
 
-        let key = "\(fullText.hashValue)-p\(movingPage.index)-p\(underPage.index)-\(Int(size.width))x\(Int(size.height))-\(forward)-\(spec.signature)-\(Int(insets.top))-\(Int(insets.left))-\(Int(insets.bottom))-\(Int(insets.right))"
+        let bgSig = PureReadPaginator.rgbaCacheKey(resolvedBg)
+        let fgSig = PureReadPaginator.rgbaCacheKey(resolvedFg)
+        let hlSig = PureReadPaginator.highlightsCacheKey(highlights, trait: trait)
+        let spokenSig = activeSpokenText.map { "\($0.hashValue):\($0.count)" } ?? ""
+        let entitySig = PureReadPaginator.entityMarksCacheKey(entityMarks)
+        let key = "\(fullText.hashValue)-\(fullText.count)-p\(movingPage.index)-p\(underPage.index)-\(Int(size.width))x\(Int(size.height))-\(forward)-\(spec.signature)-\(Int(insets.top))-\(Int(insets.left))-\(Int(insets.bottom))-\(Int(insets.right))-bg:\(bgSig)-fg:\(fgSig)-\(isDark)-hl:\(hlSig)-sp:\(spokenSig)-mf:\(movingFocus.map(String.init) ?? "none")-uf:\(underFocus.map(String.init) ?? "none")-em:\(entitySig)"
         if context.coordinator.lastKey != key || context.coordinator.rig == nil {
             context.coordinator.rig?.teardown()
             let moving = PureReadPaginator.renderPageSnapshot(
@@ -563,9 +1008,14 @@ struct PureReadMetalCurlCanvasView: UIViewRepresentable {
                 page: movingPage,
                 size: size,
                 spec: spec,
-                backgroundColor: backgroundColor,
-                textColor: textColor,
-                insets: insets
+                backgroundColor: resolvedBg,
+                textColor: resolvedFg,
+                insets: insets,
+                highlights: highlights,
+                activeSpokenText: activeSpokenText,
+                isDark: isDark,
+                focusedParagraphIndex: movingFocus,
+                entityMarks: entityMarks
             )
             let underneath = PureReadPaginator.renderPageSnapshot(
                 fullText: fullText,
@@ -573,15 +1023,20 @@ struct PureReadMetalCurlCanvasView: UIViewRepresentable {
                 page: underPage,
                 size: size,
                 spec: spec,
-                backgroundColor: backgroundColor,
-                textColor: textColor,
-                insets: insets
+                backgroundColor: resolvedBg,
+                textColor: resolvedFg,
+                insets: insets,
+                highlights: highlights,
+                activeSpokenText: activeSpokenText,
+                isDark: isDark,
+                focusedParagraphIndex: underFocus,
+                entityMarks: entityMarks
             )
             context.coordinator.rig = MetalPageCurlRig(
                 in: uiView,
                 frontPage: moving,
                 underPage: underneath,
-                paperColor: backgroundColor
+                paperColor: resolvedBg
             )
             context.coordinator.lastKey = key
         }

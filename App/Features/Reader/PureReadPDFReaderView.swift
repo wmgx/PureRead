@@ -1,4 +1,5 @@
 import PDFKit
+import PureReadFoundation
 import PureReadModels
 import SwiftUI
 import UIKit
@@ -166,8 +167,15 @@ struct PureReadPDFReaderView: View {
         .navigationBarBackButtonHidden(true)
         .readingHideNavBar()
         .readingHideTabBar()
-        .onAppear { container.isReaderPresented = true }
-        .onDisappear { container.isReaderPresented = false }
+        .onAppear {
+            container.isReaderPresented = true
+            PureReadCrashReporter.shared.setBreadcrumb("pdf.open 《\(book.name)》 page=\(book.currentChapterIndex + 1)")
+            PureReadDiagnostics.shared.record(.info, category: "reader", message: "打开 PDF：《\(book.name)》")
+        }
+        .onDisappear {
+            container.isReaderPresented = false
+            PureReadCrashReporter.shared.setBreadcrumb("bookshelf")
+        }
         .task {
             let url = await container.localBookStore.binaryFileURL(bookUrl: book.bookUrl, ext: "pdf")
             if let doc = PDFDocument(url: url) {
@@ -178,6 +186,8 @@ struct PureReadPDFReaderView: View {
                     pageCount = max(1, doc.pageCount)
                     jumpToPage(book.currentChapterIndex)
                 }
+            } else {
+                PureReadDiagnostics.shared.record(.error, category: "reader", message: "PDF 打开失败：《\(book.name)》（\(url.lastPathComponent)）")
             }
         }
         .alert("PDF 已加密", isPresented: $showPasswordAlert) {
