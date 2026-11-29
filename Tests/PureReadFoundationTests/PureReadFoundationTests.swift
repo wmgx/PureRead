@@ -114,4 +114,61 @@ final class PureReadFoundationTests: XCTestCase {
         XCTAssertFalse(redacted.contains("hunter22"))
         XCTAssertTrue(redacted.contains("[REDACTED]"))
     }
+
+    func testPersistentDiagnosticSinkSurvivesRestartToleratesTruncatedLineAndCompacts() throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("pr-diag-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        do {
+            let sink = PureReadPersistentDiagnosticSink(directoryURL: tmpDir, maximumEntries: 15, mirrorToOSLog: false)
+            let diag = PureReadDiagnostics(sink: sink)
+            for idx in 1...35 {
+                diag.record(idx % 5 == 0 ? .error : .info, category: "reader", message: "step-\(idx)")
+            }
+            XCTAssertEqual(diag.recentEvents().count, 15)
+            XCTAssertEqual(diag.recentEvents().first?.message, "step-35")
+            XCTAssertEqual(diag.recentEvents().last?.message, "step-21")
+
+            // 模拟进程崩溃瞬间写入的半行损坏 JSON
+            let handle = try FileHandle(forWritingTo: sink.fileURL)
+            try handle.seekToEnd()
+            try handle.write(contentsOf: Data("{\"truncated_crash_line\":".utf8))
+            try handle.close()
+        }
+
+        // 模拟 App 重启后重新初始化持久化日志槽
+        let reloadedSink = PureReadPersistentDiagnosticSink(directoryURL: tmpDir, maximumEntries: 15, mirrorToOSLog: false)
+        let reloadedEvents = reloadedSink.recentEvents()
+        XCTAssertEqual(reloadedEvents.count, 15)
+        XCTAssertEqual(reloadedEvents.first?.message, "step-35")
+        XCTAssertEqual(reloadedEvents.last?.message, "step-21")
+
+        let exported = PureReadDiagnostics.formatEventsForExport(reloadedEvents, header: "PureRead Header")
+        XCTAssertTrue(exported.contains("PureRead Header"))
+        XCTAssertTrue(exported.contains("[ERROR] [reader] step-35"))
+
+        reloadedSink.clear()
+        XCTAssertTrue(reloadedSink.recentEvents().isEmpty)
+        let afterClear = PureReadPersistentDiagnosticSink(directoryURL: tmpDir, maximumEntries: 15, mirrorToOSLog: false)
+        XCTAssertTrue(afterClear.recentEvents().isEmpty)
+    }
+
+    func testDiagnosticsAlwaysRecordBypassesDisabledToggle() {
+        let key = "pureread.diagnosticsEnabled"
+        let prev = UserDefaults.standard.object(forKey: key)
+        defer {
+            if let prev { UserDefaults.standard.set(prev, forKey: key) } else { UserDefaults.standard.removeObject(forKey: key) }
+        }
+        UserDefaults.standard.set(false, forKey: key)
+
+        let sink = PureReadInMemoryDiagnosticSink(maximumEntries: 10)
+        let diag = PureReadDiagnostics(sink: sink)
+        diag.record(.info, category: "network", message: "routine event ignored")
+        diag.record(.error, category: "crash", message: "fatal crash captured", preserveFullMessage: true, alwaysRecord: true)
+
+        let events = diag.recentEvents()
+        XCTAssertEqual(events.count, 1)
+        XCTAssertEqual(events.first?.category, "crash")
+        XCTAssertEqual(events.first?.message, "fatal crash captured")
+    }
 }
