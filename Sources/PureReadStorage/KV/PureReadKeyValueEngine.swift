@@ -26,6 +26,8 @@ public final class PureReadKeyValueEngine: PureReadKeyValueStore, Sendable {
 
     private let pool: PureReadSQLitePool
 
+    public var sqlitePool: PureReadSQLitePool { pool }
+
     public init(pool: PureReadSQLitePool) {
         self.pool = pool
     }

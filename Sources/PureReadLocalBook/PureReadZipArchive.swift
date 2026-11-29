@@ -132,6 +132,11 @@ public final class PureReadZipArchive: Sendable {
 
     /// 创建标准 ZIP 归档字节流（支持 deflate 压缩，可用于备份与导出）。
     public static func createArchive(files: [(path: String, data: Data)], compress: Bool = true) throws -> Data {
+        try createArchive(files: files.map { (path: $0.path, data: $0.data, compress: compress) })
+    }
+
+    /// 创建标准 ZIP 归档字节流，支持按条目单独控制压缩策略（如 EPUB 规范要求 `mimetype` 作为首个未压缩条目写入）。
+    public static func createArchive(files: [(path: String, data: Data, compress: Bool)]) throws -> Data {
         var archive = Data()
         var centralDir = Data()
         var count: UInt16 = 0
@@ -142,7 +147,7 @@ public final class PureReadZipArchive: Sendable {
             let crc = computeCRC32(raw)
             let method: UInt16
             let payload: Data
-            if compress && !raw.isEmpty {
+            if file.compress && !raw.isEmpty {
                 payload = try deflateRaw(raw)
                 method = 8
             } else {

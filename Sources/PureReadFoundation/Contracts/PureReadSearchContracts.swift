@@ -104,6 +104,11 @@ public struct PureReadDefaultSourceScoringPolicy: PureReadSourceScoringPolicy, S
             score -= penalty
         }
 
+        if telemetry.consecutiveFailures >= 5 {
+            let zombiePenalty = min(450.0, Double(telemetry.consecutiveFailures - 4) * 75.0)
+            score -= zombiePenalty
+        }
+
         score += (telemetry.successRate - 0.5) * 200.0
 
         if telemetry.ewmaLatencySeconds > 0 {

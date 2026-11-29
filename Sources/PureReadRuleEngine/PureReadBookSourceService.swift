@@ -6,6 +6,108 @@ import PureReadSearch
 import PureReadModels
 #endif
 
+/// 书源健康检查模式。
+public enum PureReadSourceHealthCheckMode: String, Codable, CaseIterable, Hashable, Sendable {
+    case quick
+    case deep
+}
+
+/// 书源健康检查状态。
+public enum PureReadSourceHealthStatus: String, Codable, CaseIterable, Hashable, Sendable {
+    case healthy
+    case slow
+    case fakeAliveNoTOC
+    case fakeAliveEmptyBody
+    case failed
+    case circuitOpen
+}
+
+/// 单书源健康检测报告。
+public struct PureReadSourceHealthReport: Identifiable, Codable, Hashable, Sendable {
+    public var id: String { sourceID }
+    public let sourceID: String
+    public let mode: PureReadSourceHealthCheckMode
+    public let status: PureReadSourceHealthStatus
+    public let searchLatencyMs: Int
+    public let tocLatencyMs: Int?
+    public let bodyLatencyMs: Int?
+    public let totalLatencyMs: Int
+    public let hitCount: Int
+    public let chapterCount: Int
+    public let sampleBodyChars: Int
+    public let detail: String
+    public let checkedAt: Date
+
+    public init(
+        sourceID: String,
+        mode: PureReadSourceHealthCheckMode,
+        status: PureReadSourceHealthStatus,
+        searchLatencyMs: Int,
+        tocLatencyMs: Int? = nil,
+        bodyLatencyMs: Int? = nil,
+        totalLatencyMs: Int,
+        hitCount: Int,
+        chapterCount: Int = 0,
+        sampleBodyChars: Int = 0,
+        detail: String,
+        checkedAt: Date = Date()
+    ) {
+        self.sourceID = sourceID
+        self.mode = mode
+        self.status = status
+        self.searchLatencyMs = max(0, searchLatencyMs)
+        self.tocLatencyMs = tocLatencyMs.map { max(0, $0) }
+        self.bodyLatencyMs = bodyLatencyMs.map { max(0, $0) }
+        self.totalLatencyMs = max(0, totalLatencyMs)
+        self.hitCount = max(0, hitCount)
+        self.chapterCount = max(0, chapterCount)
+        self.sampleBodyChars = max(0, sampleBodyChars)
+        self.detail = detail
+        self.checkedAt = checkedAt
+    }
+
+    public var isUsable: Bool {
+        status == .healthy || status == .slow
+    }
+
+    public var shortBadgeText: String {
+        switch status {
+        case .healthy:
+            if totalLatencyMs >= 1_000 {
+                return String(format: "%.1fs", Double(totalLatencyMs) / 1_000.0)
+            }
+            return "\(totalLatencyMs)ms"
+        case .slow:
+            return String(format: "偏慢 %.1fs", Double(totalLatencyMs) / 1_000.0)
+        case .fakeAliveNoTOC:
+            return "无目录"
+        case .fakeAliveEmptyBody:
+            return "无正文"
+        case .circuitOpen:
+            return "频繁失败"
+        case .failed:
+            return "不可用"
+        }
+    }
+}
+
+/// 单书并发目录刷新结果。
+public struct PureReadBookRefreshOutcome: Sendable {
+    public let book: PureReadBook
+    public let chapters: [PureReadChapter]?
+    public let errorDescription: String?
+
+    public init(
+        book: PureReadBook,
+        chapters: [PureReadChapter]?,
+        errorDescription: String? = nil
+    ) {
+        self.book = book
+        self.chapters = chapters
+        self.errorDescription = errorDescription
+    }
+}
+
 /// PureRead 端到端书源业务服务：
 /// 串联 `PureReadNetwork`（隔离 Cookie + 流控熔断）+ `PureReadRuleEngine`（AST 缓存 + JS VM 池）+ `PureReadSearch`（域名错峰调度 + 增量聚合）。
 public final class PureReadBookSourceService: Sendable {
@@ -91,7 +193,10 @@ public final class PureReadBookSourceService: Sendable {
     ) async -> [PureReadSearchResult] {
         let enabled = sources.filter { $0.enabled && !($0.searchUrl ?? "").isEmpty }
         var aggregator = PureReadSearchAggregator<PureReadSearchResult>(
-            qualityScores: Dictionary(uniqueKeysWithValues: enabled.map { ($0.bookSourceUrl, $0.weight) })
+            qualityScores: Dictionary(
+                enabled.map { ($0.bookSourceUrl, $0.weight) },
+                uniquingKeysWith: { first, _ in first }
+            )
         )
 
         let stream = scheduler.runStream(
@@ -152,6 +257,483 @@ public final class PureReadBookSourceService: Sendable {
             collected.append(contentsOf: outcome.payload)
         }
         return collected
+    }
+
+    /// 流式多书源自适应并发搜索：每完成一个书源立即通过 `AsyncStream` 产出，支持自定义并发上限与单源超时看门狗。
+    public func searchStream(
+        keyword: String,
+        page: Int = 1,
+        sources: [PureReadBookSource],
+        preferredSourceIDs: Set<String> = [],
+        maxConcurrency: Int? = nil,
+        perSourceTimeoutSeconds: TimeInterval = 10
+    ) -> AsyncStream<PureReadScheduledOutcome<[PureReadSearchResult]>> {
+        let enabled = sources.filter { $0.enabled && !($0.searchUrl ?? "").isEmpty }
+        let baseConfig = scheduler.configuration
+        let resolvedConcurrency = maxConcurrency.map { max(1, $0) } ?? baseConfig.maxConcurrency
+        let resolvedTimeout = max(0, perSourceTimeoutSeconds)
+
+        let activeScheduler: PureReadAdaptiveSearchScheduler
+        if resolvedConcurrency != baseConfig.maxConcurrency || resolvedTimeout != baseConfig.perTaskTimeoutSeconds {
+            let resolvedSlow = max(1, min(baseConfig.maxSlowSourceConcurrency, resolvedConcurrency))
+            activeScheduler = PureReadAdaptiveSearchScheduler(
+                configuration: .init(
+                    maxConcurrency: resolvedConcurrency,
+                    maxSlowSourceConcurrency: resolvedSlow,
+                    interleaveByHost: baseConfig.interleaveByHost,
+                    perTaskTimeoutSeconds: resolvedTimeout
+                ),
+                telemetryStore: scheduler.telemetryStore,
+                scoringPolicy: scheduler.scoringPolicy
+            )
+        } else {
+            activeScheduler = scheduler
+        }
+
+        return activeScheduler.runStream(
+            items: enabled,
+            descriptor: { source in
+                PureReadSearchTaskDescriptor(
+                    sourceID: source.bookSourceUrl,
+                    host: source.host,
+                    isComplexOrSlow: source.usesJavaScriptInSearch,
+                    qualityBonus: source.weight
+                )
+            },
+            preferredSourceIDs: preferredSourceIDs,
+            timeoutPayload: { _ in [] }
+        ) { source in
+            do {
+                let hits = try await self.search(keyword: keyword, page: page, source: source)
+                return (payload: hits, resultCount: hits.count, succeeded: !hits.isEmpty)
+            } catch {
+                return (payload: [PureReadSearchResult](), resultCount: 0, succeeded: false)
+            }
+        }
+    }
+
+    /// 单书源快速 / 深度三阶段健康检测（搜索 -> 目录 -> 首章正文采样）。
+    public func checkSourceHealth(
+        source: PureReadBookSource,
+        mode: PureReadSourceHealthCheckMode,
+        keyword: String = "汉",
+        slowThresholdMs: Int = 3500
+    ) async -> PureReadSourceHealthReport {
+        let totalStart = DispatchTime.now().uptimeNanoseconds
+        let searchStart = totalStart
+        let hits: [PureReadSearchResult]
+        do {
+            hits = try await search(keyword: keyword, page: 1, source: source)
+        } catch let netError as PureReadNetworkError {
+            let searchMs = Self.elapsedMilliseconds(since: searchStart)
+            if case .circuitOpen = netError {
+                return PureReadSourceHealthReport(
+                    sourceID: source.bookSourceUrl,
+                    mode: mode,
+                    status: .circuitOpen,
+                    searchLatencyMs: searchMs,
+                    totalLatencyMs: searchMs,
+                    hitCount: 0,
+                    detail: netError.localizedDescription
+                )
+            }
+            return PureReadSourceHealthReport(
+                sourceID: source.bookSourceUrl,
+                mode: mode,
+                status: .failed,
+                searchLatencyMs: searchMs,
+                totalLatencyMs: searchMs,
+                hitCount: 0,
+                detail: netError.localizedDescription
+            )
+        } catch {
+            let searchMs = Self.elapsedMilliseconds(since: searchStart)
+            return PureReadSourceHealthReport(
+                sourceID: source.bookSourceUrl,
+                mode: mode,
+                status: .failed,
+                searchLatencyMs: searchMs,
+                totalLatencyMs: searchMs,
+                hitCount: 0,
+                detail: error.localizedDescription
+            )
+        }
+
+        let searchMs = Self.elapsedMilliseconds(since: searchStart)
+        guard let firstHit = hits.first else {
+            return PureReadSourceHealthReport(
+                sourceID: source.bookSourceUrl,
+                mode: mode,
+                status: .failed,
+                searchLatencyMs: searchMs,
+                totalLatencyMs: searchMs,
+                hitCount: 0,
+                detail: "搜索「\(keyword)」无命中"
+            )
+        }
+
+        if mode == .quick {
+            let status: PureReadSourceHealthStatus = searchMs > slowThresholdMs ? .slow : .healthy
+            return PureReadSourceHealthReport(
+                sourceID: source.bookSourceUrl,
+                mode: mode,
+                status: status,
+                searchLatencyMs: searchMs,
+                totalLatencyMs: searchMs,
+                hitCount: hits.count,
+                detail: "搜索命中 \(hits.count) 本（\(searchMs)ms）"
+            )
+        }
+
+        // Stage 2: TOC probe
+        let tocStart = DispatchTime.now().uptimeNanoseconds
+        var sampleBook = firstHit.toBook()
+        var chapters: [PureReadChapter] = []
+        do {
+            chapters = try await fetchChapters(book: sampleBook, source: source)
+            if chapters.allSatisfy(\.isVolume),
+               let tocUrlRule = source.ruleBookInfo?.tocUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !tocUrlRule.isEmpty {
+                let detailed = try await fetchBookDetail(book: sampleBook, source: source)
+                if detailed.tocUrl != sampleBook.tocUrl {
+                    sampleBook = detailed
+                    chapters = try await fetchChapters(book: sampleBook, source: source)
+                }
+            }
+        } catch let netError as PureReadNetworkError {
+            let tocMs = Self.elapsedMilliseconds(since: tocStart)
+            let totalMs = max(Self.elapsedMilliseconds(since: totalStart), searchMs + tocMs)
+            if case .circuitOpen = netError {
+                return PureReadSourceHealthReport(
+                    sourceID: source.bookSourceUrl,
+                    mode: mode,
+                    status: .circuitOpen,
+                    searchLatencyMs: searchMs,
+                    tocLatencyMs: tocMs,
+                    totalLatencyMs: totalMs,
+                    hitCount: hits.count,
+                    detail: netError.localizedDescription
+                )
+            }
+            return PureReadSourceHealthReport(
+                sourceID: source.bookSourceUrl,
+                mode: mode,
+                status: .fakeAliveNoTOC,
+                searchLatencyMs: searchMs,
+                tocLatencyMs: tocMs,
+                totalLatencyMs: totalMs,
+                hitCount: hits.count,
+                detail: "目录获取失败：\(netError.localizedDescription)"
+            )
+        } catch {
+            let tocMs = Self.elapsedMilliseconds(since: tocStart)
+            let totalMs = max(Self.elapsedMilliseconds(since: totalStart), searchMs + tocMs)
+            return PureReadSourceHealthReport(
+                sourceID: source.bookSourceUrl,
+                mode: mode,
+                status: .fakeAliveNoTOC,
+                searchLatencyMs: searchMs,
+                tocLatencyMs: tocMs,
+                totalLatencyMs: totalMs,
+                hitCount: hits.count,
+                detail: "目录解析失败：\(error.localizedDescription)"
+            )
+        }
+
+        let tocMs = Self.elapsedMilliseconds(since: tocStart)
+        let readableChapters = chapters.filter { !$0.isVolume }
+        guard let firstChapter = readableChapters.first else {
+            let totalMs = max(Self.elapsedMilliseconds(since: totalStart), searchMs + tocMs)
+            return PureReadSourceHealthReport(
+                sourceID: source.bookSourceUrl,
+                mode: mode,
+                status: .fakeAliveNoTOC,
+                searchLatencyMs: searchMs,
+                tocLatencyMs: tocMs,
+                totalLatencyMs: totalMs,
+                hitCount: hits.count,
+                chapterCount: 0,
+                detail: "搜索命中但目录为空（无可读章节）"
+            )
+        }
+
+        // Stage 3: Chapter body probe
+        let bodyStart = DispatchTime.now().uptimeNanoseconds
+        let nextChapterUrl = readableChapters.count > 1 ? readableChapters[1].url : nil
+        let rawBody: String
+        do {
+            rawBody = try await fetchChapterContent(
+                chapter: firstChapter,
+                book: sampleBook,
+                source: source,
+                nextChapterUrl: nextChapterUrl
+            )
+        } catch let netError as PureReadNetworkError {
+            let bodyMs = Self.elapsedMilliseconds(since: bodyStart)
+            let totalMs = max(Self.elapsedMilliseconds(since: totalStart), searchMs + tocMs + bodyMs)
+            if case .circuitOpen = netError {
+                return PureReadSourceHealthReport(
+                    sourceID: source.bookSourceUrl,
+                    mode: mode,
+                    status: .circuitOpen,
+                    searchLatencyMs: searchMs,
+                    tocLatencyMs: tocMs,
+                    bodyLatencyMs: bodyMs,
+                    totalLatencyMs: totalMs,
+                    hitCount: hits.count,
+                    chapterCount: readableChapters.count,
+                    detail: netError.localizedDescription
+                )
+            }
+            return PureReadSourceHealthReport(
+                sourceID: source.bookSourceUrl,
+                mode: mode,
+                status: .fakeAliveEmptyBody,
+                searchLatencyMs: searchMs,
+                tocLatencyMs: tocMs,
+                bodyLatencyMs: bodyMs,
+                totalLatencyMs: totalMs,
+                hitCount: hits.count,
+                chapterCount: readableChapters.count,
+                detail: "正文获取失败：\(netError.localizedDescription)"
+            )
+        } catch {
+            let bodyMs = Self.elapsedMilliseconds(since: bodyStart)
+            let totalMs = max(Self.elapsedMilliseconds(since: totalStart), searchMs + tocMs + bodyMs)
+            return PureReadSourceHealthReport(
+                sourceID: source.bookSourceUrl,
+                mode: mode,
+                status: .fakeAliveEmptyBody,
+                searchLatencyMs: searchMs,
+                tocLatencyMs: tocMs,
+                bodyLatencyMs: bodyMs,
+                totalLatencyMs: totalMs,
+                hitCount: hits.count,
+                chapterCount: readableChapters.count,
+                detail: "正文解析失败：\(error.localizedDescription)"
+            )
+        }
+
+        let bodyMs = Self.elapsedMilliseconds(since: bodyStart)
+        let totalMs = max(Self.elapsedMilliseconds(since: totalStart), searchMs + tocMs + bodyMs)
+        let trimmedChars = rawBody.trimmingCharacters(in: .whitespacesAndNewlines).count
+        if trimmedChars < 30 {
+            return PureReadSourceHealthReport(
+                sourceID: source.bookSourceUrl,
+                mode: mode,
+                status: .fakeAliveEmptyBody,
+                searchLatencyMs: searchMs,
+                tocLatencyMs: tocMs,
+                bodyLatencyMs: bodyMs,
+                totalLatencyMs: totalMs,
+                hitCount: hits.count,
+                chapterCount: readableChapters.count,
+                sampleBodyChars: trimmedChars,
+                detail: "正文过短或为空（仅 \(trimmedChars) 字）"
+            )
+        }
+
+        let status: PureReadSourceHealthStatus = totalMs > slowThresholdMs ? .slow : .healthy
+        return PureReadSourceHealthReport(
+            sourceID: source.bookSourceUrl,
+            mode: mode,
+            status: status,
+            searchLatencyMs: searchMs,
+            tocLatencyMs: tocMs,
+            bodyLatencyMs: bodyMs,
+            totalLatencyMs: totalMs,
+            hitCount: hits.count,
+            chapterCount: readableChapters.count,
+            sampleBodyChars: trimmedChars,
+            detail: "搜索 \(hits.count) 本，目录 \(readableChapters.count) 章，样本正文 \(trimmedChars) 字"
+        )
+    }
+
+    /// 批量书源并发健康检查（域名交织调度 + 单源看门狗超时 + 流式返回）。
+    public func checkSourcesHealthStream(
+        sources: [PureReadBookSource],
+        mode: PureReadSourceHealthCheckMode,
+        keyword: String = "汉",
+        maxConcurrency: Int = 8,
+        perSourceTimeoutSeconds: TimeInterval = 12,
+        slowThresholdMs: Int = 3500
+    ) -> AsyncStream<PureReadSourceHealthReport> {
+        let resolvedConcurrency = max(1, maxConcurrency)
+        let resolvedSlow = max(1, min(scheduler.configuration.maxSlowSourceConcurrency, resolvedConcurrency))
+        let resolvedTimeout = max(0, perSourceTimeoutSeconds)
+        let healthScheduler = PureReadAdaptiveSearchScheduler(
+            configuration: .init(
+                maxConcurrency: resolvedConcurrency,
+                maxSlowSourceConcurrency: resolvedSlow,
+                interleaveByHost: true,
+                perTaskTimeoutSeconds: resolvedTimeout
+            ),
+            telemetryStore: scheduler.telemetryStore,
+            scoringPolicy: scheduler.scoringPolicy
+        )
+
+        let outcomeStream = healthScheduler.runStream(
+            items: sources,
+            descriptor: { source in
+                PureReadSearchTaskDescriptor(
+                    sourceID: source.bookSourceUrl,
+                    host: source.host,
+                    isComplexOrSlow: source.usesJavaScriptInSearch,
+                    qualityBonus: source.weight
+                )
+            },
+            timeoutPayload: { source in
+                let timeoutMs = Int((resolvedTimeout * 1_000.0).rounded())
+                return PureReadSourceHealthReport(
+                    sourceID: source.bookSourceUrl,
+                    mode: mode,
+                    status: .failed,
+                    searchLatencyMs: timeoutMs,
+                    totalLatencyMs: timeoutMs,
+                    hitCount: 0,
+                    detail: "校验超时（>\(String(format: "%.1f", resolvedTimeout))s）"
+                )
+            }
+        ) { source in
+            let report = await self.checkSourceHealth(
+                source: source,
+                mode: mode,
+                keyword: keyword,
+                slowThresholdMs: slowThresholdMs
+            )
+            return (payload: report, resultCount: report.hitCount, succeeded: report.isUsable)
+        }
+
+        return AsyncStream { continuation in
+            let forwarder = Task {
+                for await outcome in outcomeStream {
+                    continuation.yield(outcome.payload)
+                }
+                continuation.finish()
+            }
+            continuation.onTermination = { _ in
+                forwarder.cancel()
+            }
+        }
+    }
+
+    /// 根据健康检查报告推荐书源权重（健康快源最高 100；慢源温和降权不禁用；失联/假活置 -100）。
+    public static func recommendedWeight(
+        for report: PureReadSourceHealthReport,
+        currentWeight: Int
+    ) -> Int {
+        switch report.status {
+        case .healthy:
+            let excessMs = max(0, report.totalLatencyMs - 300)
+            let computed = 100 - Int(Double(excessMs) / 45.0)
+            return max(30, min(100, computed))
+        case .slow:
+            return max(-50, min(currentWeight, 0) - 20)
+        case .circuitOpen:
+            return max(-80, min(currentWeight, -40))
+        case .failed, .fakeAliveNoTOC, .fakeAliveEmptyBody:
+            return -100
+        }
+    }
+
+    /// 书架多本书籍并发目录刷新（按域名交织错峰 + 单书超时看门狗 + 逐本流式回传）。
+    public func refreshBookChaptersStream(
+        books: [PureReadBook],
+        sourcesByUrl: [String: PureReadBookSource],
+        maxConcurrency: Int = 6,
+        perBookTimeoutSeconds: TimeInterval = 12
+    ) -> AsyncStream<PureReadBookRefreshOutcome> {
+        let resolvedConcurrency = max(1, maxConcurrency)
+        let resolvedTimeout = max(0, perBookTimeoutSeconds)
+        let refreshScheduler = PureReadAdaptiveSearchScheduler(
+            configuration: .init(
+                maxConcurrency: resolvedConcurrency,
+                maxSlowSourceConcurrency: max(1, min(2, resolvedConcurrency)),
+                interleaveByHost: true,
+                perTaskTimeoutSeconds: resolvedTimeout
+            ),
+            telemetryStore: nil
+        )
+
+        let outcomeStream = refreshScheduler.runStream(
+            items: books,
+            descriptor: { book in
+                let source = sourcesByUrl[book.origin]
+                let host = source?.host
+                    ?? URL(string: book.bookUrl)?.host?.lowercased()
+                    ?? book.origin.lowercased()
+                let isSlow: Bool = {
+                    guard let toc = source?.ruleToc else { return false }
+                    let fields = [toc.chapterList, toc.chapterName, toc.chapterUrl, toc.nextTocUrl]
+                        .compactMap { $0?.lowercased() }
+                    return fields.contains { $0.contains("@js:") || $0.contains("<js>") }
+                }()
+                return PureReadSearchTaskDescriptor(
+                    sourceID: book.bookUrl,
+                    host: host,
+                    isComplexOrSlow: isSlow,
+                    qualityBonus: source?.weight ?? 0
+                )
+            },
+            timeoutPayload: { book in
+                PureReadBookRefreshOutcome(
+                    book: book,
+                    chapters: nil,
+                    errorDescription: "刷新目录超时（>\(String(format: "%.1f", resolvedTimeout))s）"
+                )
+            }
+        ) { book in
+            guard !book.isLocal else {
+                let outcome = PureReadBookRefreshOutcome(
+                    book: book,
+                    chapters: nil,
+                    errorDescription: "本地书籍无需在线刷新目录"
+                )
+                return (payload: outcome, resultCount: 0, succeeded: false)
+            }
+            guard let source = sourcesByUrl[book.origin] else {
+                let outcome = PureReadBookRefreshOutcome(
+                    book: book,
+                    chapters: nil,
+                    errorDescription: "未找到对应书源：\(book.origin)"
+                )
+                return (payload: outcome, resultCount: 0, succeeded: false)
+            }
+            do {
+                let chapters = try await self.fetchChapters(book: book, source: source)
+                let outcome = PureReadBookRefreshOutcome(
+                    book: book,
+                    chapters: chapters,
+                    errorDescription: nil
+                )
+                return (payload: outcome, resultCount: chapters.count, succeeded: !chapters.isEmpty)
+            } catch {
+                let outcome = PureReadBookRefreshOutcome(
+                    book: book,
+                    chapters: nil,
+                    errorDescription: error.localizedDescription
+                )
+                return (payload: outcome, resultCount: 0, succeeded: false)
+            }
+        }
+
+        return AsyncStream { continuation in
+            let forwarder = Task {
+                for await outcome in outcomeStream {
+                    continuation.yield(outcome.payload)
+                }
+                continuation.finish()
+            }
+            continuation.onTermination = { _ in
+                forwarder.cancel()
+            }
+        }
+    }
+
+    private static func elapsedMilliseconds(since startUptimeNs: UInt64) -> Int {
+        let now = DispatchTime.now().uptimeNanoseconds
+        guard now >= startUptimeNs else { return 0 }
+        return Int((now - startUptimeNs) / 1_000_000)
     }
 
     /// 书源发现分类条目。
@@ -316,6 +898,7 @@ public final class PureReadBookSourceService: Sendable {
         var pageCount = 0
 
         while !queue.isEmpty && pageCount < maxPages {
+            try Task.checkCancellation()
             let currentURL = queue.removeFirst()
             pageCount += 1
 
@@ -325,6 +908,9 @@ public final class PureReadBookSourceService: Sendable {
                 scopeID: source.bookSourceUrl
             )
             Self.applySourceHeaders(source.header, to: &request.urlRequest)
+            if request.urlRequest.timeoutInterval <= 0 || request.urlRequest.timeoutInterval > 12 {
+                request.urlRequest.timeoutInterval = 12
+            }
             let response = try await transport.send(request)
             let finalURL = response.finalURL.absoluteString
             guard visited.insert(finalURL).inserted else { continue }
@@ -407,6 +993,7 @@ public final class PureReadBookSourceService: Sendable {
         var pageCount = 0
 
         while !queue.isEmpty && pageCount < maxPages {
+            try Task.checkCancellation()
             let pageURL = queue.removeFirst()
             if let stopURL, !stopURL.isEmpty, pageURL == stopURL { break }
             guard visited.insert(pageURL).inserted else { continue }
@@ -418,6 +1005,9 @@ public final class PureReadBookSourceService: Sendable {
                 scopeID: source.bookSourceUrl
             )
             Self.applySourceHeaders(source.header, to: &request.urlRequest)
+            if request.urlRequest.timeoutInterval <= 0 || request.urlRequest.timeoutInterval > 12 {
+                request.urlRequest.timeoutInterval = 12
+            }
             let response = try await transport.send(request)
             let finalURL = response.finalURL.absoluteString
             if finalURL != pageURL {

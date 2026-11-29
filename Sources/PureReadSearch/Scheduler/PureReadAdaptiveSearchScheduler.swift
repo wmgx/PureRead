@@ -56,21 +56,30 @@ public struct PureReadAdaptiveSearchScheduler: Sendable {
         public var maxConcurrency: Int
         public var maxSlowSourceConcurrency: Int
         public var interleaveByHost: Bool
+        public var perTaskTimeoutSeconds: TimeInterval
 
         public init(
             maxConcurrency: Int = 8,
             maxSlowSourceConcurrency: Int = 2,
-            interleaveByHost: Bool = true
+            interleaveByHost: Bool = true,
+            perTaskTimeoutSeconds: TimeInterval = 0
         ) {
             self.maxConcurrency = max(1, maxConcurrency)
             self.maxSlowSourceConcurrency = max(1, min(maxSlowSourceConcurrency, max(1, maxConcurrency)))
             self.interleaveByHost = interleaveByHost
+            self.perTaskTimeoutSeconds = max(0, perTaskTimeoutSeconds)
         }
     }
 
-    private let configuration: Configuration
-    private let telemetryStore: PureReadTelemetryStore?
-    private let scoringPolicy: any PureReadSourceScoringPolicy
+    private enum WatchdogRaceResult<Payload: Sendable>: Sendable {
+        case completed(payload: Payload, resultCount: Int, succeeded: Bool)
+        case timedOut
+        case cancelled
+    }
+
+    public let configuration: Configuration
+    public let telemetryStore: PureReadTelemetryStore?
+    public let scoringPolicy: any PureReadSourceScoringPolicy
 
     public init(
         configuration: Configuration = .init(),
@@ -148,6 +157,7 @@ public struct PureReadAdaptiveSearchScheduler: Sendable {
         items: [Item],
         descriptor: @escaping @Sendable (Item) -> PureReadSearchTaskDescriptor,
         preferredSourceIDs: Set<String> = [],
+        timeoutPayload: (@Sendable (Item) -> Payload)? = nil,
         execute: @escaping @Sendable (Item) async -> (payload: Payload, resultCount: Int, succeeded: Bool)
     ) -> AsyncStream<PureReadScheduledOutcome<Payload>> {
         let config = self.configuration
@@ -160,7 +170,7 @@ public struct PureReadAdaptiveSearchScheduler: Sendable {
                     descriptor: descriptor,
                     preferredSourceIDs: preferredSourceIDs
                 )
-                guard !ordered.isEmpty else {
+                guard !Task.isCancelled, !ordered.isEmpty else {
                     continuation.finish()
                     return
                 }
@@ -183,28 +193,92 @@ public struct PureReadAdaptiveSearchScheduler: Sendable {
 
                 func nextEligible() -> (Item, PureReadSearchTaskDescriptor)? {
                     guard activeTotal < config.maxConcurrency else { return nil }
-                    // 优先拉起快源，同时在配额内并发推进慢源
-                    if fastCursor < fastQueue.count {
+                    let hasFast = fastCursor < fastQueue.count
+                    let hasSlow = slowCursor < slowQueue.count
+                    let activeFast = activeTotal - activeSlow
+                    let fastFloor = max(1, config.maxConcurrency - config.maxSlowSourceConcurrency)
+                    let slowCap = hasFast
+                        ? min(config.maxSlowSourceConcurrency, config.maxConcurrency - fastFloor)
+                        : config.maxSlowSourceConcurrency
+
+                    // 快源保底槽位优先就绪，同时为慢源保留并发配额从第 0 波即并行启动；
+                    // 慢源耗尽或未占满配额时，快源自动吃满剩余全部并发槽位。
+                    if hasFast && activeFast < fastFloor {
                         let pair = fastQueue[fastCursor]
                         fastCursor += 1
                         return pair
                     }
-                    if slowCursor < slowQueue.count, activeSlow < config.maxSlowSourceConcurrency {
+                    if hasSlow && activeSlow < slowCap {
                         let pair = slowQueue[slowCursor]
                         slowCursor += 1
+                        return pair
+                    }
+                    if hasFast {
+                        let pair = fastQueue[fastCursor]
+                        fastCursor += 1
                         return pair
                     }
                     return nil
                 }
 
-                await withTaskGroup(of: (PureReadScheduledOutcome<Payload>, Bool).self) { group in
+                await withTaskGroup(of: (PureReadScheduledOutcome<Payload>?, Bool).self) { group in
                     func fillSlots() {
                         while !Task.isCancelled, let (item, desc) = nextEligible() {
                             activeTotal += 1
                             if desc.isComplexOrSlow { activeSlow += 1 }
                             group.addTask {
+                                if Task.isCancelled {
+                                    return (nil, desc.isComplexOrSlow)
+                                }
                                 let started = Date()
-                                let output = await execute(item)
+                                let output: (payload: Payload, resultCount: Int, succeeded: Bool)
+                                if config.perTaskTimeoutSeconds > 0, let timeoutPayload {
+                                    let timeoutSeconds = config.perTaskTimeoutSeconds
+                                    let raceResult = await withTaskGroup(of: WatchdogRaceResult<Payload>.self) { raceGroup in
+                                        raceGroup.addTask {
+                                            let res = await execute(item)
+                                            if Task.isCancelled {
+                                                return .cancelled
+                                            }
+                                            return .completed(
+                                                payload: res.payload,
+                                                resultCount: res.resultCount,
+                                                succeeded: res.succeeded
+                                            )
+                                        }
+                                        raceGroup.addTask {
+                                            let ns = UInt64(max(1.0, min(timeoutSeconds, 86_400.0) * 1_000_000_000.0))
+                                            do {
+                                                try await Task.sleep(nanoseconds: ns)
+                                                return .timedOut
+                                            } catch {
+                                                return .cancelled
+                                            }
+                                        }
+                                        guard let first = await raceGroup.next() else {
+                                            return WatchdogRaceResult<Payload>.cancelled
+                                        }
+                                        raceGroup.cancelAll()
+                                        return first
+                                    }
+                                    switch raceResult {
+                                    case .completed(let payload, let resultCount, let succeeded):
+                                        output = (payload: payload, resultCount: resultCount, succeeded: succeeded)
+                                    case .timedOut:
+                                        output = (payload: timeoutPayload(item), resultCount: 0, succeeded: false)
+                                    case .cancelled:
+                                        return (nil, desc.isComplexOrSlow)
+                                    }
+                                } else {
+                                    let res = await execute(item)
+                                    if Task.isCancelled {
+                                        return (nil, desc.isComplexOrSlow)
+                                    }
+                                    output = res
+                                }
+                                if Task.isCancelled {
+                                    return (nil, desc.isComplexOrSlow)
+                                }
                                 let latency = Date().timeIntervalSince(started)
                                 let outcome = PureReadScheduledOutcome(
                                     sourceID: desc.sourceID,
@@ -219,10 +293,18 @@ public struct PureReadAdaptiveSearchScheduler: Sendable {
                     }
 
                     fillSlots()
-                    while let (outcome, wasSlow) = await group.next() {
+                    while let (maybeOutcome, wasSlow) = await group.next() {
                         activeTotal = max(0, activeTotal - 1)
                         if wasSlow { activeSlow = max(0, activeSlow - 1) }
 
+                        if Task.isCancelled {
+                            group.cancelAll()
+                            break
+                        }
+                        guard let outcome = maybeOutcome else {
+                            fillSlots()
+                            continue
+                        }
                         if let telemetryStore {
                             await telemetryStore.record(
                                 sourceID: outcome.sourceID,
