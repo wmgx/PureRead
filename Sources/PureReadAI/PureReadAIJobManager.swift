@@ -305,10 +305,19 @@ public actor PureReadAIJobManager {
     public struct BatchExtractionPayload: Sendable {
         public var characters: [PureReadCharacterProfile]
         public var digests: [PureReadChapterDigest]
+        public var lore: [PureReadWorldLoreCard]
+        public var foreshadowings: [PureReadForeshadowingThread]
 
-        public init(characters: [PureReadCharacterProfile], digests: [PureReadChapterDigest]) {
+        public init(
+            characters: [PureReadCharacterProfile],
+            digests: [PureReadChapterDigest],
+            lore: [PureReadWorldLoreCard] = [],
+            foreshadowings: [PureReadForeshadowingThread] = []
+        ) {
             self.characters = characters
             self.digests = digests
+            self.lore = lore
+            self.foreshadowings = foreshadowings
         }
     }
 
@@ -322,9 +331,29 @@ public actor PureReadAIJobManager {
           "aliases": ["别名"],
           "roleTitle": "身份头衔(8字内)",
           "faction": "阵营/势力",
+          "roleTier": "主角|核心|配角|龙套",
+          "personality": "性格特征(15字内)",
           "summary": "60字以内当前状态简介",
           "chapterIndices": [0],
           "relations": [{"targetName": "关联人物名", "label": "关系(如父子/君臣/宿敌)"}]
+        }
+      ],
+      "lore": [
+        {
+          "name": "势力/地点/体系/器物/设定词条名",
+          "aliases": ["别称"],
+          "category": "势力|地点|体系|器物|设定",
+          "summary": "50字以内设定释义",
+          "chapterIndices": [0]
+        }
+      ],
+      "foreshadowings": [
+        {
+          "title": "伏笔悬念短标题",
+          "summary": "伏笔要点",
+          "plantedChapterIndex": 0,
+          "resolvedChapterIndex": null,
+          "isResolved": false
         }
       ]
     }
@@ -337,41 +366,46 @@ public actor PureReadAIJobManager {
         let body = chapters.map { ch in
             "### [chapterIndex=\(ch.index)] \(ch.title)\n\(ch.excerpt)"
         }.joined(separator: "\n\n")
-        return "书籍：《\(bookTitle)》\n请提取以下章节的核心摘要与出场主要人物（最多 8 位重要人物）：\n\n\(body)"
+        return "书籍：《\(bookTitle)》\n请提取以下章节的核心摘要、出场主要人物（最多 8 位重要人物），以及值得收录的世界观设定词条与伏笔线索：\n\n\(body)"
+    }
+
+    private nonisolated static func extractJSONObjectDictionary(from raw: String) -> [String: Any]? {
+        let stripped = PureReadAIStreamingFormatter.stripMarkdownCodeFences(
+            PureReadAIStreamingFormatter.splitReasoning(raw).content
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !stripped.isEmpty else { return nil }
+        let candidate = PureReadAIStreamingFormatter.extractBalancedJSONObject(from: stripped) ?? stripped
+        guard let data = candidate.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        return obj
     }
 
     public nonisolated static func parseExtractionJSONStrict(_ raw: String, chapterIndices: [Int]) throws -> BatchExtractionPayload {
-        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let start = cleaned.firstIndex(of: "{"), let end = cleaned.lastIndex(of: "}") {
-            cleaned = String(cleaned[start...end])
-        }
-        guard let data = cleaned.data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        guard let obj = extractJSONObjectDictionary(from: raw) else {
             throw PureReadAIError.invalidResponse
         }
         let hasDigestsKey = obj["digests"] is [[String: Any]]
         let hasCharsKey = obj["characters"] is [[String: Any]]
-        guard hasDigestsKey || hasCharsKey else {
+        let hasLoreKey = (obj["lore"] is [[String: Any]]) || (obj["worldLore"] is [[String: Any]])
+        let hasForeshadowKey = (obj["foreshadowings"] is [[String: Any]]) || (obj["foreshadowing"] is [[String: Any]])
+        guard hasDigestsKey || hasCharsKey || hasLoreKey || hasForeshadowKey else {
             throw PureReadAIError.invalidResponse
         }
         return parseExtractionJSON(raw, chapterIndices: chapterIndices)
     }
 
     public nonisolated static func parseExtractionJSON(_ raw: String, chapterIndices: [Int]) -> BatchExtractionPayload {
-        // 兼容模型偶尔包裹 ```json ... ``` 的情况
-        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let start = cleaned.firstIndex(of: "{"), let end = cleaned.lastIndex(of: "}") {
-            cleaned = String(cleaned[start...end])
-        }
-        guard let data = cleaned.data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        guard let obj = extractJSONObjectDictionary(from: raw) else {
             return BatchExtractionPayload(characters: [], digests: [])
         }
 
         let defaultChapter = chapterIndices.first ?? 0
         let rawDigests = obj["digests"] as? [[String: Any]] ?? []
         let digests: [PureReadChapterDigest] = rawDigests.compactMap { item in
-            guard let summary = item["summary"] as? String, !summary.isEmpty else { return nil }
+            guard let summary = (item["summary"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !summary.isEmpty else { return nil }
             let idx = (item["chapterIndex"] as? Int) ?? defaultChapter
             let title = (item["chapterTitle"] as? String) ?? "第 \(idx + 1) 章"
             return PureReadChapterDigest(chapterIndex: idx, chapterTitle: title, summary: summary)
@@ -381,15 +415,26 @@ public actor PureReadAIJobManager {
         let characters: [PureReadCharacterProfile] = rawChars.compactMap { item in
             guard let name = (item["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !name.isEmpty else { return nil }
-            let aliases = item["aliases"] as? [String] ?? []
-            let roleTitle = (item["roleTitle"] as? String) ?? ""
-            let faction = (item["faction"] as? String) ?? ""
-            let summary = (item["summary"] as? String) ?? ""
+            let aliases = (item["aliases"] as? [String] ?? [])
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty && $0 != name }
+            let roleTitle = ((item["roleTitle"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let faction = ((item["faction"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let roleTier = ((item["roleTier"] as? String) ?? (item["tier"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let personality = ((item["personality"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let summary = ((item["summary"] as? String) ?? (item["bio"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
             let chapters = (item["chapterIndices"] as? [Int]) ?? [defaultChapter]
-            let rawRels = item["relations"] as? [[String: Any]] ?? []
+            let sortedChapters = Array(Set(chapters)).sorted()
+            let firstSeen = (item["firstSeenChapterIndex"] as? Int) ?? sortedChapters.first ?? defaultChapter
+            let lastUpdated = (item["lastUpdatedChapterIndex"] as? Int) ?? sortedChapters.last ?? firstSeen
+            let rawRels = (item["relations"] as? [[String: Any]]) ?? (item["relationships"] as? [[String: Any]]) ?? []
             let rels = rawRels.compactMap { r -> PureReadCharacterRelation? in
-                guard let target = r["targetName"] as? String, !target.isEmpty,
-                      let label = r["label"] as? String, !label.isEmpty else { return nil }
+                guard let target = (r["targetName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !target.isEmpty,
+                      let label = ((r["label"] as? String) ?? (r["relation"] as? String))?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !label.isEmpty else { return nil }
                 return PureReadCharacterRelation(targetName: target, label: label)
             }
             return PureReadCharacterProfile(
@@ -397,60 +442,232 @@ public actor PureReadAIJobManager {
                 aliases: aliases,
                 roleTitle: roleTitle,
                 faction: faction,
+                roleTier: roleTier,
+                personality: personality,
                 summary: summary,
-                firstSeenChapterIndex: chapters.min() ?? defaultChapter,
-                appearanceChapterIndices: Array(Set(chapters)).sorted(),
+                firstSeenChapterIndex: firstSeen,
+                lastUpdatedChapterIndex: max(firstSeen, lastUpdated),
+                appearanceChapterIndices: sortedChapters,
                 relations: rels
             )
         }
-        return BatchExtractionPayload(characters: characters, digests: digests)
+
+        let rawLore = (obj["lore"] as? [[String: Any]]) ?? (obj["worldLore"] as? [[String: Any]]) ?? []
+        let lore: [PureReadWorldLoreCard] = rawLore.compactMap { item in
+            guard let name = (item["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !name.isEmpty else { return nil }
+            let aliases = (item["aliases"] as? [String] ?? [])
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty && $0 != name }
+            let category = PureReadWorldLoreCategory.normalize((item["category"] as? String) ?? (item["type"] as? String))
+            let summary = ((item["summary"] as? String) ?? (item["description"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let chapters = (item["chapterIndices"] as? [Int]) ?? [defaultChapter]
+            let sortedChapters = Array(Set(chapters)).sorted()
+            let firstSeen = (item["firstSeenChapterIndex"] as? Int) ?? sortedChapters.first ?? defaultChapter
+            let lastUpdated = (item["lastUpdatedChapterIndex"] as? Int) ?? sortedChapters.last ?? firstSeen
+            return PureReadWorldLoreCard(
+                name: name,
+                aliases: aliases,
+                category: category,
+                summary: summary,
+                firstSeenChapterIndex: firstSeen,
+                lastUpdatedChapterIndex: max(firstSeen, lastUpdated),
+                appearanceChapterIndices: sortedChapters
+            )
+        }
+
+        let rawForeshadowings = (obj["foreshadowings"] as? [[String: Any]])
+            ?? (obj["foreshadowing"] as? [[String: Any]])
+            ?? (obj["threads"] as? [[String: Any]])
+            ?? []
+        let foreshadowings: [PureReadForeshadowingThread] = rawForeshadowings.compactMap { item in
+            guard let title = (item["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !title.isEmpty else { return nil }
+            let summary = ((item["summary"] as? String) ?? (item["detail"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let planted = (item["plantedChapterIndex"] as? Int)
+                ?? (item["introducedChapterIndex"] as? Int)
+                ?? defaultChapter
+            let resolvedChapter = item["resolvedChapterIndex"] as? Int
+            let isResolved: Bool
+            if let boolVal = item["isResolved"] as? Bool {
+                isResolved = boolVal
+            } else if let statusStr = (item["status"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+                isResolved = ["resolved", "closed", "已回收", "已解"].contains(statusStr)
+            } else {
+                isResolved = resolvedChapter != nil
+            }
+            return PureReadForeshadowingThread(
+                title: title,
+                summary: summary,
+                plantedChapterIndex: planted,
+                resolvedChapterIndex: isResolved ? resolvedChapter : nil,
+                isResolved: isResolved
+            )
+        }
+
+        return BatchExtractionPayload(
+            characters: characters,
+            digests: digests,
+            lore: lore,
+            foreshadowings: foreshadowings
+        )
+    }
+
+    private nonisolated static func isGenericSummaryStub(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        let genericPhrases = ["暂无", "未知", "无", "路人", "配角", "龙套", "出场人物", "普通人物", "一般人物"]
+        if genericPhrases.contains(trimmed) { return true }
+        return trimmed.count <= 8 && (trimmed.contains("配角") || trimmed.contains("路人") || trimmed.contains("龙套"))
     }
 
     public nonisolated static func merge(wiki: PureReadBookWiki, with batch: BatchExtractionPayload) -> PureReadBookWiki {
         var result = wiki
 
-        // 合并章节精要
+        // 1. 合并章节精要
         var digestMap = Dictionary(uniqueKeysWithValues: result.digests.map { ($0.chapterIndex, $0) })
         for d in batch.digests { digestMap[d.chapterIndex] = d }
         result.digests = digestMap.values.sorted { $0.chapterIndex < $1.chapterIndex }
 
-        // 合并人物档案（按名字去重，累加出场章节，按关联对象去重关系边避免同一人堆叠近似标签）
-        var charMap = Dictionary(uniqueKeysWithValues: result.characters.map { ($0.name, $0) })
+        // 2. 合并人物档案（支持姓名或别名重叠自动归并，防止小模型用极短泛泛描述覆盖丰富小传）
+        var mergedCharacters = result.characters
         for incoming in batch.characters {
-            if var existing = charMap[incoming.name] {
-                existing.aliases = Array(Set(existing.aliases + incoming.aliases)).sorted()
+            let incomingName = incoming.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !incomingName.isEmpty else { continue }
+            let incomingAliases = Set(
+                incoming.aliases
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+            )
+            let specificIncomingAliases = incomingAliases.filter {
+                !PureReadEntityMentionMatcher.genericExcludedTerms.contains($0)
+            }
+            let incomingNameIsSpecific = !PureReadEntityMentionMatcher.genericExcludedTerms.contains(incomingName)
+
+            let matchIdx = mergedCharacters.firstIndex { existing in
+                let existingName = existing.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                let specificExistingAliases = Set(
+                    existing.aliases
+                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        .filter { !$0.isEmpty && !PureReadEntityMentionMatcher.genericExcludedTerms.contains($0) }
+                )
+                let existingNameIsSpecific = !PureReadEntityMentionMatcher.genericExcludedTerms.contains(existingName)
+                return existingName == incomingName
+                    || (incomingNameIsSpecific && specificExistingAliases.contains(incomingName))
+                    || (existingNameIsSpecific && specificIncomingAliases.contains(existingName))
+                    || (!specificIncomingAliases.isEmpty && !specificIncomingAliases.isDisjoint(with: specificExistingAliases))
+            }
+
+            if let idx = matchIdx {
+                var existing = mergedCharacters[idx]
+                let canonicalName = existing.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                let allAliases = Set(
+                    (existing.aliases + incoming.aliases + [incomingName])
+                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        .filter { !$0.isEmpty && $0 != canonicalName }
+                )
+                existing.aliases = allAliases.sorted()
                 if !incoming.roleTitle.isEmpty { existing.roleTitle = incoming.roleTitle }
                 if !incoming.faction.isEmpty { existing.faction = incoming.faction }
-                if !incoming.summary.isEmpty { existing.summary = incoming.summary }
+                existing.roleTier = PureReadCharacterProfile.pickRicherRoleTier(existing.roleTier, incoming.roleTier)
+                if !incoming.personality.isEmpty && (existing.personality.isEmpty || incoming.personality.count >= existing.personality.count) {
+                    existing.personality = incoming.personality
+                }
+
+                // 简介退化保护：已有丰富小传（>= 24 字）时，禁止被极短/泛泛描述覆盖。
+                let incomingSummary = incoming.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !incomingSummary.isEmpty {
+                    let existingSummary = existing.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let isMuchShorterDegradation = existingSummary.count >= 24
+                        && incomingSummary.count < 20
+                        && incomingSummary.count < existingSummary.count / 2
+                    let isGenericOverwrite = existingSummary.count >= 16 && isGenericSummaryStub(incomingSummary)
+                    if !isMuchShorterDegradation && !isGenericOverwrite {
+                        existing.summary = incomingSummary
+                    }
+                }
+
                 existing.firstSeenChapterIndex = min(existing.firstSeenChapterIndex, incoming.firstSeenChapterIndex)
                 existing.appearanceChapterIndices = Array(Set(existing.appearanceChapterIndices + incoming.appearanceChapterIndices)).sorted()
+                existing.lastUpdatedChapterIndex = max(
+                    existing.lastUpdatedChapterIndex,
+                    max(incoming.lastUpdatedChapterIndex, existing.appearanceChapterIndices.max() ?? existing.firstSeenChapterIndex)
+                )
+
                 var relByTarget: [String: PureReadCharacterRelation] = [:]
                 for rel in existing.relations {
                     let target = rel.targetName.trimmingCharacters(in: .whitespacesAndNewlines)
                     let label = rel.label.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !target.isEmpty, !label.isEmpty, target != existing.name else { continue }
+                    guard !target.isEmpty, !label.isEmpty, target != canonicalName, target != incomingName else { continue }
                     relByTarget[target] = PureReadCharacterRelation(targetName: target, label: label)
                 }
                 for rel in incoming.relations {
                     let target = rel.targetName.trimmingCharacters(in: .whitespacesAndNewlines)
                     let label = rel.label.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !target.isEmpty, !label.isEmpty, target != existing.name else { continue }
+                    guard !target.isEmpty, !label.isEmpty, target != canonicalName, target != incomingName else { continue }
                     relByTarget[target] = PureReadCharacterRelation(targetName: target, label: label)
                 }
                 existing.relations = relByTarget.values.sorted { $0.targetName < $1.targetName }
-                charMap[incoming.name] = existing
+                mergedCharacters[idx] = existing
             } else {
                 var fresh = incoming
+                fresh.name = incomingName
+                fresh.aliases = Array(incomingAliases.subtracting([incomingName])).sorted()
                 fresh.relations = fresh.deduplicatedRelations
-                charMap[incoming.name] = fresh
+                mergedCharacters.append(fresh)
             }
         }
-        result.characters = charMap.values.sorted { lhs, rhs in
+        result.characters = mergedCharacters.sorted { lhs, rhs in
             if lhs.appearanceChapterIndices.count != rhs.appearanceChapterIndices.count {
                 return lhs.appearanceChapterIndices.count > rhs.appearanceChapterIndices.count
             }
             return lhs.firstSeenChapterIndex < rhs.firstSeenChapterIndex
         }
+        result.normalizeAllCharacterRelations()
+
+        // 3. 合并世界观设定词条
+        for card in batch.lore {
+            result.upsertLore(card)
+        }
+
+        // 4. 合并伏笔线索
+        var mergedForeshadowings = result.foreshadowings
+        for incoming in batch.foreshadowings {
+            let cleanTitle = incoming.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanTitle.isEmpty else { continue }
+            if let idx = mergedForeshadowings.firstIndex(where: { existing in
+                let existingTitle = existing.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                if existingTitle == cleanTitle { return true }
+                guard min(existingTitle.count, cleanTitle.count) >= 3 else { return false }
+                return existingTitle.contains(cleanTitle) || cleanTitle.contains(existingTitle)
+            }) {
+                var existing = mergedForeshadowings[idx]
+                existing.plantedChapterIndex = min(existing.plantedChapterIndex, incoming.plantedChapterIndex)
+                let newSummary = incoming.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !newSummary.isEmpty && (existing.summary.isEmpty || newSummary.count >= existing.summary.count) {
+                    existing.summary = newSummary
+                }
+                if incoming.isResolved {
+                    existing.isResolved = true
+                    if let resolved = incoming.resolvedChapterIndex {
+                        existing.resolvedChapterIndex = existing.resolvedChapterIndex.map { min($0, resolved) } ?? resolved
+                    }
+                }
+                mergedForeshadowings[idx] = existing
+            } else {
+                mergedForeshadowings.append(incoming)
+            }
+        }
+        result.foreshadowings = mergedForeshadowings.sorted { lhs, rhs in
+            if lhs.isResolved != rhs.isResolved { return !lhs.isResolved }
+            if lhs.plantedChapterIndex != rhs.plantedChapterIndex {
+                return lhs.plantedChapterIndex < rhs.plantedChapterIndex
+            }
+            return lhs.title < rhs.title
+        }
+
         return result
     }
 
