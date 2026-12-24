@@ -35,9 +35,14 @@ public actor PureReadHostFlowController: PureReadHostRateLimiter {
         public var ewmaLatencySeconds: Double
     }
 
+    private struct PendingWaiter {
+        let id: UUID
+        let continuation: CheckedContinuation<Void, Error>
+    }
+
     private struct HostState {
         var inFlight: Int = 0
-        var waiters: [CheckedContinuation<Void, Error>] = []
+        var waiters: [PendingWaiter] = []
         var nextAllowedAt: Date = .distantPast
         var consecutiveFailures: Int = 0
         var circuitOpenUntil: Date?
@@ -75,10 +80,21 @@ public actor PureReadHostFlowController: PureReadHostRateLimiter {
             }
         }
 
-        // 等待并发槽位
+        // 等待并发槽位（支持即时取消，避免超时或停止搜书后继续卡死 TaskGroup 长达数十秒）
         if (hosts[host]?.inFlight ?? 0) >= configuration.maxConcurrentPerHost {
-            try await withCheckedThrowingContinuation { continuation in
-                hosts[host, default: HostState()].waiters.append(continuation)
+            let waiterID = UUID()
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                    if Task.isCancelled {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    hosts[host, default: HostState()].waiters.append(
+                        PendingWaiter(id: waiterID, continuation: continuation)
+                    )
+                }
+            } onCancel: {
+                Task { await self.cancelWaiter(id: waiterID, forHost: host) }
             }
         } else {
             hosts[host, default: HostState()].inFlight += 1
@@ -102,13 +118,21 @@ public actor PureReadHostFlowController: PureReadHostRateLimiter {
         }
     }
 
+    private func cancelWaiter(id: UUID, forHost host: String) {
+        guard var state = hosts[host],
+              let idx = state.waiters.firstIndex(where: { $0.id == id }) else { return }
+        let removed = state.waiters.remove(at: idx)
+        hosts[host] = state
+        removed.continuation.resume(throwing: CancellationError())
+    }
+
     public func releasePermit(for rawHost: String) {
         let host = rawHost.lowercased()
         guard var state = hosts[host] else { return }
         if !state.waiters.isEmpty {
             let next = state.waiters.removeFirst()
             hosts[host] = state
-            next.resume()
+            next.continuation.resume()
         } else {
             state.inFlight = max(0, state.inFlight - 1)
             hosts[host] = state

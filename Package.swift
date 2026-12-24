@@ -60,6 +60,7 @@ let package = Package(
                 "PureReadNetwork",
                 "PureReadSearch",
                 "PureReadModels",
+                "PureReadLocalBook",
                 .product(name: "SwiftSoup", package: "SwiftSoup"),
                 .product(name: "Kanna", package: "Kanna")
             ],
@@ -117,7 +118,8 @@ let package = Package(
                 "PureReadFoundation",
                 "PureReadStorage",
                 "PureReadLibrary",
-                "PureReadAI"
+                "PureReadAI",
+                "PureReadSync"
             ]
         ),
         .target(

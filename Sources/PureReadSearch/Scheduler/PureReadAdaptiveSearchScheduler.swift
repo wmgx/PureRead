@@ -192,14 +192,19 @@ public struct PureReadAdaptiveSearchScheduler: Sendable {
                 var activeSlow = 0
 
                 func nextEligible() -> (Item, PureReadSearchTaskDescriptor)? {
-                    guard activeTotal < config.maxConcurrency else { return nil }
+                    let effectiveMaxConcurrency = PureReadPowerPolicy.adjustedConcurrency(
+                        base: config.maxConcurrency,
+                        minimum: min(2, config.maxConcurrency)
+                    )
+                    guard activeTotal < effectiveMaxConcurrency else { return nil }
                     let hasFast = fastCursor < fastQueue.count
                     let hasSlow = slowCursor < slowQueue.count
                     let activeFast = activeTotal - activeSlow
-                    let fastFloor = max(1, config.maxConcurrency - config.maxSlowSourceConcurrency)
+                    let effectiveSlowCap = min(config.maxSlowSourceConcurrency, max(1, effectiveMaxConcurrency / 2))
+                    let fastFloor = max(1, effectiveMaxConcurrency - effectiveSlowCap)
                     let slowCap = hasFast
-                        ? min(config.maxSlowSourceConcurrency, config.maxConcurrency - fastFloor)
-                        : config.maxSlowSourceConcurrency
+                        ? min(effectiveSlowCap, effectiveMaxConcurrency - fastFloor)
+                        : effectiveSlowCap
 
                     // 快源保底槽位优先就绪，同时为慢源保留并发配额从第 0 波即并行启动；
                     // 慢源耗尽或未占满配额时，快源自动吃满剩余全部并发槽位。

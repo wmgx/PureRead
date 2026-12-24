@@ -323,16 +323,21 @@ public actor PureReadTTSConfigStore {
         self.kvStore = kvStore
     }
 
-    public func loadEngines() async -> [PureReadTTSEngineConfig] {
-        guard let data = try? await kvStore.readValue(forKey: "engines", namespace: namespace),
-              let list = try? decoder.decode([PureReadTTSEngineConfig].self, from: data) else {
+    /// 严格加载 TTS 引擎列表：仅当存储中确实无该键时返回空数组，读取或解码失败（含任务取消）均抛出错误，
+    /// 避免调用方把临时失败误判为空配置从而覆盖内存或磁盘状态。
+    public func loadEnginesThrowing() async throws -> [PureReadTTSEngineConfig] {
+        guard let data = try await kvStore.readValue(forKey: "engines", namespace: namespace) else {
             return []
         }
-        return list
+        return try decoder.decode([PureReadTTSEngineConfig].self, from: data)
+    }
+
+    public func loadEngines() async -> [PureReadTTSEngineConfig] {
+        (try? await loadEnginesThrowing()) ?? []
     }
 
     public func saveEngine(_ engine: PureReadTTSEngineConfig, setAsDefault: Bool = false) async throws {
-        var list = await loadEngines()
+        var list = try await loadEnginesThrowing()
         if setAsDefault {
             for idx in list.indices { list[idx].isDefault = false }
         }
@@ -348,7 +353,7 @@ public actor PureReadTTSConfigStore {
     }
 
     public func deleteEngine(id: Int64) async throws {
-        var list = await loadEngines()
+        var list = try await loadEnginesThrowing()
         list.removeAll { $0.id == id }
         let data = try encoder.encode(list)
         try await kvStore.writeValue(data, forKey: "engines", namespace: namespace)

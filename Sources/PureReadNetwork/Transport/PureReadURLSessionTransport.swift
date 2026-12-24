@@ -240,6 +240,9 @@ public final class PureReadSyncHTTPBridge: PureReadSyncHTTPExecutor, Sendable {
     }
 
     public func executeSync(_ request: PureReadHTTPRequest) throws -> PureReadHTTPResponse {
+        if Task.isCancelled {
+            throw CancellationError()
+        }
         let semaphore = DispatchSemaphore(value: 0)
         let box = LockedBox<Result<PureReadHTTPResponse, Error>?>(nil)
         let transport = self.transport
@@ -254,9 +257,22 @@ public final class PureReadSyncHTTPBridge: PureReadSyncHTTPExecutor, Sendable {
             semaphore.signal()
         }
         let timeout = max(1, request.urlRequest.timeoutInterval > 0 ? request.urlRequest.timeoutInterval : defaultTimeoutSeconds)
-        guard semaphore.wait(timeout: .now() + timeout + 1) == .success else {
-            task.cancel()
-            throw PureReadNetworkError.timeout(seconds: timeout)
+        let deadline = Date().addingTimeInterval(timeout + 1)
+        // 分片等待以便响应 Task 取消，避免取消搜书后同步 JS 桥继续占死线程 31 秒。
+        while true {
+            if Task.isCancelled {
+                task.cancel()
+                throw CancellationError()
+            }
+            let remaining = deadline.timeIntervalSinceNow
+            if remaining <= 0 {
+                task.cancel()
+                throw PureReadNetworkError.timeout(seconds: timeout)
+            }
+            let slice = min(0.25, remaining)
+            if semaphore.wait(timeout: .now() + slice) == .success {
+                break
+            }
         }
         guard let result = box.value else {
             throw PureReadNetworkError.nonHTTPResponse

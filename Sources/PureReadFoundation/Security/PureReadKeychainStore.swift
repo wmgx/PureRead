@@ -8,22 +8,36 @@ public final class PureReadKeychainStore: @unchecked Sendable {
     private let fallbackLock = LockedBox<[String: String]>([:])
     private let useMemoryOnly: Bool
 
+    public var isMemoryOnly: Bool { useMemoryOnly }
+
     public init(service: String = "top.wmgx.purereader.secrets", useMemoryOnly: Bool = false) {
         self.service = service
         let isXCTest = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+            || NSClassFromString("XCTestCase") != nil
         self.useMemoryOnly = useMemoryOnly || isXCTest
     }
 
-    public func saveSecret(_ value: String, namespace: String, account: String) {
+    @discardableResult
+    public func saveSecret(_ value: String, namespace: String, account: String) -> Bool {
         let key = compositeKey(namespace: namespace, account: account)
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty {
-            deleteSecret(namespace: namespace, account: account)
-            return
+        let expected = trimmed.isEmpty ? nil : trimmed
+        return fallbackLock.withLock { cache in
+            if !useMemoryOnly {
+                let defaults = UserDefaults.standard
+                let field = storageKey(for: key)
+                if defaults.string(forKey: field) != expected {
+                    if let expected {
+                        defaults.set(expected, forKey: field)
+                    } else {
+                        defaults.removeObject(forKey: field)
+                    }
+                    guard defaults.string(forKey: field) == expected else { return false }
+                }
+            }
+            cache[key] = expected
+            return true
         }
-        fallbackLock.withLock { $0[key] = trimmed }
-        guard !useMemoryOnly else { return }
-        UserDefaults.standard.set(trimmed, forKey: storageKey(for: key))
     }
 
     public func loadSecret(namespace: String, account: String) -> String? {
@@ -44,7 +58,9 @@ public final class PureReadKeychainStore: @unchecked Sendable {
         let key = compositeKey(namespace: namespace, account: account)
         _ = fallbackLock.withLock { $0.removeValue(forKey: key) }
         guard !useMemoryOnly else { return }
-        UserDefaults.standard.removeObject(forKey: storageKey(for: key))
+        let defaultsKey = storageKey(for: key)
+        guard UserDefaults.standard.object(forKey: defaultsKey) != nil else { return }
+        UserDefaults.standard.removeObject(forKey: defaultsKey)
     }
 
     private func compositeKey(namespace: String, account: String) -> String {

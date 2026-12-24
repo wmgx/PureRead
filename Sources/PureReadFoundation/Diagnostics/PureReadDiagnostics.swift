@@ -114,6 +114,10 @@ public final class PureReadPersistentDiagnosticSink: PureReadDiagnosticSink, @un
     private struct State {
         var events: [PureReadLogEvent] = []
         var linesOnDisk: Int = 0
+        var pendingWriteBuffer = Data()
+        var pendingLineCount: Int = 0
+        var openFD: Int32 = -1
+        var flushScheduled: Bool = false
     }
 
     public let directoryURL: URL
@@ -121,6 +125,7 @@ public final class PureReadPersistentDiagnosticSink: PureReadDiagnosticSink, @un
     private let maximumEntries: Int
     private let mirrorToOSLog: Bool
     private let state = LockedBox<State>(State())
+    private let flushQueue = DispatchQueue(label: "top.wmgx.pureread.diagnostics-flush", qos: .utility)
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
 
@@ -155,6 +160,13 @@ public final class PureReadPersistentDiagnosticSink: PureReadDiagnosticSink, @un
         loadExistingEvents()
     }
 
+    deinit {
+        state.withLock { st in
+            flushPendingLocked(&st)
+            closeFDLocked(&st)
+        }
+    }
+
     public func record(
         _ level: PureReadLogLevel,
         category: String,
@@ -184,30 +196,62 @@ public final class PureReadPersistentDiagnosticSink: PureReadDiagnosticSink, @un
         }
         #endif
 
+        var shouldScheduleDeferredFlush = false
         state.withLock { st in
             st.events.append(event)
             if st.events.count > maximumEntries {
                 st.events.removeFirst(st.events.count - maximumEntries)
             }
             if let encodedLine = encodeLine(event) {
-                appendLinePOSIX(encodedLine)
-                st.linesOnDisk += 1
+                st.pendingWriteBuffer.append(encodedLine)
+                st.pendingLineCount += 1
+            }
+            let urgent = (level != .info) || alwaysRecord || st.pendingLineCount >= 16 || st.pendingWriteBuffer.count >= 8192
+            if urgent {
+                flushPendingLocked(&st)
+            } else if !st.flushScheduled {
+                st.flushScheduled = true
+                shouldScheduleDeferredFlush = true
             }
             if st.linesOnDisk >= maximumEntries * 2 {
-                rewriteLocked(st.events)
+                flushPendingLocked(&st)
+                rewriteLocked(&st, events: st.events)
+                st.linesOnDisk = st.events.count
+            }
+        }
+
+        if shouldScheduleDeferredFlush {
+            flushQueue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                self?.flushBufferedWrites()
+            }
+        }
+    }
+
+    public func flushBufferedWrites() {
+        state.withLock { st in
+            st.flushScheduled = false
+            flushPendingLocked(&st)
+            if st.linesOnDisk >= maximumEntries * 2 {
+                rewriteLocked(&st, events: st.events)
                 st.linesOnDisk = st.events.count
             }
         }
     }
 
     public func recentEvents() -> [PureReadLogEvent] {
-        state.withLock { Array($0.events.reversed()) }
+        state.withLock { st in
+            flushPendingLocked(&st)
+            return Array(st.events.reversed())
+        }
     }
 
     public func clear() {
         state.withLock { st in
             st.events.removeAll()
             st.linesOnDisk = 0
+            st.pendingWriteBuffer.removeAll(keepingCapacity: false)
+            st.pendingLineCount = 0
+            closeFDLocked(&st)
             try? Data().write(to: fileURL, options: .atomic)
         }
     }
@@ -235,7 +279,7 @@ public final class PureReadPersistentDiagnosticSink: PureReadDiagnosticSink, @un
             st.events = loaded
             st.linesOnDisk = totalLines
             if hadCorruptLine || totalLines > maximumEntries * 2 {
-                rewriteLocked(loaded)
+                rewriteLocked(&st, events: loaded)
                 st.linesOnDisk = loaded.count
             }
         }
@@ -247,24 +291,40 @@ public final class PureReadPersistentDiagnosticSink: PureReadDiagnosticSink, @un
         return data
     }
 
-    private func appendLinePOSIX(_ lineData: Data) {
+    private func closeFDLocked(_ st: inout State) {
+        if st.openFD >= 0 {
+            Darwin.close(st.openFD)
+            st.openFD = -1
+        }
+    }
+
+    private func ensureOpenFDLocked(_ st: inout State) -> Int32 {
+        if st.openFD >= 0 {
+            return st.openFD
+        }
         let path = fileURL.path
-        let fd = path.withCString { cPath in
+        var fd = path.withCString { cPath in
             Darwin.open(cPath, O_WRONLY | O_CREAT | O_APPEND, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH)
         }
-        guard fd >= 0 else {
-            // 目录可能被外部清理，重建一次后兜底写入
+        if fd < 0 {
             try? FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
-            let retryFD = path.withCString { cPath in
+            fd = path.withCString { cPath in
                 Darwin.open(cPath, O_WRONLY | O_CREAT | O_APPEND, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH)
             }
-            guard retryFD >= 0 else { return }
-            writeAll(fd: retryFD, data: lineData)
-            Darwin.close(retryFD)
-            return
         }
-        writeAll(fd: fd, data: lineData)
-        Darwin.close(fd)
+        st.openFD = fd
+        return fd
+    }
+
+    private func flushPendingLocked(_ st: inout State) {
+        guard !st.pendingWriteBuffer.isEmpty else { return }
+        let fd = ensureOpenFDLocked(&st)
+        if fd >= 0 {
+            writeAll(fd: fd, data: st.pendingWriteBuffer)
+            st.linesOnDisk += st.pendingLineCount
+        }
+        st.pendingWriteBuffer.removeAll(keepingCapacity: true)
+        st.pendingLineCount = 0
     }
 
     private func writeAll(fd: Int32, data: Data) {
@@ -279,7 +339,8 @@ public final class PureReadPersistentDiagnosticSink: PureReadDiagnosticSink, @un
         }
     }
 
-    private func rewriteLocked(_ events: [PureReadLogEvent]) {
+    private func rewriteLocked(_ st: inout State, events: [PureReadLogEvent]) {
+        closeFDLocked(&st)
         var buffer = Data()
         buffer.reserveCapacity(events.count * 180)
         for ev in events {
@@ -308,9 +369,14 @@ public final class PureReadDiagnostics: @unchecked Sendable {
     }()
 
     private let sinkBox: LockedBox<any PureReadDiagnosticSink>
+    private let userDefaultsSuiteName: String?
 
-    public init(sink: any PureReadDiagnosticSink = PureReadInMemoryDiagnosticSink()) {
+    public init(
+        sink: any PureReadDiagnosticSink = PureReadInMemoryDiagnosticSink(),
+        userDefaultsSuiteName: String? = nil
+    ) {
         self.sinkBox = LockedBox(sink)
+        self.userDefaultsSuiteName = userDefaultsSuiteName
     }
 
     public var sink: any PureReadDiagnosticSink {
@@ -333,7 +399,8 @@ public final class PureReadDiagnostics: @unchecked Sendable {
         preserveFullMessage: Bool = false,
         alwaysRecord: Bool = false
     ) {
-        let enabled = UserDefaults.standard.object(forKey: "pureread.diagnosticsEnabled") as? Bool ?? true
+        let defaults = userDefaultsSuiteName.flatMap { UserDefaults(suiteName: $0) } ?? .standard
+        let enabled = defaults.object(forKey: "pureread.diagnosticsEnabled") as? Bool ?? true
         guard alwaysRecord || enabled else { return }
         let sanitized = Self.redactSensitive(message)
         sinkBox.value.record(
@@ -347,6 +414,11 @@ public final class PureReadDiagnostics: @unchecked Sendable {
 
     /// 自动脱敏日志中的 Bearer / Basic 认证令牌、API Key、密码及 Cookie 字段。
     public static func redactSensitive(_ raw: String) -> String {
+        // 高频无敏感字样日志快速旁路，跳过两趟正则扫描
+        let mightContainSecret = raw.contains(":") || raw.contains("=")
+            || raw.range(of: "bearer", options: .caseInsensitive) != nil
+            || raw.range(of: "basic", options: .caseInsensitive) != nil
+        guard mightContainSecret else { return raw }
         guard !raw.isEmpty else { return raw }
         var output = raw
         for rule in redactionRules {

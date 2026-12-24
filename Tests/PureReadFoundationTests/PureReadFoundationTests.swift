@@ -119,9 +119,12 @@ final class PureReadFoundationTests: XCTestCase {
         let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("pr-diag-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tmpDir) }
 
+        let suiteName = "pureread.test.diag.persist.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+
         do {
             let sink = PureReadPersistentDiagnosticSink(directoryURL: tmpDir, maximumEntries: 15, mirrorToOSLog: false)
-            let diag = PureReadDiagnostics(sink: sink)
+            let diag = PureReadDiagnostics(sink: sink, userDefaultsSuiteName: suiteName)
             for idx in 1...35 {
                 diag.record(idx % 5 == 0 ? .error : .info, category: "reader", message: "step-\(idx)")
             }
@@ -155,14 +158,13 @@ final class PureReadFoundationTests: XCTestCase {
 
     func testDiagnosticsAlwaysRecordBypassesDisabledToggle() {
         let key = "pureread.diagnosticsEnabled"
-        let prev = UserDefaults.standard.object(forKey: key)
-        defer {
-            if let prev { UserDefaults.standard.set(prev, forKey: key) } else { UserDefaults.standard.removeObject(forKey: key) }
-        }
-        UserDefaults.standard.set(false, forKey: key)
+        let suiteName = "pureread.diag.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set(false, forKey: key)
 
         let sink = PureReadInMemoryDiagnosticSink(maximumEntries: 10)
-        let diag = PureReadDiagnostics(sink: sink)
+        let diag = PureReadDiagnostics(sink: sink, userDefaultsSuiteName: suiteName)
         diag.record(.info, category: "network", message: "routine event ignored")
         diag.record(.error, category: "crash", message: "fatal crash captured", preserveFullMessage: true, alwaysRecord: true)
 

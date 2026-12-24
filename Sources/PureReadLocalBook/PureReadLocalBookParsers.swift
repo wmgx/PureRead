@@ -254,7 +254,7 @@ public enum PureReadMultiFormatParser {
     // MARK: - 1. TXT / Markdown 智能分章
 
     private static let headingRegex = try? NSRegularExpression(
-        pattern: #"(?m)^\s*(?:第[零〇一二三四五六七八九十百千万0-9]+[章节卷回部篇节集][^\n]{0,40}|Chapter\s+\d+[^\n]{0,40}|#{1,3}\s+[^\n]{1,60})\s*$"#,
+        pattern: #"(?m)^\s*(?:第[零〇○一二三四五六七八九十百千万0-9]+[章节卷回部篇节集][^\n]{0,40}|Chapter\s+\d+[^\n]{0,40}|#{1,3}\s+[^\n]{1,60})\s*$"#,
         options: [.caseInsensitive]
     )
 

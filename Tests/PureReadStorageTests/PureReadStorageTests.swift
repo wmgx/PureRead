@@ -174,6 +174,47 @@ final class PureReadStorageTests: XCTestCase {
         XCTAssertTrue(afterRemove.isEmpty)
     }
 
+    func testFTSStoreKeepsAnUnchangedIndexAndReplacesChangedContent() async throws {
+        let (dir, dbURL) = makeTempDBURL()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let stack = try PureReadStorageStack(url: dbURL, readerCount: 1)
+        defer { stack.pool.close() }
+
+        let fts = PureReadFTSStore(pool: stack.pool, flushDelayNanoseconds: 10_000_000)
+        try await fts.indexChapterContent(bookUrl: "book", chapterUrl: "chapter", chapterIndex: 0, title: "Hike", content: "oldtrail")
+        var written = false
+        for _ in 0..<40 {
+            written = try await stack.pool.read { conn in
+                try conn.queryOne("SELECT 1 FROM pr_chapter_fts_meta") { _ in true } ?? false
+            }
+            if written { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertTrue(written)
+        try await stack.pool.writeTransaction { conn in
+            try conn.run("DELETE FROM pr_chapter_fts_fingerprints")
+            try conn.run("UPDATE pr_chapter_fts_meta SET updated_at = 42")
+        }
+
+        for _ in 0..<2 {
+            try await fts.indexChapterContent(bookUrl: "book", chapterUrl: "chapter", chapterIndex: 0, title: "Hike", content: "oldtrail")
+            try await fts.flushPendingIndexes()
+        }
+        let unchangedTimestamp = try await stack.pool.read { conn in
+            try conn.queryOne("SELECT updated_at FROM pr_chapter_fts_meta") { $0.double(at: 0) }
+        }
+        XCTAssertEqual(unchangedTimestamp, 42)
+
+        try await fts.indexChapterContent(bookUrl: "book", chapterUrl: "chapter", chapterIndex: 2, title: "Hike", content: "newtrail")
+        try await fts.flushPendingIndexes()
+        let oldHits = try await fts.searchChapterURLs(bookUrl: "book", query: "oldtrail")
+        let hiddenHits = try await fts.searchChapterURLs(bookUrl: "book", query: "newtrail", maxChapterIndex: 1)
+        let newHits = try await fts.searchChapterURLs(bookUrl: "book", query: "newtrail", maxChapterIndex: 2)
+        XCTAssertEqual(oldHits, [])
+        XCTAssertEqual(hiddenHits, [])
+        XCTAssertEqual(newHits, ["chapter"])
+    }
+
     func testKeyValueEngineSupportsNamespacesTTLAndCompact() async throws {
         let (dir, dbURL) = makeTempDBURL()
         defer { try? FileManager.default.removeItem(at: dir) }

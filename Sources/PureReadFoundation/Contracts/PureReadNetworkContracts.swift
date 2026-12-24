@@ -22,6 +22,7 @@ public struct PureReadHTTPRequest: Sendable {
     public var maxRetries: Int
     public var bypassRateLimit: Bool
     public var variables: [String: String]
+    public var timeoutOverride: TimeInterval?
 
     public init(
         urlRequest: URLRequest,
@@ -30,7 +31,8 @@ public struct PureReadHTTPRequest: Sendable {
         followRedirects: Bool = true,
         maxRetries: Int = 0,
         bypassRateLimit: Bool = false,
-        variables: [String: String] = [:]
+        variables: [String: String] = [:],
+        timeoutOverride: TimeInterval? = nil
     ) {
         self.urlRequest = urlRequest
         self.scopeID = scopeID
@@ -39,6 +41,7 @@ public struct PureReadHTTPRequest: Sendable {
         self.maxRetries = max(0, maxRetries)
         self.bypassRateLimit = bypassRateLimit
         self.variables = variables
+        self.timeoutOverride = timeoutOverride
     }
 }
 

@@ -328,29 +328,22 @@ public struct ReadingHighlight: Codable, Hashable, Identifiable, Sendable {
             }
         }
 
+        // 5. Fuzzy para±2 UTF-16 LCS fallback for character-mutating replaceRules (>= 0.60 similarity).
+        if let fuzzy = CorpusAnchor.tier5FuzzyResolve(
+            quote: trimmedQuote,
+            in: ns,
+            hintUTF16Offset: startOffset > 0 ? startOffset : nil,
+            minSimilarity: 0.60
+        ) {
+            return fuzzy.range
+        }
+
         return nil
     }
 
     /// Maps Traditional CJK characters to Simplified 1-for-1 while strictly preserving UTF-16 code-unit length.
     public static func foldSimplifiedLengthPreserving(_ raw: String) -> String {
-        guard !raw.isEmpty else { return "" }
-        let transform = StringTransform(rawValue: "Traditional-Simplified")
-        var output = ""
-        output.reserveCapacity(raw.utf8.count)
-        for ch in raw {
-            let s = String(ch)
-            if s.unicodeScalars.first?.isASCII == true {
-                output.append(ch)
-                continue
-            }
-            if let mapped = s.applyingTransform(transform, reverse: false),
-               mapped.utf16.count == s.utf16.count {
-                output += mapped
-            } else {
-                output.append(ch)
-            }
-        }
-        return output
+        PureReadCJKFolder.foldSimplifiedLengthPreserving(raw)
     }
 
     /// Produces a canonical chapter identity key so `"第002章 隔壁家的太子"`, `"第2章 隔壁家的太子"`,
