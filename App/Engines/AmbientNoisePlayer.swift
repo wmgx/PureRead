@@ -501,6 +501,11 @@ final class UnifiedSpeechAudioEngine {
         var pitchCents: Float = 0
         var rateMultiplier: Float = 1.0
 
+        init() {
+            // 默认旁路实时相声码器，避免仅播放白噪音或未变调时持续消耗双路 FFT DSP 算力。
+            timePitch.bypass = true
+        }
+
         func configure(variant: VoicePitchVariant?) {
             let nextPitch = variant?.pitchCents ?? 0
             let nextRate = variant?.rateMultiplier ?? 1.0
@@ -690,6 +695,9 @@ final class UnifiedSpeechAudioEngine {
         let busIndex = 0
         let bus = buses[busIndex]
         bus.configure(variant: variant)
+        if let eq = vocalEQ {
+            Self.applyEQPreset(vocalEQPreset, to: eq)
+        }
 
         let sampleRate = max(buffer.format.sampleRate, 1)
         let rate = Double(variant?.rateMultiplier ?? 1.0)
@@ -1022,7 +1030,9 @@ final class UnifiedSpeechAudioEngine {
     private func stopSpeechBuses() {
         for bus in buses {
             bus.player.stop()
+            bus.timePitch.bypass = true
         }
+        vocalEQ?.bypass = true
     }
 
     private func stopEngineIfIdle() {
@@ -1059,12 +1069,15 @@ final class UnifiedSpeechAudioEngine {
         newEngine.attach(newAmbientPlayer)
         newEngine.attach(newKeepAlivePlayer)
         for bus in [busA, busB] {
+            bus.configure(variant: nil)
             newEngine.attach(bus.player)
             newEngine.attach(bus.timePitch)
             newEngine.connect(bus.player, to: bus.timePitch, format: format)
             newEngine.connect(bus.timePitch, to: newSpeechMixer, format: format)
         }
         Self.applyEQPreset(vocalEQPreset, to: newVocalEQ)
+        // 无朗读段落活跃时旁路人声 EQ，纯白噪音模式下跳过整条人声 DSP 支路。
+        newVocalEQ.bypass = true
         newEngine.connect(newSpeechMixer, to: newVocalEQ, format: format)
         newEngine.connect(newVocalEQ, to: newEngine.mainMixerNode, format: format)
         newEngine.connect(newAmbientPlayer, to: newAmbientMixer, format: format)
@@ -1333,7 +1346,7 @@ final class AmbientNoisePlayer: ObservableObject {
         #endif
     }
 
-    func stop() {
+    func stop(deactivateSession: Bool = true) {
         #if canImport(AVFoundation)
         prepareTask?.cancel()
         prepareTask = nil
@@ -1347,6 +1360,11 @@ final class AmbientNoisePlayer: ObservableObject {
             engine?.stop()
         }
         activeKind = .off
+        #if os(iOS)
+        if deactivateSession && (!useSharedAudioEngine || !UnifiedSpeechAudioEngine.shared.isCoordinatedExternally) {
+            PureReadAudioSessionCoordinator.shared.release(owner: "ambient")
+        }
+        #endif
         #endif
         isPlaying = false
     }
@@ -1467,7 +1485,9 @@ final class AmbientNoisePlayer: ObservableObject {
         if session.category != .playback {
             try? session.setCategory(.playback, mode: .spokenAudio, options: [.mixWithOthers])
         }
-        try? session.setActive(true)
+        if (try? session.setActive(true)) != nil {
+            PureReadAudioSessionCoordinator.shared.acquire(owner: "ambient")
+        }
     }
 
     private func attachEngineConfigurationObserver(for targetEngine: AVAudioEngine) {
@@ -1537,6 +1557,19 @@ final class AmbientNoisePlayer: ObservableObject {
             }
         })
         #if !SWIFT_PACKAGE
+        observerBag.replace(key: "background", with: center.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.isPlaying else { return }
+                // 未与听书联动时的独立氛围音试听在退后台时自动静音并释放音频会话，避免后台偷跑耗电。
+                if !self.useSharedAudioEngine || !UnifiedSpeechAudioEngine.shared.isCoordinatedExternally {
+                    self.stop()
+                }
+            }
+        })
         observerBag.replace(key: "memoryWarning", with: center.addObserver(
             forName: UIApplication.didReceiveMemoryWarningNotification,
             object: nil,
@@ -1653,6 +1686,12 @@ struct AmbientSoundPickerContent: View {
             .padding(.vertical, 12)
         }
         .accessibilityIdentifier("ambient.scrollView")
+        .onDisappear {
+            // 非听书联动状态下的独立试听在面板关闭后自动静音，避免后台持续占用音频引擎。
+            if !UnifiedSpeechAudioEngine.shared.isCoordinatedExternally, player.isPlaying {
+                player.stop()
+            }
+        }
     }
 
     private var statusHeader: some View {
@@ -1681,7 +1720,7 @@ struct AmbientSoundPickerContent: View {
 
             if player.kind != .off {
                 Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    PRHaptics.tap()
                     if player.isPlaying {
                         player.stop()
                     } else {
@@ -1709,7 +1748,7 @@ struct AmbientSoundPickerContent: View {
             ForEach(AmbientSoundKind.allCases) { option in
                 let selected = player.kind == option
                 Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    PRHaptics.tap()
                     player.setKind(option)
                     if option != .off {
                         player.startIfEnabled()

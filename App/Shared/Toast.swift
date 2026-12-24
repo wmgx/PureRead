@@ -53,12 +53,13 @@ enum Toast {
             content.view.heightAnchor.constraint(greaterThanOrEqualToConstant: 40)
         ])
         content.view.setContentHuggingPriority(.required, for: .horizontal)
+        let reducedMotion = UIAccessibility.isReduceMotionEnabled
         content.view.alpha = 0
-        let reduced = UIAccessibility.isReduceMotionEnabled
-        let duration = reduced ? 0.0 : 0.2
-        content.view.transform = reduced ? .identity : .init(translationX: 0, y: 8)
+        if !reducedMotion {
+            content.view.transform = .init(translationX: 0, y: 12).scaledBy(x: 0.97, y: 0.97)
+        }
         window = overlay
-        UIView.animate(withDuration: duration) {
+        animate(reduceMotion: reducedMotion) {
             content.view.alpha = 1
             content.view.transform = .identity
         }
@@ -68,13 +69,33 @@ enum Toast {
             try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
             guard !Task.isCancelled, window === overlay else { return }
             await withCheckedContinuation { continuation in
-                UIView.animate(withDuration: duration, animations: { content.view.alpha = 0 }) { _ in
+                animate(reduceMotion: reducedMotion) {
+                    content.view.alpha = 0
+                    if !reducedMotion {
+                        content.view.transform = .init(translationX: 0, y: 8).scaledBy(x: 0.98, y: 0.98)
+                    }
+                } completion: {
                     continuation.resume()
                 }
             }
             guard window === overlay else { return }
             overlay.isHidden = true
             window = nil
+        }
+    }
+
+    private static func animate(
+        reduceMotion: Bool,
+        changes: @escaping () -> Void,
+        completion: (() -> Void)? = nil
+    ) {
+        if reduceMotion {
+            UIView.animate(withDuration: PRMotion.fadeDuration, delay: 0, options: [.curveEaseOut, .beginFromCurrentState],
+                           animations: changes) { _ in completion?() }
+        } else {
+            UIView.animate(withDuration: PRMotion.standardDuration, delay: 0,
+                           usingSpringWithDamping: PRMotion.standardDamping, initialSpringVelocity: 0,
+                           options: [.beginFromCurrentState], animations: changes) { _ in completion?() }
         }
     }
 
@@ -113,7 +134,6 @@ private final class ToastWindow: UIWindow {
 }
 
 struct ToastLabel: View {
-    @Environment(\.colorScheme) private var colorScheme
     let message: String
     let kind: Toast.Kind
     var customIcon: String? = nil
@@ -129,9 +149,9 @@ struct ToastLabel: View {
 
     private var tint: Color {
         switch kind {
-        case .success: .green
-        case .information: .secondary
-        case .warning: .orange
+        case .success: ReadingTheme.statusHealthy
+        case .information: ReadingTheme.secondaryInk
+        case .warning: ReadingTheme.statusWarning
         }
     }
 
@@ -152,9 +172,10 @@ struct ToastLabel: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 9)
         .frame(minHeight: 40)
-        .background(colorScheme == .dark ? Color(white: 0.24) : .white, in: Capsule())
+        .foregroundStyle(ReadingTheme.ink)
+        .background(ReadingTheme.elevatedSurface, in: Capsule())
         .overlay {
-            Capsule().strokeBorder(colorScheme == .dark ? .white.opacity(0.12) : .black.opacity(0.08), lineWidth: 0.5)
+            Capsule().strokeBorder(ReadingTheme.separator, lineWidth: 0.5)
         }
         .shadow(color: .black.opacity(0.20), radius: 12, y: 4)
         .allowsHitTesting(false)

@@ -1,3 +1,9 @@
+#if canImport(AVFoundation)
+import AVFoundation
+#endif
+#if canImport(BackgroundTasks)
+import BackgroundTasks
+#endif
 import Combine
 import Foundation
 import Network
@@ -191,790 +197,6 @@ public actor PureReadLocalBookStore {
     }
 }
 
-/// 后台 AI 讨论或前情提要完成后的轻量横幅通知。
-struct PureReadAIBackgroundNotice: Identifiable, Equatable, Sendable {
-    let id: UUID = UUID()
-    let bookUrl: String
-    let title: String
-    let preview: String
-    let openOnRecap: Bool
-}
-
-/// 跨 Sheet 生命周期存活的 AI 伴读后台运行时：承载流式讨论、前情提要与多会话缓存，关闭面板或点击「先看书」不中断生成。
-@MainActor
-final class PureReadAICompanionRuntime: ObservableObject {
-    struct DiscussionStreamState: Equatable {
-        var sessionID: UUID?
-        var text: String = ""
-        var reasoning: String? = nil
-        var citations: [PureReadWebCitation] = []
-        var isStreaming: Bool = false
-        var error: String? = nil
-    }
-
-    struct RecapStreamState: Equatable {
-        var scope: String = ""
-        var text: String = ""
-        var reasoning: String? = nil
-        var isStreaming: Bool = false
-        var error: String? = nil
-    }
-
-    private var discussionTasks: [String: Task<Void, Never>] = [:]
-    private var recapTasks: [String: Task<Void, Never>] = [:]
-    private var discussionStatesByBookKey: [String: DiscussionStreamState] = [:]
-    private var recapStatesByBookKey: [String: RecapStreamState] = [:]
-    private var visibleBookKey: String? = nil
-
-    @Published var isCompanionSheetVisible: Bool = false
-    @Published var sessionsByBookKey: [String: [PureReadAIChatSession]] = [:]
-    @Published var activeSessionIDByBookKey: [String: UUID] = [:]
-
-    @Published var streamingSessionID: UUID? = nil
-    @Published var streamingText: String = ""
-    @Published var streamingReasoning: String? = nil
-    @Published var streamingCitations: [PureReadWebCitation] = []
-    @Published var isStreamingDiscussion: Bool = false
-    @Published var discussionError: String? = nil
-
-    @Published var isStreamingRecap: Bool = false
-    @Published var recapStreamingText: String = ""
-    @Published var recapStreamingReasoning: String? = nil
-    @Published var recapError: String? = nil
-
-    static func canonicalBookKey(for book: PureReadBook) -> String {
-        PureReadBookWiki.canonicalBookKey(
-            bookName: book.name,
-            author: book.author,
-            fallbackBookUrl: book.bookUrl
-        )
-    }
-
-    func markCompanionVisible(_ visible: Bool, bookKey: String) {
-        if visible {
-            visibleBookKey = bookKey
-            isCompanionSheetVisible = true
-            syncPublishedSnapshots(preferredBookKey: bookKey)
-        } else if visibleBookKey == bookKey || visibleBookKey == nil {
-            visibleBookKey = nil
-            isCompanionSheetVisible = false
-        }
-    }
-
-    func sessions(for bookKey: String) -> [PureReadAIChatSession] {
-        sessionsByBookKey[bookKey] ?? []
-    }
-
-    func activeSessionID(for bookKey: String) -> UUID? {
-        if let current = activeSessionIDByBookKey[bookKey],
-           sessions(for: bookKey).contains(where: { $0.id == current }) {
-            return current
-        }
-        return sessions(for: bookKey).first?.id
-    }
-
-    func activeSession(for bookKey: String) -> PureReadAIChatSession? {
-        guard let targetID = activeSessionID(for: bookKey) else { return nil }
-        return sessions(for: bookKey).first(where: { $0.id == targetID })
-    }
-
-    func discussionState(for bookKey: String) -> DiscussionStreamState {
-        discussionStatesByBookKey[bookKey] ?? DiscussionStreamState()
-    }
-
-    func recapState(for bookKey: String) -> RecapStreamState {
-        recapStatesByBookKey[bookKey] ?? RecapStreamState()
-    }
-
-    func isStreamingDiscussion(for bookKey: String) -> Bool {
-        discussionTasks[bookKey] != nil || (discussionStatesByBookKey[bookKey]?.isStreaming ?? false)
-    }
-
-    func isStreamingRecap(for bookKey: String, scope: String? = nil) -> Bool {
-        guard let state = recapStatesByBookKey[bookKey], state.isStreaming else { return false }
-        if let scope { return state.scope == scope }
-        return true
-    }
-
-    /// 加载书籍多轮会话；若 SQLite KV 为空且存在旧版 UserDefaults 对话记录，自动无感迁移。
-    func loadSessionsIfNeeded(
-        book: PureReadBook,
-        aiService: PureReadAIService,
-        legacyMessagesLoader: () -> [PureReadAIMessage]
-    ) async {
-        let key = Self.canonicalBookKey(for: book)
-        // 若该书当前正在后台流式输出，保留内存实时状态避免覆写。
-        if isStreamingDiscussion(for: key), !(sessionsByBookKey[key]?.isEmpty ?? true) {
-            syncPublishedSnapshots(preferredBookKey: key)
-            return
-        }
-
-        let stored = await aiService.loadChatSessions(
-            bookName: book.name,
-            author: book.author,
-            bookUrl: book.bookUrl
-        )
-        if !stored.isEmpty {
-            sessionsByBookKey[key] = stored
-            if activeSessionIDByBookKey[key] == nil || !stored.contains(where: { $0.id == activeSessionIDByBookKey[key] }) {
-                activeSessionIDByBookKey[key] = stored.first?.id
-            }
-            syncPublishedSnapshots(preferredBookKey: key)
-            return
-        }
-
-        if let cached = sessionsByBookKey[key], !cached.isEmpty {
-            syncPublishedSnapshots(preferredBookKey: key)
-            return
-        }
-
-        let legacy = legacyMessagesLoader()
-        if !legacy.isEmpty {
-            let converted: [PureReadAIChatMessage] = legacy.compactMap { msg -> PureReadAIChatMessage? in
-                let split = PureReadAIStreamingFormatter.splitReasoning(msg.content)
-                let cleanText = split.content.isEmpty ? msg.content.trimmingCharacters(in: .whitespacesAndNewlines) : split.content
-                guard !cleanText.isEmpty || !(split.reasoning?.isEmpty ?? true) else { return nil }
-                return PureReadAIChatMessage(
-                    id: msg.id,
-                    role: msg.role,
-                    text: cleanText,
-                    reasoning: split.reasoning,
-                    citations: msg.citations,
-                    createdAt: msg.timestamp
-                )
-            }
-            if !converted.isEmpty {
-                let firstUserText = converted.first(where: { $0.role == "user" })?.text ?? ""
-                let migrated = PureReadAIChatSession(
-                    title: Self.deriveSessionTitle(from: firstUserText),
-                    bookKey: key,
-                    createdAt: converted.first?.createdAt ?? Date(),
-                    updatedAt: converted.last?.createdAt ?? Date(),
-                    messages: converted
-                )
-                sessionsByBookKey[key] = [migrated]
-                activeSessionIDByBookKey[key] = migrated.id
-                try? await aiService.saveChatSessions(
-                    [migrated],
-                    bookName: book.name,
-                    author: book.author,
-                    bookUrl: book.bookUrl
-                )
-            }
-        }
-        syncPublishedSnapshots(preferredBookKey: key)
-    }
-
-    @discardableResult
-    func startNewSession(for book: PureReadBook) -> PureReadAIChatSession {
-        let key = Self.canonicalBookKey(for: book)
-        let fresh = PureReadAIChatSession(title: "新对话", bookKey: key)
-        var list = sessionsByBookKey[key] ?? []
-        // 避免连续堆积多个空白草稿会话
-        list.removeAll { $0.messages.isEmpty }
-        list.insert(fresh, at: 0)
-        sessionsByBookKey[key] = list
-        activeSessionIDByBookKey[key] = fresh.id
-        var st = discussionStatesByBookKey[key] ?? DiscussionStreamState()
-        st.error = nil
-        discussionStatesByBookKey[key] = st
-        syncPublishedSnapshots(preferredBookKey: key)
-        return fresh
-    }
-
-    func selectSession(_ sessionID: UUID, for bookKey: String) {
-        guard sessions(for: bookKey).contains(where: { $0.id == sessionID }) else { return }
-        activeSessionIDByBookKey[bookKey] = sessionID
-        var st = discussionStatesByBookKey[bookKey] ?? DiscussionStreamState()
-        st.error = nil
-        discussionStatesByBookKey[bookKey] = st
-        syncPublishedSnapshots(preferredBookKey: bookKey)
-    }
-
-    func deleteSession(id: UUID, book: PureReadBook, aiService: PureReadAIService) {
-        let key = Self.canonicalBookKey(for: book)
-        if discussionStatesByBookKey[key]?.sessionID == id {
-            cancelDiscussion(for: key)
-        }
-        var list = sessionsByBookKey[key] ?? []
-        list.removeAll { $0.id == id }
-        sessionsByBookKey[key] = list
-        if activeSessionIDByBookKey[key] == id {
-            activeSessionIDByBookKey[key] = list.first?.id
-        }
-        syncPublishedSnapshots(preferredBookKey: key)
-        Task {
-            try? await aiService.deleteChatSession(
-                id: id,
-                bookName: book.name,
-                author: book.author,
-                bookUrl: book.bookUrl
-            )
-        }
-    }
-
-    func clearActiveSession(book: PureReadBook, aiService: PureReadAIService) {
-        let key = Self.canonicalBookKey(for: book)
-        guard let currentID = activeSessionID(for: key) else { return }
-        deleteSession(id: currentID, book: book, aiService: aiService)
-    }
-
-    func cancelDiscussion(for bookKey: String) {
-        discussionTasks[bookKey]?.cancel()
-        discussionTasks.removeValue(forKey: bookKey)
-        var st = discussionStatesByBookKey[bookKey] ?? DiscussionStreamState()
-        st.isStreaming = false
-        st.sessionID = nil
-        st.text = ""
-        st.reasoning = nil
-        st.citations = []
-        discussionStatesByBookKey[bookKey] = st
-        syncPublishedSnapshots(preferredBookKey: bookKey)
-    }
-
-    func cancelRecap(for bookKey: String) {
-        recapTasks[bookKey]?.cancel()
-        recapTasks.removeValue(forKey: bookKey)
-        var st = recapStatesByBookKey[bookKey] ?? RecapStreamState()
-        st.isStreaming = false
-        st.text = ""
-        st.reasoning = nil
-        recapStatesByBookKey[bookKey] = st
-        syncPublishedSnapshots(preferredBookKey: bookKey)
-    }
-
-    /// 发送多轮伴读提问（在运行时后台持续流式接收，仅在追加用户消息及流结束/失败时落盘）。
-    func sendDiscussion(
-        book: PureReadBook,
-        chapters: [PureReadChapter],
-        chapterIndex: Int,
-        chapterTitle: String,
-        chapterBody: String,
-        visibleEndUTF16Offset: Int?,
-        question: String,
-        excerpt: String?,
-        enableLocalRAG: Bool,
-        enableWebSearch: Bool,
-        task: PureReadAITaskKind = .qa,
-        container: PureReadAppContainer
-    ) {
-        let trimmedQ = question.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedQ.isEmpty else { return }
-        let key = Self.canonicalBookKey(for: book)
-
-        discussionTasks[key]?.cancel()
-        discussionTasks.removeValue(forKey: key)
-
-        var list = sessionsByBookKey[key] ?? []
-        let targetSessionID: UUID
-        if let currentID = activeSessionID(for: key),
-           let idx = list.firstIndex(where: { $0.id == currentID }) {
-            targetSessionID = list[idx].id
-        } else {
-            let created = PureReadAIChatSession(title: "新对话", bookKey: key)
-            list.insert(created, at: 0)
-            targetSessionID = created.id
-        }
-
-        let trimmedExcerpt = excerpt?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let fullQuestion: String
-        if let trimmedExcerpt, !trimmedExcerpt.isEmpty {
-            fullQuestion = "结合原文摘录「\(trimmedExcerpt)」：\(trimmedQ)"
-        } else {
-            fullQuestion = trimmedQ
-        }
-
-        guard let sessionIdx = list.firstIndex(where: { $0.id == targetSessionID }) else { return }
-        let priorHistory: [PureReadAIMessage] = list[sessionIdx].messages
-            .filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-            .suffix(8)
-            .map { PureReadAIMessage(id: $0.id, role: $0.role, content: $0.text, citations: $0.citations, timestamp: $0.createdAt) }
-
-        if list[sessionIdx].messages.isEmpty || list[sessionIdx].title == "新对话" {
-            list[sessionIdx].title = Self.deriveSessionTitle(from: trimmedQ)
-        }
-        list[sessionIdx].messages.append(PureReadAIChatMessage(role: "user", text: fullQuestion))
-        list[sessionIdx].updatedAt = Date()
-        let movedSession = list.remove(at: sessionIdx)
-        list.insert(movedSession, at: 0)
-        sessionsByBookKey[key] = list
-        activeSessionIDByBookKey[key] = targetSessionID
-
-        let sessionsAfterUserAppend = list.filter { !$0.messages.isEmpty }
-        discussionStatesByBookKey[key] = DiscussionStreamState(
-            sessionID: targetSessionID,
-            text: "",
-            reasoning: nil,
-            citations: [],
-            isStreaming: true,
-            error: nil
-        )
-        syncPublishedSnapshots(preferredBookKey: key)
-
-        let aiService = container.aiService
-        let webSearchService = container.webSearchService
-        let libraryStore = container.libraryStore
-        let safeChapterText = Self.antiSpoilerChapterContext(
-            chapterBody: chapterBody,
-            excerpt: trimmedExcerpt,
-            visibleEndUTF16Offset: visibleEndUTF16Offset
-        )
-
-        discussionTasks[key] = Task { @MainActor [weak self, weak container] in
-            // 1. 用户消息追加后立即落盘一次（避免流式逐字写盘风暴）
-            try? await aiService.saveChatSessions(
-                sessionsAfterUserAppend,
-                bookName: book.name,
-                author: book.author,
-                bookUrl: book.bookUrl
-            )
-
-            var webCitations: [PureReadWebCitation] = []
-            var rawAccumulated = ""
-
-            do {
-                var ragSnippets: [String] = []
-                if enableLocalRAG, let container {
-                    let ragMaxChapter = (visibleEndUTF16Offset != nil) ? (chapterIndex - 1) : chapterIndex
-                    if ragMaxChapter >= 0,
-                       let urls = try? await libraryStore.fts.searchChapterURLs(
-                        bookUrl: book.bookUrl,
-                        query: fullQuestion,
-                        limit: 4,
-                        maxChapterIndex: ragMaxChapter,
-                        orderByRelevance: true
-                       ), !urls.isEmpty {
-                        for url in urls.prefix(3) {
-                            guard let ch = chapters.first(where: { $0.url == url }) else { continue }
-                            if let body = await container.loadCachedOrLocalChapterBody(book: book, chapterIndex: ch.index) {
-                                ragSnippets.append("[\(ch.title)] \(String(body.prefix(450)))")
-                            }
-                        }
-                    }
-                }
-
-                if enableWebSearch {
-                    webCitations = await webSearchService.searchEncyclopedia(query: trimmedQ, limit: 3)
-                    if let self, !Task.isCancelled {
-                        var st = self.discussionStatesByBookKey[key] ?? DiscussionStreamState()
-                        st.citations = webCitations
-                        self.discussionStatesByBookKey[key] = st
-                        self.syncPublishedSnapshots(preferredBookKey: key)
-                    }
-                }
-
-                let stream = try await aiService.streamRequest(
-                    bookTitle: book.name,
-                    chapterTitle: chapterTitle,
-                    chapterIndex: chapterIndex,
-                    chapterText: safeChapterText,
-                    task: task,
-                    userQuestion: fullQuestion,
-                    ragSnippets: ragSnippets,
-                    webCitations: webCitations,
-                    history: priorHistory,
-                    bookUrl: book.bookUrl
-                )
-
-                for try await chunk in stream {
-                    try Task.checkCancellation()
-                    rawAccumulated += chunk
-                    let split = PureReadAIStreamingFormatter.splitReasoning(rawAccumulated)
-                    if let self {
-                        var st = self.discussionStatesByBookKey[key] ?? DiscussionStreamState()
-                        st.text = split.content
-                        st.reasoning = split.reasoning
-                        self.discussionStatesByBookKey[key] = st
-                        self.syncPublishedSnapshots(preferredBookKey: key)
-                    }
-                }
-
-                guard let self else { return }
-                let finalSplit = PureReadAIStreamingFormatter.splitReasoning(rawAccumulated)
-                let finalContent = finalSplit.content.trimmingCharacters(in: .whitespacesAndNewlines)
-                let finalReasoning = finalSplit.reasoning
-
-                if !finalContent.isEmpty || !(finalReasoning?.isEmpty ?? true) {
-                    var latestSessions = self.sessionsByBookKey[key] ?? []
-                    if let idx = latestSessions.firstIndex(where: { $0.id == targetSessionID }) {
-                        latestSessions[idx].messages.append(
-                            PureReadAIChatMessage(
-                                role: "assistant",
-                                text: finalContent.isEmpty ? "…" : finalContent,
-                                reasoning: finalReasoning,
-                                citations: webCitations
-                            )
-                        )
-                        latestSessions[idx].updatedAt = Date()
-                        self.sessionsByBookKey[key] = latestSessions
-                    }
-                }
-
-                self.discussionTasks.removeValue(forKey: key)
-                self.discussionStatesByBookKey[key] = DiscussionStreamState(
-                    sessionID: nil,
-                    text: "",
-                    reasoning: nil,
-                    citations: [],
-                    isStreaming: false,
-                    error: nil
-                )
-                self.syncPublishedSnapshots(preferredBookKey: key)
-
-                let toPersist = (self.sessionsByBookKey[key] ?? []).filter { !$0.messages.isEmpty }
-                try? await aiService.saveChatSessions(
-                    toPersist,
-                    bookName: book.name,
-                    author: book.author,
-                    bookUrl: book.bookUrl
-                )
-
-                if let container, (!self.isCompanionSheetVisible || self.visibleBookKey != key), !finalContent.isEmpty {
-                    let compactPreview = finalContent
-                        .replacingOccurrences(of: "\n", with: " ")
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    container.postAIBackgroundNotice(
-                        PureReadAIBackgroundNotice(
-                            bookUrl: book.bookUrl,
-                            title: "AI 伴读回答已完成",
-                            preview: String(compactPreview.prefix(64)),
-                            openOnRecap: false
-                        )
-                    )
-                }
-            } catch is CancellationError {
-                guard let self else { return }
-                let partialSplit = PureReadAIStreamingFormatter.splitReasoning(rawAccumulated)
-                let partialText = partialSplit.content.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !partialText.isEmpty {
-                    var latestSessions = self.sessionsByBookKey[key] ?? []
-                    if let idx = latestSessions.firstIndex(where: { $0.id == targetSessionID }) {
-                        latestSessions[idx].messages.append(
-                            PureReadAIChatMessage(
-                                role: "assistant",
-                                text: partialText,
-                                reasoning: partialSplit.reasoning,
-                                citations: webCitations
-                            )
-                        )
-                        latestSessions[idx].updatedAt = Date()
-                        self.sessionsByBookKey[key] = latestSessions
-                        let toPersist = latestSessions.filter { !$0.messages.isEmpty }
-                        try? await aiService.saveChatSessions(
-                            toPersist,
-                            bookName: book.name,
-                            author: book.author,
-                            bookUrl: book.bookUrl
-                        )
-                    }
-                }
-                self.discussionTasks.removeValue(forKey: key)
-                self.discussionStatesByBookKey[key] = DiscussionStreamState()
-                self.syncPublishedSnapshots(preferredBookKey: key)
-            } catch {
-                guard let self else { return }
-                self.discussionTasks.removeValue(forKey: key)
-                self.discussionStatesByBookKey[key] = DiscussionStreamState(
-                    sessionID: nil,
-                    text: "",
-                    reasoning: nil,
-                    citations: [],
-                    isStreaming: false,
-                    error: error.localizedDescription
-                )
-                self.syncPublishedSnapshots(preferredBookKey: key)
-                let toPersist = (self.sessionsByBookKey[key] ?? []).filter { !$0.messages.isEmpty }
-                try? await aiService.saveChatSessions(
-                    toPersist,
-                    bookName: book.name,
-                    author: book.author,
-                    bookUrl: book.bookUrl
-                )
-            }
-        }
-    }
-
-    func regenerateLastReply(
-        book: PureReadBook,
-        chapters: [PureReadChapter],
-        chapterIndex: Int,
-        chapterTitle: String,
-        chapterBody: String,
-        visibleEndUTF16Offset: Int?,
-        enableLocalRAG: Bool,
-        enableWebSearch: Bool,
-        container: PureReadAppContainer
-    ) {
-        let key = Self.canonicalBookKey(for: book)
-        guard let currentID = activeSessionID(for: key),
-              var list = sessionsByBookKey[key],
-              let idx = list.firstIndex(where: { $0.id == currentID }) else { return }
-        if list[idx].messages.last?.role == "assistant" {
-            list[idx].messages.removeLast()
-        }
-        guard let lastUser = list[idx].messages.last, lastUser.role == "user" else { return }
-        let question = lastUser.text
-        list[idx].messages.removeLast()
-        sessionsByBookKey[key] = list
-
-        sendDiscussion(
-            book: book,
-            chapters: chapters,
-            chapterIndex: chapterIndex,
-            chapterTitle: chapterTitle,
-            chapterBody: chapterBody,
-            visibleEndUTF16Offset: visibleEndUTF16Offset,
-            question: question,
-            excerpt: nil,
-            enableLocalRAG: enableLocalRAG,
-            enableWebSearch: enableWebSearch,
-            task: .qa,
-            container: container
-        )
-    }
-
-    /// 后台执行前情提要生成，关闭面板或点击「先看书」不中断，完成后自动持久化并推送完成通知。
-    func startRecap(
-        book: PureReadBook,
-        chapters: [PureReadChapter],
-        chapterIndex: Int,
-        chapterTitle: String,
-        chapterBody: String,
-        visibleEndUTF16Offset: Int?,
-        scopeRawValue: String,
-        isAllReadScope: Bool,
-        recentChapterCount: Int?,
-        wikiDigests: [PureReadChapterDigest],
-        container: PureReadAppContainer
-    ) {
-        let key = Self.canonicalBookKey(for: book)
-        recapTasks[key]?.cancel()
-        recapTasks.removeValue(forKey: key)
-
-        let prompt: String
-        if isAllReadScope {
-            prompt = "请严格基于第 1 章至第 \(chapterIndex + 1) 章的全部已读剧情（严禁剧透后续内容）梳理一份结构清晰的全程回顾：先概括故事主线，再按阶段列出 3~5 个关键转折，最后总结当前局势与待解悬念。"
-        } else {
-            let count = recentChapterCount ?? 3
-            let startIdx = max(0, chapterIndex - count + 1)
-            prompt = "请严格基于第 \(startIdx + 1) 章至第 \(chapterIndex + 1) 章（防剧透，不提及后续剧情）生成简明清晰的前情提要，先概括主线，再列出关键事件要点与当前悬念。"
-        }
-
-        recapStatesByBookKey[key] = RecapStreamState(
-            scope: scopeRawValue,
-            text: "",
-            reasoning: nil,
-            isStreaming: true,
-            error: nil
-        )
-        syncPublishedSnapshots(preferredBookKey: key)
-
-        let aiService = container.aiService
-        let safeChapterText = Self.antiSpoilerChapterContext(
-            chapterBody: chapterBody,
-            excerpt: nil,
-            visibleEndUTF16Offset: visibleEndUTF16Offset
-        )
-
-        recapTasks[key] = Task { @MainActor [weak self, weak container] in
-            var rawAccumulated = ""
-            do {
-                var snippets: [String] = []
-                if isAllReadScope {
-                    let allDigests = wikiDigests
-                        .filter { $0.chapterIndex <= chapterIndex }
-                        .sorted { $0.chapterIndex < $1.chapterIndex }
-                    for d in allDigests.suffix(120) {
-                        snippets.append("[第\(d.chapterIndex + 1)章 \(d.chapterTitle)] \(d.summary)")
-                    }
-                    if snippets.isEmpty, let container {
-                        let startIdx = max(0, chapterIndex - 9)
-                        for idx in startIdx...chapterIndex {
-                            guard chapters.indices.contains(idx), !chapters[idx].isVolume else { continue }
-                            if idx == chapterIndex {
-                                snippets.append("[\(chapters[idx].title)] \(String(safeChapterText.prefix(500)))")
-                            } else if let body = await container.loadCachedOrLocalChapterBody(book: book, chapterIndex: idx) {
-                                snippets.append("[\(chapters[idx].title)] \(String(body.prefix(500)))")
-                            }
-                        }
-                    }
-                } else if let container {
-                    let count = recentChapterCount ?? 3
-                    let startIdx = max(0, chapterIndex - count + 1)
-                    for idx in startIdx...chapterIndex {
-                        guard chapters.indices.contains(idx), !chapters[idx].isVolume else { continue }
-                        if idx == chapterIndex {
-                            snippets.append("[\(chapters[idx].title)] \(String(safeChapterText.prefix(600)))")
-                        } else if let body = await container.loadCachedOrLocalChapterBody(book: book, chapterIndex: idx) {
-                            snippets.append("[\(chapters[idx].title)] \(String(body.prefix(600)))")
-                        }
-                    }
-                }
-
-                let stream = try await aiService.streamRequest(
-                    bookTitle: book.name,
-                    chapterTitle: chapterTitle,
-                    chapterIndex: chapterIndex,
-                    chapterText: safeChapterText,
-                    task: .summary,
-                    userQuestion: prompt,
-                    ragSnippets: snippets,
-                    webCitations: [],
-                    bookUrl: book.bookUrl
-                )
-                for try await chunk in stream {
-                    try Task.checkCancellation()
-                    rawAccumulated += chunk
-                    let split = PureReadAIStreamingFormatter.splitReasoning(rawAccumulated)
-                    if let self {
-                        self.recapStatesByBookKey[key] = RecapStreamState(
-                            scope: scopeRawValue,
-                            text: split.content,
-                            reasoning: split.reasoning,
-                            isStreaming: true,
-                            error: nil
-                        )
-                        self.syncPublishedSnapshots(preferredBookKey: key)
-                    }
-                }
-
-                guard let self else { return }
-                let finalSplit = PureReadAIStreamingFormatter.splitReasoning(rawAccumulated)
-                let cleanRecap = finalSplit.content.trimmingCharacters(in: .whitespacesAndNewlines)
-                let storedRecap = finalSplit.reasoning.map { "<think>\($0)</think>\n\(cleanRecap)" } ?? cleanRecap
-
-                if isAllReadScope && !cleanRecap.isEmpty {
-                    var latest = await aiService.loadWiki(bookUrl: book.bookUrl)
-                    latest.overallRecap = storedRecap
-                    latest.overallRecapChapterIndex = chapterIndex
-                    latest.overallRecapUpdatedAt = Date()
-                    latest.updatedAt = Date()
-                    await aiService.saveWiki(latest)
-                    container?.aiWikiRevision &+= 1
-                }
-                if !cleanRecap.isEmpty {
-                    PureReadAICompanionCache.saveRecap(
-                        text: storedRecap,
-                        chapterIndex: chapterIndex,
-                        bookUrl: book.bookUrl,
-                        scope: scopeRawValue
-                    )
-                }
-
-                self.recapTasks.removeValue(forKey: key)
-                self.recapStatesByBookKey[key] = RecapStreamState(
-                    scope: scopeRawValue,
-                    text: cleanRecap,
-                    reasoning: finalSplit.reasoning,
-                    isStreaming: false,
-                    error: nil
-                )
-                self.syncPublishedSnapshots(preferredBookKey: key)
-
-                if let container, (!self.isCompanionSheetVisible || self.visibleBookKey != key), !cleanRecap.isEmpty {
-                    let preview = cleanRecap
-                        .replacingOccurrences(of: "\n", with: " ")
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    container.postAIBackgroundNotice(
-                        PureReadAIBackgroundNotice(
-                            bookUrl: book.bookUrl,
-                            title: "前情提要已生成",
-                            preview: String(preview.prefix(64)),
-                            openOnRecap: true
-                        )
-                    )
-                }
-            } catch is CancellationError {
-                guard let self else { return }
-                self.recapTasks.removeValue(forKey: key)
-                self.recapStatesByBookKey[key] = RecapStreamState()
-                self.syncPublishedSnapshots(preferredBookKey: key)
-            } catch {
-                guard let self else { return }
-                self.recapTasks.removeValue(forKey: key)
-                self.recapStatesByBookKey[key] = RecapStreamState(
-                    scope: scopeRawValue,
-                    text: "",
-                    reasoning: nil,
-                    isStreaming: false,
-                    error: error.localizedDescription
-                )
-                self.syncPublishedSnapshots(preferredBookKey: key)
-            }
-        }
-    }
-
-    private func syncPublishedSnapshots(preferredBookKey: String?) {
-        let focusKey = preferredBookKey ?? visibleBookKey ?? discussionTasks.keys.first ?? recapTasks.keys.first
-        if let focusKey, let disc = discussionStatesByBookKey[focusKey] {
-            streamingSessionID = disc.sessionID
-            streamingText = disc.text
-            streamingReasoning = disc.reasoning
-            streamingCitations = disc.citations
-            discussionError = disc.error
-        } else {
-            streamingSessionID = nil
-            streamingText = ""
-            streamingReasoning = nil
-            streamingCitations = []
-            discussionError = nil
-        }
-        isStreamingDiscussion = !discussionTasks.isEmpty
-
-        if let focusKey, let rec = recapStatesByBookKey[focusKey] {
-            recapStreamingText = rec.text
-            recapStreamingReasoning = rec.reasoning
-            recapError = rec.error
-        } else {
-            recapStreamingText = ""
-            recapStreamingReasoning = nil
-            recapError = nil
-        }
-        isStreamingRecap = !recapTasks.isEmpty
-    }
-
-    private static func deriveSessionTitle(from text: String) -> String {
-        let cleaned = text
-            .replacingOccurrences(of: "\n", with: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty else { return "新对话" }
-        if cleaned.count <= 18 {
-            return cleaned
-        }
-        return String(cleaned.prefix(18)) + "…"
-    }
-
-    private static func antiSpoilerChapterContext(
-        chapterBody: String,
-        excerpt: String?,
-        visibleEndUTF16Offset: Int?
-    ) -> String {
-        if let excerpt, !excerpt.isEmpty {
-            return PureReadAIService.clampContextForAntiSpoiler(
-                chapterBody: chapterBody,
-                selection: excerpt,
-                visibleEndUTF16Offset: visibleEndUTF16Offset
-            )
-        }
-        guard let offset = visibleEndUTF16Offset else { return chapterBody }
-        let ns = chapterBody as NSString
-        let clamped = max(0, min(offset, ns.length))
-        if clamped == 0 {
-            return PureReadAIService.clampContextForAntiSpoiler(
-                chapterBody: chapterBody,
-                selection: "",
-                visibleEndUTF16Offset: offset
-            )
-        }
-        if clamped < ns.length {
-            let seq = ns.rangeOfComposedCharacterSequence(at: clamped)
-            let safeEnd = seq.location < clamped ? seq.location : clamped
-            return ns.substring(to: safeEnd)
-        }
-        return chapterBody
-    }
-}
-
 /// PureRead 全局应用容器：组装全部自研底层栈并向 SwiftUI 视图树注入状态。
 @MainActor
 final class PureReadAppContainer: ObservableObject {
@@ -984,19 +206,21 @@ final class PureReadAppContainer: ObservableObject {
     let scheduler: PureReadAdaptiveSearchScheduler
     let ruleEngine: PureReadRuleEngine
     let sourceService: PureReadBookSourceService
+    let subscriptionService: PureReadSourceSubscriptionService
+    let sourceManager: PureReadSourceManager
     let localBookStore: PureReadLocalBookStore
     let chapterCacheStore: PureReadChapterCacheStore
     let downloadManager: PureReadDownloadManager
     let highlightStore: PureReadHighlightStore
     let ttsConfigStore: PureReadTTSConfigStore
     let aiService: PureReadAIService
-    let aiJobManager: PureReadAIJobManager
-    let aiCompanionRuntime = PureReadAICompanionRuntime()
-    let webSearchService: PureReadWebSearchService
+    /// 进度锚定的伴读引擎（续读回顾 / 问答 / 人物速查 / 章节预处理）。
+    let companionEngine: PureReadCompanionEngine
     let statsStore: PureReadReadingStatsStore
     let syncCoordinator: PureReadSyncCoordinator
     var audioController: PureReadAudioPlaybackController
     private var cancellables: Set<AnyCancellable> = []
+
 
     @Published var books: [PureReadBook] = []
     @Published var privateBooks: [PureReadBook] = []
@@ -1008,11 +232,7 @@ final class PureReadAppContainer: ObservableObject {
     @Published var replaceRules: [PureReadReplaceRule] = []
     @Published var ttsEngines: [PureReadTTSEngineConfig] = []
     @Published var downloadSnapshots: [String: PureReadDownloadTaskSnapshot] = [:]
-    @Published var aiJobSnapshots: [String: PureReadAIAnalysisJobSnapshot] = [:]
-    @Published var aiWikiRevision: Int = 0
-    @Published var aiBackgroundNotice: PureReadAIBackgroundNotice? = nil
     @Published var isReaderPresented: Bool = false
-    private var aiBackgroundNoticeDismissTask: Task<Void, Never>? = nil
     /// 默认先按非 Wi-Fi 初始化，等待 NWPathMonitor 实测回报，避免冷启动蜂窝流量偷跑。
     @Published var isOnWiFi: Bool = false
 
@@ -1048,6 +268,7 @@ final class PureReadAppContainer: ObservableObject {
     private var downloadBackgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     private var autoHealedBookUrls: Set<String> = []
     private var lastDownloadSnapshotPublishAt: [String: Date] = [:]
+    private var reloadAllGeneration: UInt64 = 0
     private let pathMonitor = NWPathMonitor()
     private let pathMonitorQueue = DispatchQueue(label: "top.wmgx.purereader.network-path")
 
@@ -1071,6 +292,7 @@ final class PureReadAppContainer: ObservableObject {
     }
 
     init() {
+        try? PureReadLocalUsage.shared.prune()
         PureReadCrashReporter.shared.start()
         self.appThemeMode = UserDefaults.standard.string(forKey: "pureread.themeMode") ?? "0"
         self.useOLEDPureBlack = UserDefaults.standard.bool(forKey: ReadingTheme.oledPureBlackKey)
@@ -1112,13 +334,19 @@ final class PureReadAppContainer: ObservableObject {
             ruleEngine: ruleEngine,
             scheduler: scheduler
         )
+        let subscriptionService = PureReadSourceSubscriptionService(transport: network.pipeline)
+        let sourceManager = PureReadSourceManager(
+            libraryStore: store,
+            sourceService: sourceService,
+            subscriptionService: subscriptionService,
+            telemetryStore: telemetry
+        )
         let chapterCache = PureReadChapterCacheStore.defaultStore(kvStore: store.kv)
         let downloads = PureReadDownloadManager(cacheStore: chapterCache)
         let highlights = PureReadHighlightStore(kvStore: store.kv)
         let ttsStore = PureReadTTSConfigStore(kvStore: store.kv)
         let ai = PureReadAIService(kvStore: store.kv)
-        let aiJobs = PureReadAIJobManager(aiService: ai)
-        let webSearch = PureReadWebSearchService()
+        let companion = PureReadCompanionEngine(service: ai)
         let stats = PureReadReadingStatsStore(kvStore: store.kv)
         let sync = PureReadSyncCoordinator(kvStore: store.kv)
         let audio = PureReadAudioPlaybackController()
@@ -1129,29 +357,93 @@ final class PureReadAppContainer: ObservableObject {
         self.scheduler = scheduler
         self.ruleEngine = ruleEngine
         self.sourceService = sourceService
+        self.subscriptionService = subscriptionService
+        self.sourceManager = sourceManager
         self.localBookStore = PureReadLocalBookStore()
         self.chapterCacheStore = chapterCache
         self.downloadManager = downloads
         self.highlightStore = highlights
         self.ttsConfigStore = ttsStore
         self.aiService = ai
-        self.aiJobManager = aiJobs
-        self.webSearchService = webSearch
+        self.companionEngine = companion
         self.statsStore = stats
         self.syncCoordinator = sync
         self.audioController = audio
 
-        audio.objectWillChange
-            .sink { [weak self] _ in
-                self?.objectWillChange.send()
-            }
-            .store(in: &cancellables)
-        AmbientNoisePlayer.shared.objectWillChange
-            .sink { [weak self] _ in
-                self?.objectWillChange.send()
+        self.sourceManager.onReloadContainer = { [weak self] in
+            await self?.reloadAll()
+        }
+        self.sourceManager.$healthReports
+            .sink { [weak self] reports in
+                self?.sourceHealthReports = reports
             }
             .store(in: &cancellables)
 
+        Self.purgeLegacyAIDataIfNeeded(aiService: ai)
+
+        // 仅向全局容器透传粗粒度朗读会话状态（起停/有无会话/报错/切章），切断逐句高亮与预取计数触发的 21 视图全局重绘风暴。
+        audio.$isPlaying
+            .removeDuplicates()
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
+            .store(in: &cancellables)
+        audio.$segments
+            .map(\.isEmpty)
+            .removeDuplicates()
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
+            .store(in: &cancellables)
+        audio.$lastError
+            .removeDuplicates()
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
+            .store(in: &cancellables)
+        audio.$currentChapterIndex
+            .removeDuplicates()
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
+            .store(in: &cancellables)
+        audio.$isSynthesizing
+            .removeDuplicates()
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
+            .store(in: &cancellables)
+        audio.$speechRate
+            .removeDuplicates()
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
+            .store(in: &cancellables)
+        audio.$stopAfterCurrentChapter
+            .removeDuplicates()
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
+            .store(in: &cancellables)
+        audio.$prefetchNextChapter
+            .removeDuplicates()
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
+            .store(in: &cancellables)
+        audio.$sleepMinutesRemaining
+            .removeDuplicates()
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
+            .store(in: &cancellables)
+        AmbientNoisePlayer.shared.$kind
+            .removeDuplicates()
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
+            .store(in: &cancellables)
+        self.installAudioCompanionHooks()
         self.audioController.onRecordListeningSession = { [weak self] bookUrl, bookTitle, startedAt, duration in
             let shouldRecord = UserDefaults.standard.object(forKey: "pureread.recordReadingDuration") as? Bool ?? true
             guard shouldRecord, let stats = self?.statsStore else { return }
@@ -1169,7 +461,8 @@ final class PureReadAppContainer: ObservableObject {
         pathMonitor.pathUpdateHandler = { [weak self] path in
             let wifi = path.usesInterfaceType(.wifi) || path.usesInterfaceType(.wiredEthernet)
             Task { @MainActor [weak self] in
-                self?.isOnWiFi = wifi
+                guard let self, self.isOnWiFi != wifi else { return }
+                self.isOnWiFi = wifi
             }
         }
         pathMonitor.start(queue: pathMonitorQueue)
@@ -1217,19 +510,10 @@ final class PureReadAppContainer: ObservableObject {
                     }
                 }
             }
-            await aiJobs.addSnapshotListener { [weak self] snapshot in
-                Task { @MainActor in
-                    self?.aiJobSnapshots[snapshot.bookUrl] = snapshot
-                }
-            }
-            await aiJobs.addWikiListener { [weak self] _ in
-                Task { @MainActor in
-                    self?.aiWikiRevision &+= 1
-                }
-            }
             await self.loadSourceHealthReports()
             await self.reloadAll()
         }
+
     }
 
     private func syncDownloadBackgroundTaskState() {
@@ -1251,17 +535,103 @@ final class PureReadAppContainer: ObservableObject {
     }
 
     func reloadAll() async {
-        async let loadedAllBooks = try? libraryStore.loadBooks(includePrivate: true)
-        async let loadedSources = try? libraryStore.loadSources(enabledOnly: false)
-        async let loadedRules = try? libraryStore.loadReplaceRules(enabledOnly: false)
-        async let loadedTTS = ttsConfigStore.loadEngines()
-        let all = (await loadedAllBooks) ?? []
-        self.books = all.filter { !$0.isPrivate }
-        self.privateBooks = all.filter(\.isPrivate)
+        reloadAllGeneration &+= 1
+        let gen = reloadAllGeneration
+        let library = libraryStore
+        let ttsStore = ttsConfigStore
+
+        // 脱离调用方 Task 的取消上下文执行只读重载：
+        // 防止 SwiftUI `.task` / `.refreshable` 取消传播到 SQLiteReaderPool 触发 CancellationError，
+        // 进而将内存中的书架、书源与自定义 TTS 配置误清空。
+        let snapshot: (
+            books: Result<[PureReadBook], Error>,
+            sources: Result<[PureReadBookSource], Error>,
+            rules: Result<[PureReadReplaceRule], Error>,
+            tts: Result<[PureReadTTSEngineConfig], Error>
+        ) = await Task.detached(priority: .userInitiated) {
+            async let loadedAllBooks: Result<[PureReadBook], Error> = {
+                do { return .success(try await library.loadBooks(includePrivate: true)) }
+                catch { return .failure(error) }
+            }()
+            async let loadedSources: Result<[PureReadBookSource], Error> = {
+                do { return .success(try await library.loadSources(enabledOnly: false)) }
+                catch { return .failure(error) }
+            }()
+            async let loadedRules: Result<[PureReadReplaceRule], Error> = {
+                do { return .success(try await library.loadReplaceRules(enabledOnly: false)) }
+                catch { return .failure(error) }
+            }()
+            async let loadedTTS: Result<[PureReadTTSEngineConfig], Error> = {
+                do { return .success(try await ttsStore.loadEnginesThrowing()) }
+                catch { return .failure(error) }
+            }()
+            return await (loadedAllBooks, loadedSources, loadedRules, loadedTTS)
+        }.value
+
+        guard gen == reloadAllGeneration else { return }
+
+        switch snapshot.books {
+        case .success(let all):
+            self.books = all.filter { !$0.isPrivate }
+            self.privateBooks = all.filter(\.isPrivate)
+        case .failure(let error):
+            PureReadDiagnostics.shared.record(
+                .error,
+                category: "storage",
+                message: "重载书架失败（已保留现有内存数据）：\(error.localizedDescription)",
+                alwaysRecord: true
+            )
+        }
+
         self.bookGroups = Self.loadStoredBookGroups()
-        self.sources = (await loadedSources) ?? []
-        self.replaceRules = (await loadedRules) ?? []
-        self.ttsEngines = await loadedTTS
+
+        switch snapshot.sources {
+        case .success(let loaded):
+            self.sources = loaded
+        case .failure(let error):
+            PureReadDiagnostics.shared.record(
+                .error,
+                category: "storage",
+                message: "重载书源失败（已保留现有内存数据）：\(error.localizedDescription)",
+                alwaysRecord: true
+            )
+        }
+
+        switch snapshot.rules {
+        case .success(let loaded):
+            self.replaceRules = loaded
+        case .failure(let error):
+            PureReadDiagnostics.shared.record(
+                .error,
+                category: "storage",
+                message: "重载净化规则失败（已保留现有内存数据）：\(error.localizedDescription)",
+                alwaysRecord: true
+            )
+        }
+
+        switch snapshot.tts {
+        case .success(let loaded):
+            self.ttsEngines = loaded
+            if audioController.hasActiveSession {
+                let engine = defaultTTSEngine
+                let key: String? = if let id = engine?.id { await ttsStore.loadAPIKey(forEngineId: id) } else { nil }
+                guard reloadAllGeneration == gen else { return }
+                audioController.updateSpeechEngine(engine, apiKey: key)
+            }
+        case .failure(let error):
+            PureReadDiagnostics.shared.record(
+                .error,
+                category: "storage",
+                message: "重载朗读配置失败（已保留现有内存数据）：\(error.localizedDescription)",
+                alwaysRecord: true
+            )
+        }
+
+        await sourceManager.refreshSnapshot(
+            sources: self.sources,
+            publicBooks: self.books,
+            privateBooks: self.privateBooks
+        )
     }
 
     private static let bookGroupsStorageKey = "pureread.bookGroupsJSON"
@@ -1359,6 +729,7 @@ final class PureReadAppContainer: ObservableObject {
         var prefetchCandidates: [(book: PureReadBook, chapters: [PureReadChapter], delta: Int)] = []
 
         for await outcome in stream {
+            if Task.isCancelled { break }
             doneCount += 1
             updateCheckProgress = (doneCount, eligible.count)
             let book = outcome.book
@@ -1398,7 +769,7 @@ final class PureReadAppContainer: ObservableObject {
         await reloadAll()
 
         // Wi-Fi 环境下可选静默预缓存最新 3 章（跳过已有活跃/暂停任务的书籍，绝不打断全本离线下载）
-        if autoPrefetchUpdatesOnWiFi && isOnWiFi && !prefetchCandidates.isEmpty {
+        if !Task.isCancelled && autoPrefetchUpdatesOnWiFi && isOnWiFi && !prefetchCandidates.isEmpty {
             for item in prefetchCandidates.prefix(6) {
                 if let active = downloadSnapshots[item.book.bookUrl],
                    active.state == .running || active.state == .paused {
@@ -1425,18 +796,11 @@ final class PureReadAppContainer: ObservableObject {
     private static let sourceHealthKey = "reports_v1"
 
     func loadSourceHealthReports() async {
-        guard let data = try? await libraryStore.kv.readValue(forKey: Self.sourceHealthKey, namespace: Self.sourceHealthNamespace),
-              let decoded = try? JSONDecoder().decode([String: PureReadSourceHealthReport].self, from: data) else {
-            return
-        }
-        sourceHealthReports = decoded
+        await sourceManager.loadPersistedHealthReports()
     }
 
     func saveSourceHealthReports(_ reports: [String: PureReadSourceHealthReport]) async {
-        sourceHealthReports = reports
-        if let data = try? JSONEncoder().encode(reports) {
-            try? await libraryStore.kv.writeValue(data, forKey: Self.sourceHealthKey, namespace: Self.sourceHealthNamespace)
-        }
+        await sourceManager.saveHealthReports(reports)
     }
 
     @discardableResult
@@ -1550,28 +914,42 @@ final class PureReadAppContainer: ObservableObject {
                     return
                 }
             } else if lowerPath.contains("booksource") {
-                if let remoteURL = URL(string: srcParam),
-                   let (data, _) = try? await URLSession.shared.data(from: remoteURL),
-                   let count = try? await importSourcesJSON(PureReadTextDecoder.decode(data: data)) {
-                    Toast.show("已通过链接导入 \(count) 条书源")
-                    return
-                }
+                sourceManager.pendingIncomingSourceURL = srcParam
+                return
             }
         }
         await importLocalFile(at: url)
     }
 
     func saveTTSEngine(_ engine: PureReadTTSEngineConfig, apiKey: String, setAsDefault: Bool) async {
-        try? await ttsConfigStore.saveEngine(engine, setAsDefault: setAsDefault)
-        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedKey.isEmpty {
-            try? await ttsConfigStore.saveAPIKey(trimmedKey, forEngineId: engine.id)
+        do {
+            try await ttsConfigStore.saveEngine(engine, setAsDefault: setAsDefault)
+            let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedKey.isEmpty {
+                try await ttsConfigStore.saveAPIKey(trimmedKey, forEngineId: engine.id)
+            }
+        } catch {
+            PureReadDiagnostics.shared.record(
+                .error,
+                category: "TTS",
+                message: "保存朗读服务失败：\(error.localizedDescription)",
+                alwaysRecord: true
+            )
         }
         await reloadAll()
     }
 
     func deleteTTSEngine(_ engine: PureReadTTSEngineConfig) async {
-        try? await ttsConfigStore.deleteEngine(id: engine.id)
+        do {
+            try await ttsConfigStore.deleteEngine(id: engine.id)
+        } catch {
+            PureReadDiagnostics.shared.record(
+                .error,
+                category: "TTS",
+                message: "删除朗读服务失败：\(error.localizedDescription)",
+                alwaysRecord: true
+            )
+        }
         await reloadAll()
     }
 
@@ -1583,39 +961,6 @@ final class PureReadAppContainer: ObservableObject {
             return await localBookStore.loadChapterContent(bookUrl: book.bookUrl, chapterIndex: chapterIndex)
         }
         return nil
-    }
-
-    func startBackgroundBookAnalysis(
-        book: PureReadBook,
-        chapters: [PureReadChapter],
-        targetIndices: [Int]
-    ) async {
-        let matchingSource = sources.first(where: { $0.bookSourceUrl == book.origin })
-        let cache = chapterCacheStore
-        let localStore = localBookStore
-        let service = sourceService
-        let chapterMap = Dictionary(chapters.map { ($0.index, $0) }, uniquingKeysWith: { first, _ in first })
-
-        _ = await aiJobManager.startOrResumeAnalysis(
-            bookUrl: book.bookUrl,
-            bookTitle: book.name,
-            chapterIndices: targetIndices
-        ) { idx in
-            guard let chapter = chapterMap[idx] else { return nil }
-            if let cached = await cache.readChapter(bookUrl: book.bookUrl, chapterIndex: idx) {
-                return (chapter.title, cached)
-            }
-            if book.isLocal, let local = await localStore.loadChapterContent(bookUrl: book.bookUrl, chapterIndex: idx) {
-                return (chapter.title, local)
-            }
-            if let source = matchingSource,
-               let fetched = try? await service.fetchChapterContent(chapter: chapter, book: book, source: source),
-               !fetched.isEmpty {
-                try? await cache.saveTemporaryCache(bookUrl: book.bookUrl, chapterIndex: idx, content: fetched)
-                return (chapter.title, fetched)
-            }
-            return nil
-        }
     }
 
     func clearFinishedDownloads() {
@@ -1631,13 +976,6 @@ final class PureReadAppContainer: ObservableObject {
         let exportedBooks = includeLocal ? allBooks : allBooks.filter { !$0.isLocal }
         let highlights = (try? await highlightStore.allHighlights()) ?? []
         let sessions = await statsStore.loadSessions()
-        var wikis: [PureReadBookWiki] = []
-        for b in exportedBooks {
-            let w = await aiService.loadWiki(bookUrl: b.bookUrl)
-            if !w.characters.isEmpty || !w.digests.isEmpty || !w.overallRecap.isEmpty {
-                wikis.append(w)
-            }
-        }
         var secrets: [Int64: String] = [:]
         if includeSecrets {
             for eng in ttsEngines {
@@ -1649,11 +987,13 @@ final class PureReadAppContainer: ObservableObject {
         return PureReadBackupPayload(
             books: exportedBooks,
             sources: sources,
+            sourceSubscriptions: sourceManager.subscriptions,
+            sourceSubscriptionMemberships: sourceManager.memberships,
+            sourceLocalStates: Array(sourceManager.localStates.values),
             replaceRules: replaceRules,
             ttsEngines: ttsEngines,
             highlights: highlights,
             readingSessions: sessions,
-            bookWikis: wikis,
             ttsSecrets: secrets
         )
     }
@@ -1664,7 +1004,14 @@ final class PureReadAppContainer: ObservableObject {
             try? await libraryStore.upsertBook(book)
         }
         if !payload.sources.isEmpty {
-            try? await libraryStore.upsertSources(payload.sources)
+            try? await libraryStore.importStandaloneSources(payload.sources)
+        }
+        if !payload.sourceSubscriptions.isEmpty || !payload.sourceLocalStates.isEmpty {
+            try? await libraryStore.restoreSubscriptionsAndLocalStates(
+                subscriptions: payload.sourceSubscriptions,
+                memberships: payload.sourceSubscriptionMemberships,
+                localStates: payload.sourceLocalStates
+            )
         }
         if !payload.replaceRules.isEmpty {
             try? await libraryStore.upsertReplaceRules(payload.replaceRules)
@@ -1681,12 +1028,6 @@ final class PureReadAppContainer: ObservableObject {
         if !payload.readingSessions.isEmpty {
             await statsStore.mergeImportedSessions(payload.readingSessions)
         }
-        for wiki in payload.bookWikis {
-            await aiService.saveWiki(wiki)
-        }
-        if !payload.bookWikis.isEmpty {
-            aiWikiRevision += 1
-        }
         if let s = payload.restoredSettings {
             let defaults = UserDefaults.standard
             if let v = s.fontSize { defaults.set(v, forKey: "pureread.fontSize") }
@@ -1700,14 +1041,11 @@ final class PureReadAppContainer: ObservableObject {
             if let v = s.pageMode { defaults.set(v, forKey: "pureread.pageMode") }
             if let v = s.volumeKeyEnabled { defaults.set(v, forKey: ReaderVolumeKeyController.enabledStorageKey) }
 
-            if s.aiBaseURL != nil || s.aiModel != nil || s.aiReasoningEffort != nil || s.aiFeatureOverrides != nil {
+            if s.aiBaseURL != nil || s.aiModel != nil || s.aiReasoningEffort != nil {
                 var aiCfg = await aiService.loadConfig()
                 if let url = s.aiBaseURL { aiCfg.baseURL = url }
                 if let model = s.aiModel { aiCfg.model = model }
                 if let effort = s.aiReasoningEffort { aiCfg.reasoningEffort = effort }
-                if let overrides = s.aiFeatureOverrides {
-                    for (k, v) in overrides { aiCfg.featureOverrides[k] = v }
-                }
                 try? await aiService.saveConfig(aiCfg)
             }
         }
@@ -1716,12 +1054,11 @@ final class PureReadAppContainer: ObservableObject {
         var parts: [String] = []
         if !payload.books.isEmpty { parts.append("\(payload.books.count) 本书") }
         if !payload.sources.isEmpty { parts.append("\(payload.sources.count) 条书源") }
+        if !payload.sourceSubscriptions.isEmpty { parts.append("\(payload.sourceSubscriptions.count) 个书源订阅") }
         if !payload.replaceRules.isEmpty { parts.append("\(payload.replaceRules.count) 条净化规则") }
         if !payload.highlights.isEmpty { parts.append("\(payload.highlights.count) 条书签/划线") }
         if !payload.ttsEngines.isEmpty { parts.append("\(payload.ttsEngines.count) 个朗读服务") }
         if !payload.readingSessions.isEmpty { parts.append("\(payload.readingSessions.count) 条按日阅读记录") }
-        let charCount = payload.bookWikis.reduce(0) { $0 + $1.characters.count }
-        if charCount > 0 { parts.append("\(charCount) 个人物档案") }
         return parts.isEmpty ? "已恢复备份数据" : "已恢复 " + parts.joined(separator: "、")
     }
 
@@ -1738,30 +1075,74 @@ final class PureReadAppContainer: ObservableObject {
         do {
             await downloadManager.cancel(bookUrl: book.bookUrl)
             downloadSnapshots.removeValue(forKey: book.bookUrl)
+            let canonicalKey = PureReadAIService.canonicalBookKey(
+                bookName: book.name,
+                author: book.author,
+                fallbackBookUrl: book.bookUrl
+            )
+            let hasOtherSourceCopy = (books + privateBooks).contains { other in
+                other.bookUrl != book.bookUrl && PureReadAIService.canonicalBookKey(
+                    bookName: other.name,
+                    author: other.author,
+                    fallbackBookUrl: other.bookUrl
+                ) == canonicalKey
+            }
+
             await chapterCacheStore.removeDownloads(bookUrl: book.bookUrl)
             try await libraryStore.deleteBook(bookUrl: book.bookUrl)
             await localBookStore.deleteBookContent(bookUrl: book.bookUrl)
+
+            if !hasOtherSourceCopy {
+                await companionEngine.store.deleteBook(bookKey: canonicalKey)
+            }
             await reloadAll()
         } catch {
             statusBanner = "删除书籍失败：\(error.localizedDescription)"
         }
     }
 
-    func postAIBackgroundNotice(_ notice: PureReadAIBackgroundNotice) {
-        aiBackgroundNoticeDismissTask?.cancel()
-        aiBackgroundNotice = notice
-        let noticeID = notice.id
-        aiBackgroundNoticeDismissTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 10_000_000_000)
-            guard !Task.isCancelled, let self, self.aiBackgroundNotice?.id == noticeID else { return }
-            self.aiBackgroundNotice = nil
-        }
+    /// 清空单本书的 AI 伴读数据（书籍类型、章节笔记），保留阅读进度、书签、划线与下载正文。
+    func resetBookAIData(book: PureReadBook) async {
+        await companionEngine.store.deleteBook(bookKey: Self.companionBookKey(for: book))
     }
 
-    func dismissAIBackgroundNotice() {
-        aiBackgroundNoticeDismissTask?.cancel()
-        aiBackgroundNoticeDismissTask = nil
-        aiBackgroundNotice = nil
+    /// 清空全部书籍的 AI 伴读数据（不影响 AI 接口配置与用量账本）。
+    func resetAllBooksAIData() async throws {
+        await companionEngine.store.deleteAll()
+        await aiService.clearUsageRecords()
+        try PureReadLocalUsage.shared.clear()
+    }
+
+    /// 伴读引擎使用的书籍主键：书名 + 作者（换源不丢数据）。
+    static func companionBookKey(for book: PureReadBook) -> String {
+        PureReadAIService.canonicalBookKey(bookName: book.name, author: book.author, fallbackBookUrl: book.bookUrl)
+    }
+
+    /// 一次性删除旧版 AI（知识图谱数据库、Wiki、多会话对话、释义缓存等）遗留数据，用 UserDefaults 标记保证只执行一次。
+    private static func purgeLegacyAIDataIfNeeded(aiService: PureReadAIService) {
+        let flagKey = "pureread.legacyAIDataPurged.v1"
+        let defaults = UserDefaults.standard
+        guard !defaults.bool(forKey: flagKey) else { return }
+        defaults.set(true, forKey: flagKey)
+        let fm = FileManager.default
+        if let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            let root = support.appendingPathComponent("PureRead", isDirectory: true)
+            // 旧版独立 AI 库：PureRead/AI/ 整个目录 + 更早的 PureRead/pureread-ai.sqlite3(-wal/-shm)
+            try? fm.removeItem(at: root.appendingPathComponent("AI", isDirectory: true))
+            let names = (try? fm.contentsOfDirectory(atPath: root.path)) ?? []
+            for name in names where name.hasPrefix("pureread-ai.sqlite3") {
+                try? fm.removeItem(at: root.appendingPathComponent(name))
+            }
+        }
+        // 旧版面板缓存（pureread.ai.chat.* / pureread.ai.recap.*）与后台分析断点
+        for key in defaults.dictionaryRepresentation().keys
+        where key.hasPrefix("pureread.ai.chat.") || key.hasPrefix("pureread.ai.recap")
+            || key.hasPrefix("pureread.aiBgPending") || key.hasPrefix("pureread.bgProcessing") {
+            defaults.removeObject(forKey: key)
+        }
+        Task.detached(priority: .utility) {
+            await aiService.purgeLegacyCompanionData()
+        }
     }
 
     func prepareForSourceSwitch(oldBookUrl: String) async {
@@ -1770,12 +1151,13 @@ final class PureReadAppContainer: ObservableObject {
         autoHealedBookUrls.remove(oldBookUrl)
     }
 
-    /// 换源成功后平滑迁移划线、书签、已读章记录、AI 人物图鉴与多会话/选句释义缓存，并清理旧源离线缓存目录避免孤儿残留。
+    /// 换源成功后平滑迁移划线、书签、已读章记录并清理旧源孤儿缓存（AI 伴读数据按书名+作者归档，无需迁移）。
     func migrateBookMetadataAfterSourceSwitch(
         from oldBookUrl: String,
         to newBookUrl: String,
         bookName: String? = nil,
-        author: String? = nil
+        author: String? = nil,
+        newChapters: [PureReadChapter] = []
     ) async {
         guard oldBookUrl != newBookUrl else { return }
         // 1. 迁移划线与批注
@@ -1799,38 +1181,7 @@ final class PureReadAppContainer: ObservableObject {
         for idx in oldRead {
             await chapterCacheStore.markChapterRead(bookUrl: newBookUrl, chapterIndex: idx)
         }
-        // 4. 迁移 AI 随读 Wiki（含人物、世界观设定、伏笔与前情提要）
-        var oldWiki = await aiService.loadWiki(bookUrl: oldBookUrl)
-        if !oldWiki.characters.isEmpty
-            || !oldWiki.digests.isEmpty
-            || !oldWiki.overallRecap.isEmpty
-            || !oldWiki.lore.isEmpty
-            || !oldWiki.foreshadowings.isEmpty {
-            oldWiki.bookUrl = newBookUrl
-            await aiService.saveWiki(oldWiki)
-            aiWikiRevision &+= 1
-        }
-        // 5. 迁移 AI 多会话对话历史与结构化选句释义缓存
-        var resolvedName = (bookName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        var resolvedAuthor = (author ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if resolvedName.isEmpty {
-            let inMemory = (books + privateBooks).first(where: { $0.bookUrl == newBookUrl || $0.bookUrl == oldBookUrl })
-            if let inMemory {
-                resolvedName = inMemory.name
-                resolvedAuthor = inMemory.author
-            } else if let allStored = try? await libraryStore.loadBooks(includePrivate: true),
-                      let matched = allStored.first(where: { $0.bookUrl == newBookUrl || $0.bookUrl == oldBookUrl }) {
-                resolvedName = matched.name
-                resolvedAuthor = matched.author
-            }
-        }
-        await aiService.migrateChatAndExplainCache(
-            fromBookUrl: oldBookUrl,
-            toBookUrl: newBookUrl,
-            bookName: resolvedName,
-            author: resolvedAuthor
-        )
-        // 6. 清理旧源下载目录，避免产生孤儿缓存
+        // 4. 清理旧源下载目录，避免产生孤儿缓存
         await chapterCacheStore.removeDownloads(bookUrl: oldBookUrl)
     }
 
@@ -1941,40 +1292,31 @@ final class PureReadAppContainer: ObservableObject {
         guard let data = trimmed.data(using: .utf8), !data.isEmpty else {
             throw PureReadRuleError.invalidJSON("输入内容为空")
         }
-        let decoder = JSONDecoder()
-        let decoded: [PureReadBookSource]
-        if trimmed.hasPrefix("[") {
-            decoded = try decoder.decode([PureReadBookSource].self, from: data)
-        } else {
-            decoded = [try decoder.decode(PureReadBookSource.self, from: data)]
+        let parsed = try PureReadSourceSubscriptionService.decodeSourcesLenient(from: data)
+        guard !parsed.sources.isEmpty else {
+            throw PureReadRuleError.invalidJSON("未解析出有效书源")
         }
-        try await libraryStore.upsertSources(decoded)
+        try await libraryStore.importStandaloneSources(parsed.sources)
         await reloadAll()
-        PureReadDiagnostics.shared.record(.info, category: "sources", message: "导入书源 \(decoded.count) 条")
-        return decoded.count
+        PureReadDiagnostics.shared.record(.info, category: "sources", message: "导入书源 \(parsed.sources.count) 条")
+        return parsed.sources.count
     }
 
     func toggleSourceEnabled(_ source: PureReadBookSource) async {
-        var updated = source
-        updated.enabled.toggle()
-        try? await libraryStore.upsertSources([updated])
-        await reloadAll()
+        try? await sourceManager.setSourceUserEnabled(
+            sourceURL: source.bookSourceUrl,
+            enabled: !source.enabled,
+            promoteToStandaloneIfMuted: false
+        )
     }
 
     func deleteSource(_ source: PureReadBookSource) async {
         await deleteSources(urls: [source.bookSourceUrl])
     }
 
-    /// 单事务批量删除书源，避免 200+ 条逐条删触发 N 次全库重载。
+    /// 单事务批量删除书源，并同步清理成员关系、本地状态与历史体检记录。
     func deleteSources(urls: [String]) async {
-        let unique = Array(Set(urls))
-        guard !unique.isEmpty else { return }
-        _ = try? await libraryStore.pool.write { conn in
-            for url in unique {
-                try conn.run("DELETE FROM pr_book_sources WHERE source_url = ?", bindings: [.text(url)])
-            }
-        }
-        await reloadAll()
+        await sourceManager.deleteSources(urls: urls)
     }
 
     func saveReplaceRule(_ rule: PureReadReplaceRule) async {
@@ -1989,7 +1331,7 @@ final class PureReadAppContainer: ObservableObject {
         await reloadAll()
     }
 
-    /// 离线下载（滑窗并发 + 净化规则 + 防跨章止步 URL + 自动建 FTS5 全文索引 + 切后台保活）。
+    /// 离线下载与临时缓存都保存书源正文，用户净化规则只在阅读时应用。
     func startBookDownload(
         book: PureReadBook,
         chapters: [PureReadChapter],
@@ -2004,9 +1346,8 @@ final class PureReadAppContainer: ObservableObject {
         let matchingSource = sources.first(where: { $0.bookSourceUrl == book.origin })
         let localStore = localBookStore
         let service = sourceService
-        let activeRules = replaceRules
         let ftsStore = libraryStore.fts
-        let concurrency = downloadConcurrency
+        let concurrency = PureReadPowerPolicy.adjustedConcurrency(base: downloadConcurrency, minimum: 1)
 
         // 构建每章的下一非卷章 URL，防止 nextContentUrl 跨入下一章
         var nextURLByIndex: [Int: String] = [:]
@@ -2045,7 +1386,6 @@ final class PureReadAppContainer: ObservableObject {
                 chapter: chapter,
                 book: book,
                 source: source,
-                replaceRules: activeRules,
                 nextChapterUrl: nextURLMap[chapter.index]
             )
         }
@@ -2097,7 +1437,7 @@ final class PureReadAppContainer: ObservableObject {
         guard !altTOCs.isEmpty else { return (0, snap.failedCount) }
 
         let service = sourceService
-        let activeRules = replaceRules
+        let ftsStore = libraryStore.fts
         let totalCount = max(1, book.totalChapters)
         let tocs = altTOCs
 
@@ -2112,22 +1452,29 @@ final class PureReadAppContainer: ObservableObject {
                 guard alt.chapters.indices.contains(matchedIdx) else { continue }
                 let altChapter = alt.chapters[matchedIdx]
                 let nextUrl = (matchedIdx + 1 < alt.chapters.count) ? alt.chapters[matchedIdx + 1].url : nil
-                if let body = try? await service.fetchChapterContent(
+                if let rawBody = try? await service.fetchChapterContent(
                     chapter: altChapter,
                     book: alt.book,
                     source: alt.source,
-                    replaceRules: activeRules,
                     nextChapterUrl: nextUrl
                 ) {
-                    let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if trimmed.count >= 20 {
-                        return trimmed
+                    let rawTrimmed = rawBody.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if rawTrimmed.count >= 20 {
+                        try? await ftsStore.indexChapterContent(
+                            bookUrl: book.bookUrl,
+                            chapterUrl: failedChapter.url,
+                            chapterIndex: failedChapter.index,
+                            title: failedChapter.title,
+                            content: rawTrimmed
+                        )
+                        return rawTrimmed
                     }
                 }
             }
             throw NSError(domain: "PureReadHeal", code: 404, userInfo: [NSLocalizedDescriptionKey: "备选书源均未能补抓本章"])
         }
         await downloadManager.waitUntilSettled(bookUrl: bookUrl)
+        try? await ftsStore.flushPendingIndexes()
         let after = await downloadManager.snapshot(for: bookUrl)
         return (after?.healedCount ?? 0, after?.failedCount ?? snap.failedCount)
     }

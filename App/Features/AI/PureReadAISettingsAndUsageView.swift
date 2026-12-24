@@ -1,7 +1,8 @@
 import PureReadAI
 import SwiftUI
+import UIKit
 
-/// AI 设置页（对齐原版结构：接口 + 按功能 5 子项独立模型/思考深度覆盖 + 阅读联动 + 用量统计与预算熔断）。
+/// AI 设置页：接口（地址 / 密钥 / 模型 / 快速模型 / 推理强度 / 温度 / 测试连接）+ 阅读联动 + 用量报表 + 伴读数据清理。
 struct PureReadAISettingsAndUsageView: View {
     @EnvironmentObject private var container: PureReadAppContainer
 
@@ -13,17 +14,22 @@ struct PureReadAISettingsAndUsageView: View {
     @State private var isTesting = false
     @State private var testStatus: String? = nil
     @State private var revealAPIKey = false
-    @State private var records: [PureReadAIUsageRecord] = []
+    @FocusState private var focusedField: String?
+    @State private var showResetAllAIDialog = false
+    @State private var isResettingAllAI = false
+    @State private var saveConfigTask: Task<Void, Never>? = nil
+    @State private var saveAPIKeyTask: Task<Void, Never>? = nil
+    @State private var didLoadInitialState = false
+    @State private var lastPersistedConfig: PureReadAIProviderConfig? = nil
+    @State private var lastPersistedAPIKey: String? = nil
+    @State private var hasPendingConfigSave = false
+    @State private var hasPendingAPIKeySave = false
 
     // 阅读联动偏好
-    @AppStorage("pureread.aiShowFloatingOrb") private var showFloatingOrb = true
+    @AppStorage("pureread.aiAutomaticNotes") private var automaticNotes = true
     @AppStorage("pureread.aiEntityLinksEnabled") private var aiEntityLinksEnabled = true
     @AppStorage("pureread.aiDailyTokenLimit") private var dailyLimit = 0
     @AppStorage("pureread.aiMonthlyTokenLimit") private var monthlyLimit = 0
-
-    private var totalTokens: Int {
-        PureReadAIService.summarize(records: records).totalTokens
-    }
 
     private var budgetLimitSummary: String {
         switch (dailyLimit > 0, monthlyLimit > 0) {
@@ -47,25 +53,83 @@ struct PureReadAISettingsAndUsageView: View {
     var body: some View {
         Form {
             interfaceSection
-            perFeatureSection
             readerIntegrationSection
             usageEntrySection
+            dataManagementSection
         }
+        .prFormBackground()
+        .readingDismissKeyboardOnScroll()
         .navigationTitle("AI")
         .navigationBarTitleDisplayMode(.inline)
+        .confirmationDialog(
+            "清空全部书籍 AI 伴读数据？",
+            isPresented: $showResetAllAIDialog,
+            titleVisibility: .visible
+        ) {
+            Button("清空", role: .destructive) {
+                Task { await runResetAllBooksAI() }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将删除所有书籍的问答历史、章节笔记、书籍类型、本地使用事件与 AI 用量账本。章节笔记和书籍类型会在阅读时按需重新生成。")
+        }
         .task {
-            config = await container.aiService.loadConfig()
-            apiKey = await container.aiService.loadAPIKey()
-            records = await container.aiService.loadUsageRecords()
-            if !apiKey.isEmpty && availableModels.isEmpty {
+            let loadedConfig = await container.aiService.loadConfig()
+            let loadedKey = await container.aiService.loadAPIKey()
+            lastPersistedConfig = loadedConfig
+            lastPersistedAPIKey = loadedKey
+            config = loadedConfig
+            apiKey = loadedKey
+            hasPendingConfigSave = false
+            hasPendingAPIKeySave = false
+            didLoadInitialState = true
+            if !loadedKey.isEmpty && availableModels.isEmpty {
                 await fetchModels(silent: true)
             }
         }
         .onChange(of: config) { newValue in
-            Task { try? await container.aiService.saveConfig(newValue) }
+            guard didLoadInitialState else { return }
+            testStatus = nil
+            saveConfigTask?.cancel()
+            hasPendingConfigSave = newValue != lastPersistedConfig
+            guard hasPendingConfigSave else { return }
+            saveConfigTask = Task {
+                try? await Task.sleep(nanoseconds: 350_000_000)
+                guard !Task.isCancelled else { return }
+                await persistConfig(newValue)
+            }
+        }
+        .onChange(of: config.baseURL) { newValue in
+            modelFetchError = nil
+            if newValue != lastPersistedConfig?.baseURL { availableModels = [] }
         }
         .onChange(of: apiKey) { newValue in
-            Task { try? await container.aiService.saveAPIKey(newValue) }
+            modelFetchError = nil
+            guard didLoadInitialState else { return }
+            testStatus = nil
+            saveAPIKeyTask?.cancel()
+            hasPendingAPIKeySave = newValue != lastPersistedAPIKey
+            guard hasPendingAPIKeySave else { return }
+            availableModels = []
+            saveAPIKeyTask = Task {
+                try? await Task.sleep(nanoseconds: 350_000_000)
+                guard !Task.isCancelled else { return }
+                await persistAPIKey(newValue)
+            }
+        }
+        .onDisappear {
+            saveConfigTask?.cancel()
+            saveAPIKeyTask?.cancel()
+            guard didLoadInitialState else { return }
+            let shouldSaveConfig = hasPendingConfigSave || config != lastPersistedConfig
+            let shouldSaveKey = hasPendingAPIKeySave || apiKey != lastPersistedAPIKey
+            guard shouldSaveConfig || shouldSaveKey else { return }
+            let latestConfig = config
+            let latestKey = apiKey
+            Task {
+                if shouldSaveConfig { await persistConfig(latestConfig) }
+                if shouldSaveKey { await persistAPIKey(latestKey) }
+            }
         }
     }
 
@@ -73,21 +137,13 @@ struct PureReadAISettingsAndUsageView: View {
 
     private var interfaceSection: some View {
         Section {
-            HStack(spacing: 8) {
-                Text("接口地址")
-                    .foregroundStyle(ReadingTheme.ink)
-                TextField(text: $config.baseURL, prompt: Text(verbatim: "https://api.openai.com/v1")) {
-                    Text("接口地址")
-                }
-                .multilineTextAlignment(.trailing)
-                .keyboardType(.URL)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
+            interfaceField("接口地址") {
+                TextField("https://api.openai.com/v1", text: $config.baseURL)
+                    .keyboardType(.URL)
+                    .accessibilityLabel("接口地址")
             }
 
-            HStack(spacing: 8) {
-                Text("API Key")
-                    .foregroundStyle(ReadingTheme.ink)
+            interfaceField("API Key") {
                 Group {
                     if revealAPIKey {
                         TextField("sk-...", text: $apiKey)
@@ -95,92 +151,79 @@ struct PureReadAISettingsAndUsageView: View {
                         SecureField("sk-...", text: $apiKey)
                     }
                 }
-                .multilineTextAlignment(.trailing)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
+                .accessibilityLabel("API Key")
                 Button {
                     revealAPIKey.toggle()
                 } label: {
                     Image(systemName: revealAPIKey ? "eye.slash" : "eye")
-                        .font(.subheadline)
                         .foregroundStyle(ReadingTheme.secondaryInk)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(revealAPIKey ? "隐藏 API Key" : "显示 API Key")
             }
 
-            HStack(spacing: 8) {
-                Text("默认模型")
-                    .foregroundStyle(ReadingTheme.ink)
-                TextField("输入或选择模型名称", text: $config.model)
-                    .multilineTextAlignment(.trailing)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .foregroundStyle(ReadingTheme.secondaryInk)
-                if isLoadingModels {
-                    ProgressView().controlSize(.small)
-                } else if !availableModels.isEmpty {
-                    Menu {
-                        ForEach(availableModels, id: \.self) { m in
-                            Button {
-                                config.model = m
-                            } label: {
-                                if m == config.model {
-                                    Label(m, systemImage: "checkmark")
-                                } else {
-                                    Text(m)
-                                }
-                            }
-                        }
-                    } label: {
-                        Image(systemName: "chevron.up.chevron.down")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(ReadingTheme.secondaryInk)
-                            .frame(width: 24, height: 24)
-                    }
-                    .accessibilityLabel("选择模型")
-                }
-            }
-
-            Picker("默认思考深度", selection: $config.reasoningEffort) {
-                ForEach(PureReadAIReasoningEffort.allCases) { effort in
-                    Text(effort.displayName).tag(effort.rawValue)
-                }
-            }
-
-            HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: PRSpacing.xxs) {
                 Button {
+                    focusedField = nil
                     Task { await fetchModels(silent: false) }
                 } label: {
-                    HStack(spacing: 6) {
+                    HStack(spacing: PRSpacing.xs) {
                         if isLoadingModels { ProgressView().controlSize(.small) }
                         Text(isLoadingModels ? "拉取中…" : "获取模型列表")
                     }
                 }
                 .disabled(isLoadingModels || apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                if let modelFetchError {
+                    Text(modelFetchError)
+                        .font(.caption)
+                        .foregroundStyle(ReadingTheme.statusDanger)
+                }
+            }
 
-                Spacer()
+            modelField("问答模型", selection: $config.model)
+            VStack(alignment: .leading, spacing: PRSpacing.xxs) {
+                modelField("笔记模型", selection: $config.notesModel, followsQuestionModel: true)
+                Text("用于后台整理章节，可选更快、更便宜的模型。")
+                    .font(.caption)
+                    .foregroundStyle(ReadingTheme.secondaryInk)
+            }
 
+            Picker("推理强度", selection: $config.reasoningEffort) {
+                ForEach(PureReadAIReasoningEffort.allCases) { effort in
+                    Text(effort.displayName).tag(effort.rawValue)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("温度")
+                        .foregroundStyle(ReadingTheme.ink)
+                    Spacer()
+                    Text(String(format: "%.1f", config.temperature))
+                        .font(.subheadline.monospacedDigit())
+                        .foregroundStyle(ReadingTheme.secondaryInk)
+                }
+                Slider(value: $config.temperature, in: 0...1.5, step: 0.1)
+            }
+
+            VStack(alignment: .leading, spacing: PRSpacing.xxs) {
                 Button {
+                    focusedField = nil
                     Task { await runConnectionTest() }
                 } label: {
-                    HStack(spacing: 6) {
+                    HStack(spacing: PRSpacing.xs) {
                         if isTesting { ProgressView().controlSize(.small) }
                         Text(isTesting ? "测试中…" : "测试连接")
                     }
                 }
                 .disabled(isTesting || !canTestConnection)
-            }
-
-            if let modelFetchError {
-                Text(modelFetchError)
-                    .font(.caption)
-                    .foregroundStyle(ReadingTheme.statusDanger)
-            }
-            if let testStatus {
-                Text(testStatus)
-                    .font(.caption)
-                    .foregroundStyle(testStatus.hasPrefix("连接正常") ? ReadingTheme.statusHealthy : ReadingTheme.statusDanger)
+                if let testStatus {
+                    Text(testStatus)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(testStatus.hasPrefix("连接正常") ? ReadingTheme.statusHealthy : ReadingTheme.statusDanger)
+                }
             }
         } header: {
             Text("接口").textCase(nil)
@@ -189,44 +232,56 @@ struct PureReadAISettingsAndUsageView: View {
         }
     }
 
-    // MARK: - 2. 按功能（5 项独立模型与思考深度覆盖）
-
-    private var perFeatureSection: some View {
-        let activeFeatures = PureReadAIFeatureKind.allCases.filter { $0 != .dialogue }
-        return Section {
-            ForEach(activeFeatures) { feature in
-                NavigationLink {
-                    PureReadAIFeatureOverrideView(
-                        feature: feature,
-                        config: $config,
-                        apiKey: apiKey,
-                        availableModels: $availableModels
-                    )
-                    .environmentObject(container)
-                } label: {
-                    HStack(spacing: 10) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(feature.title)
-                                .font(.body)
-                                .foregroundStyle(ReadingTheme.ink)
-                            Text(feature.subtitle)
-                                .font(.caption)
-                                .foregroundStyle(ReadingTheme.secondaryInk)
-                                .lineLimit(1)
-                        }
-                        Spacer(minLength: 8)
-                        Text(config.summaryLabel(for: feature))
-                            .font(.caption)
-                            .foregroundStyle(config.override(for: feature).isOverridden ? ReadingTheme.ink : ReadingTheme.secondaryInk)
-                            .lineLimit(1)
-                    }
-                    .padding(.vertical, 2)
-                }
+    private func interfaceField(_ title: String, @ViewBuilder content: () -> some View) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text(title)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(ReadingTheme.secondaryInk)
+                .accessibilityHidden(true)
+            HStack(spacing: PRSpacing.xs) {
+                content()
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                    .focused($focusedField, equals: title)
             }
-        } header: {
-            Text("按功能").textCase(nil)
-        } footer: {
-            Text("可为各项功能单独指定模型，留空则使用默认配置。")
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+        }
+    }
+
+    private func modelField(_ title: String, selection: Binding<String>, followsQuestionModel: Bool = false) -> some View {
+        interfaceField(title) {
+            TextField(followsQuestionModel ? "留空则跟随问答模型" : "输入或选择模型名称", text: selection)
+                .accessibilityLabel(title)
+            if isLoadingModels {
+                ProgressView().controlSize(.small)
+            } else if !availableModels.isEmpty {
+                Menu {
+                    if followsQuestionModel {
+                        Button("跟随问答模型") { selection.wrappedValue = "" }
+                        Divider()
+                    }
+                    ForEach(availableModels, id: \.self) { model in
+                        Button {
+                            selection.wrappedValue = model
+                        } label: {
+                            if model == selection.wrappedValue {
+                                Label(model, systemImage: "checkmark")
+                            } else {
+                                Text(model)
+                            }
+                        }
+                    }
+                } label: {
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(ReadingTheme.secondaryInk)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .menuStyle(.borderlessButton)
+                .accessibilityLabel("选择" + title)
+            }
         }
     }
 
@@ -234,14 +289,14 @@ struct PureReadAISettingsAndUsageView: View {
 
     private var readerIntegrationSection: some View {
         Section {
-            Toggle("呼出菜单时显示 AI 悬浮球", isOn: $showFloatingOrb)
+            Toggle("自动整理已读章节", isOn: $automaticNotes)
                 .tint(ReadingTheme.toggleTint)
-            Toggle("正文中点击人名与设定词查看卡片", isOn: $aiEntityLinksEnabled)
+            Toggle("标记久别重逢的人物", isOn: $aiEntityLinksEnabled)
                 .tint(ReadingTheme.toggleTint)
         } header: {
             Text("阅读联动").textCase(nil)
         } footer: {
-            Text("阅读界面呼出菜单时显示快捷 AI 入口，正常阅读时自动隐退；开启词条联动后，已识别的人名与世界观设定词会在正文以柔和虚线下划线标注，轻点即可查看档案卡片。")
+            Text("切章后只整理上一章已读内容，使用笔记模型。关闭后仍可查书、提问。人物相隔至少 30 章再次出现时，点按虚线名字可查看前情。")
         }
     }
 
@@ -250,32 +305,16 @@ struct PureReadAISettingsAndUsageView: View {
     private var usageEntrySection: some View {
         Section {
             NavigationLink {
-                PureReadStatisticsView(initialMode: .aiLedger, showBudgetShortcut: false)
+                PureReadAIUsageAndBudgetView(showStatisticsShortcut: true)
                     .environmentObject(container)
             } label: {
-                HStack(spacing: 8) {
-                    Text("AI 算力趋势大盘")
+                PRValueRow {
+                    Text("本地使用统计与用量")
                         .foregroundStyle(ReadingTheme.ink)
-                    Spacer(minLength: 8)
-                    Text(totalTokens > 0 ? "\(formatTokens(totalTokens)) token" : "查看趋势")
-                        .font(.subheadline.monospacedDigit())
-                        .foregroundStyle(ReadingTheme.secondaryInk)
-                        .lineLimit(1)
-                }
-            }
-
-            NavigationLink {
-                PureReadAIUsageAndBudgetView(showStatisticsShortcut: false)
-                    .environmentObject(container)
-            } label: {
-                HStack(spacing: 8) {
-                    Text("用量上限与请求明细")
-                        .foregroundStyle(ReadingTheme.ink)
-                    Spacer(minLength: 8)
+                } value: {
                     Text(budgetLimitSummary)
-                        .font(.subheadline.monospacedDigit())
+                        .font(.subheadline)
                         .foregroundStyle(ReadingTheme.secondaryInk)
-                        .lineLimit(1)
                 }
             }
         } header: {
@@ -283,14 +322,74 @@ struct PureReadAISettingsAndUsageView: View {
         }
     }
 
+    // MARK: - 5. 数据与缓存管理
+
+    private var dataManagementSection: some View {
+        Section {
+            Button(role: .destructive) {
+                showResetAllAIDialog = true
+            } label: {
+                HStack(spacing: 8) {
+                    if isResettingAllAI {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "trash")
+                    }
+                    Text(isResettingAllAI ? "正在清空全部 AI 伴读数据…" : "清空全部书籍 AI 伴读数据")
+                    Spacer()
+                }
+            }
+            .disabled(isResettingAllAI)
+        } header: {
+            Text("伴读数据管理").textCase(nil)
+        } footer: {
+            Text("清除问答历史、章节笔记、书籍类型、本地使用事件与 AI 用量账本。")
+        }
+    }
+
     // MARK: - Actions
+
+    private func persistAPIKey(_ value: String) async {
+        do {
+            try await container.aiService.saveAPIKey(value)
+            lastPersistedAPIKey = value
+            hasPendingAPIKeySave = apiKey != value
+        } catch {
+            Toast.show("API Key保存失败，请重试", kind: .warning)
+        }
+    }
+
+    private func persistConfig(_ value: PureReadAIProviderConfig) async {
+        do {
+            try await container.aiService.saveConfig(value)
+            lastPersistedConfig = value
+            hasPendingConfigSave = config != value
+        } catch {
+            Toast.show("AI 配置保存失败，请重试", kind: .warning)
+        }
+    }
+
+    private func interfaceError(_ error: Error) -> String {
+        guard case let PureReadAIError.httpError(code, message) = error,
+              message.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("<") else {
+            return error.localizedDescription
+        }
+        switch code {
+        case 401, 402, 429: return error.localizedDescription
+        case 500...599: return "服务暂时不可用（HTTP \(code)），请稍后重试。"
+        default: return "接口返回了网页（HTTP \(code)），请检查接口地址和访问权限。"
+        }
+    }
 
     private func fetchModels(silent: Bool) async {
         isLoadingModels = true
         modelFetchError = nil
         defer { isLoadingModels = false }
+        let requestedURL = config.baseURL
+        let requestedKey = apiKey
         do {
-            let list = try await container.aiService.fetchAvailableModels(baseURL: config.baseURL, apiKey: apiKey)
+            let list = try await container.aiService.fetchAvailableModels(baseURL: requestedURL, apiKey: requestedKey)
+            guard requestedURL == config.baseURL, requestedKey == apiKey else { return }
             availableModels = list
             if config.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, let first = list.first {
                 config.model = first
@@ -299,8 +398,8 @@ struct PureReadAISettingsAndUsageView: View {
                 Toast.show(list.isEmpty ? "未返回可用对话模型" : "已获取 \(list.count) 个可用模型")
             }
         } catch {
-            if !silent {
-                modelFetchError = error.localizedDescription
+            if !silent, requestedURL == config.baseURL, requestedKey == apiKey {
+                modelFetchError = interfaceError(error)
             }
         }
     }
@@ -309,178 +408,36 @@ struct PureReadAISettingsAndUsageView: View {
         isTesting = true
         testStatus = nil
         defer { isTesting = false }
+        let testedConfig = config
+        let testedKey = apiKey
         do {
             let ms = try await container.aiService.testConnection(
                 baseURL: config.baseURL,
                 apiKey: apiKey,
                 model: config.model,
-                reasoningEffort: config.reasoningEffort
+                reasoningEffort: config.reasoningEffort, temperature: config.temperature
             )
-            records = await container.aiService.loadUsageRecords()
+            guard testedConfig == config, testedKey == apiKey else { return }
             testStatus = "连接正常 · \(config.model) · \(ms) ms"
             Toast.show("AI 接口连接正常（\(ms) ms）")
         } catch {
-            records = await container.aiService.loadUsageRecords()
-            testStatus = "连接失败：\(error.localizedDescription)"
-            Toast.show("连接失败", kind: .warning)
-        }
-    }
-}
-
-// MARK: - 按功能独立模型与思考深度配置子页
-
-struct PureReadAIFeatureOverrideView: View {
-    private static let followDefaultSentinel = "__follow_default__"
-
-    @EnvironmentObject private var container: PureReadAppContainer
-
-    let feature: PureReadAIFeatureKind
-    @Binding var config: PureReadAIProviderConfig
-    let apiKey: String
-    @Binding var availableModels: [String]
-
-    @State private var customModelText = ""
-    @State private var effortChoice = "__follow_default__"
-    @State private var isTesting = false
-    @State private var testMessage: String? = nil
-
-    private var currentOverride: PureReadAIFeatureOverride {
-        config.override(for: feature)
-    }
-
-    var body: some View {
-        Form {
-            Section {
-                HStack(spacing: 8) {
-                    Text("模型")
-                        .foregroundStyle(ReadingTheme.ink)
-                    TextField("跟随默认（\(config.model)）", text: $customModelText)
-                        .multilineTextAlignment(.trailing)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .foregroundStyle(ReadingTheme.secondaryInk)
-                        .onChange(of: customModelText) { val in
-                            var ov = currentOverride
-                            ov.model = val.trimmingCharacters(in: .whitespacesAndNewlines)
-                            saveOverride(ov)
-                        }
-                    if !availableModels.isEmpty {
-                        Menu {
-                            Button {
-                                customModelText = ""
-                            } label: {
-                                if customModelText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                    Label("跟随默认（\(config.model)）", systemImage: "checkmark")
-                                } else {
-                                    Text("跟随默认（\(config.model)）")
-                                }
-                            }
-                            Divider()
-                            ForEach(availableModels, id: \.self) { m in
-                                Button {
-                                    customModelText = m
-                                } label: {
-                                    if m == customModelText {
-                                        Label(m, systemImage: "checkmark")
-                                    } else {
-                                        Text(m)
-                                    }
-                                }
-                            }
-                        } label: {
-                            Image(systemName: "chevron.up.chevron.down")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(ReadingTheme.secondaryInk)
-                                .frame(width: 24, height: 24)
-                        }
-                        .accessibilityLabel("选择功能模型")
-                    }
-                }
-
-                Picker("思考深度", selection: $effortChoice) {
-                    Text("跟随默认（\((PureReadAIReasoningEffort(rawValue: config.reasoningEffort) ?? .unspecified).displayName)）")
-                        .tag(Self.followDefaultSentinel)
-                    ForEach(PureReadAIReasoningEffort.allCases) { eff in
-                        Text(eff.displayName).tag(eff.rawValue)
-                    }
-                }
-                .onChange(of: effortChoice) { val in
-                    var ov = currentOverride
-                    ov.reasoningEffort = val == Self.followDefaultSentinel ? nil : val
-                    saveOverride(ov)
-                }
-            } header: {
-                Text(feature.subtitle).textCase(nil)
-            } footer: {
-                Text("当前生效：\(config.resolvedModel(for: feature)) · 思考深度 \((PureReadAIReasoningEffort(rawValue: config.resolvedEffort(for: feature)) ?? .unspecified).displayName)")
-            }
-
-            if currentOverride.isOverridden {
-                Section {
-                    Button {
-                        Task { await testFeatureConnection() }
-                    } label: {
-                        HStack {
-                            if isTesting { ProgressView().controlSize(.small) }
-                            Text(isTesting ? "正在测试该功能配置…" : "测试连接")
-                        }
-                    }
-                    .disabled(isTesting || apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
-                    Button("恢复跟随默认", role: .destructive) {
-                        customModelText = ""
-                        effortChoice = Self.followDefaultSentinel
-                        saveOverride(PureReadAIFeatureOverride())
-                        Toast.show("已恢复跟随默认配置")
-                    }
-
-                    if let testMessage {
-                        Text(testMessage)
-                            .font(.caption)
-                            .foregroundStyle(testMessage.hasPrefix("连接正常") ? ReadingTheme.statusHealthy : ReadingTheme.statusDanger)
-                    }
-                }
-            }
-        }
-        .navigationTitle(feature.title)
-        .navigationBarTitleDisplayMode(.inline)
-        .onAppear {
-            let ov = currentOverride
-            customModelText = ov.model
-            effortChoice = ov.reasoningEffort ?? Self.followDefaultSentinel
+            guard testedConfig == config, testedKey == apiKey else { return }
+            testStatus = "连接失败：\(interfaceError(error))"
         }
     }
 
-    private func saveOverride(_ ov: PureReadAIFeatureOverride) {
-        if ov.isOverridden {
-            config.featureOverrides[feature.rawValue] = ov
-        } else {
-            config.featureOverrides.removeValue(forKey: feature.rawValue)
-        }
-    }
-
-    private func testFeatureConnection() async {
-        isTesting = true
-        testMessage = nil
-        defer { isTesting = false }
-        let model = config.resolvedModel(for: feature)
-        let effort = config.resolvedEffort(for: feature)
+    private func runResetAllBooksAI() async {
+        guard !isResettingAllAI else { return }
+        isResettingAllAI = true
+        defer { isResettingAllAI = false }
         do {
-            let ms = try await container.aiService.testConnection(
-                baseURL: config.baseURL,
-                apiKey: apiKey,
-                model: model,
-                reasoningEffort: effort
-            )
-            testMessage = "连接正常 · \(model) · \(ms) ms"
-            Toast.show("\(feature.title) 连接正常（\(ms) ms）")
+            try await container.resetAllBooksAIData()
+            Toast.show("已清空全部 AI 伴读数据")
         } catch {
-            testMessage = "连接失败：\(error.localizedDescription)"
+            Toast.show("清除本地使用数据失败", kind: .warning)
         }
     }
 }
-
-// MARK: - AI 用量与预算熔断子页
 
 struct PureReadAIUsageAndBudgetView: View {
     private enum PriceFocusField: Hashable {
@@ -499,6 +456,11 @@ struct PureReadAIUsageAndBudgetView: View {
     @EnvironmentObject private var container: PureReadAppContainer
 
     @State private var records: [PureReadAIUsageRecord] = []
+    @State private var usageDays = 7
+    @State private var localEvents: [PureReadUsageEntry] = []
+    @State private var usageLedger: [PureReadAIUsageRecord] = []
+    @State private var usageExport: UsageExport?
+    @State private var usageExportDirectory: URL?
     @State private var monthlyAnalytics: PureReadAIAnalyticsSnapshot? = nil
     @State private var analyticsReloadTick: Int = 0
     @State private var showRecentRequests = false
@@ -624,25 +586,113 @@ struct PureReadAIUsageAndBudgetView: View {
         return map.map { ($0.key, $0.value.0, $0.value.1) }.sorted { $0.tokens > $1.tokens }
     }
 
+    private var localUsageSection: some View {
+        let cutoff = usageCutoff(days: usageDays)
+        let rows = PureReadUsageFeature.summarize(
+            localEvents.filter { $0.timestamp >= cutoff },
+            ledger: usageLedger.filter { $0.timestamp >= cutoff }
+        )
+        return Section {
+            Picker("统计时段", selection: $usageDays) {
+                Text("近 7 天").tag(7)
+                Text("近 30 天").tag(30)
+            }
+            .pickerStyle(.segmented)
+            ForEach(rows, id: \.feature) { row in
+                VStack(alignment: .leading, spacing: PRSpacing.xxs) {
+                    PRValueRow {
+                        Text(row.feature.rawValue).font(.subheadline.weight(.medium))
+                    } value: {
+                        Text("\(row.count) 次").monospacedDigit()
+                    }
+                    let details = [
+                        row.averageMs.map { "平均 \(Int($0).formatted()) ms" },
+                        row.positiveRate.map { "好评率 \(rate($0))" },
+                        row.reaskRate.map { "重问 \(rate($0))" }
+                    ].compactMap { $0 }
+                    if !details.isEmpty {
+                        Text(details.joined(separator: " · ")).font(.caption)
+                    }
+                    if row.feature == .preprocess, let succeeded = row.succeeded, let failed = row.failed {
+                        Text("成功 \(succeeded) · 失败 \(failed)").font(.caption)
+                    }
+                    if let skipped = row.skipped, skipped > 0 {
+                        Text("听书略过 \(skipped) 个片段").font(.caption)
+                    }
+                }
+                .monospacedDigit()
+                .foregroundStyle(row.count == 0 ? ReadingTheme.secondaryInk : ReadingTheme.ink)
+            }
+            Button("导出数据", action: exportUsage)
+        } header: {
+            Text("本地使用统计").textCase(nil)
+        } footer: {
+            Text("重问率按回答完成后 30 秒内再次提问计算。人物卡耗时为停留时间。")
+        }
+    }
+
+    private func usageCutoff(days: Int) -> Date {
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: Date())
+        return calendar.date(byAdding: .day, value: 1 - days, to: today) ?? today
+    }
+
+    private func rate(_ value: Double) -> String {
+        value.formatted(.percent.precision(.fractionLength(0)))
+    }
+
+    private func exportUsage() {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        do {
+            let entries = try PureReadLocalUsage.shared.entries()
+            let cutoff = usageCutoff(days: 90)
+            let daily = PureReadUsageFeature.daily(entries, ledger: usageLedger.filter { $0.timestamp >= cutoff })
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            encoder.outputFormatting = [.sortedKeys]
+            let readme = """
+            PureRead 本地使用数据
+            events.jsonl 每行一条事件。event 为事件类型，timestamp 为 UTC 时间，bookHash 为书键的 SHA-256，
+            chapter 从 0 起算，milliseconds 为耗时，count 为段数，feature 为所属功能，answerID 关联回答、评价与重问。
+            result 在 rating 中表示是否有帮助，在 optimization 中表示是否开启。notesRequest 的 model 为实际请求模型。
+            summary.json 以本地日期为键。count 为使用次数，averageMs 和 p50Ms/p90Ms/p99Ms 为毫秒，
+            positiveRate 为点赞占已评价回答的比例，reaskRate 为 30 秒内再次提问的比例。
+            succeeded/failed 来自 AI 用量账本，skipped 为听书略过的片段数。比例取值为 0 到 1。
+            """
+            var raw = Data()
+            for entry in entries {
+                raw.append(try encoder.encode(entry))
+                raw.append(10)
+            }
+            let files = ["README.txt", "events.jsonl", "summary.json"].map { directory.appendingPathComponent($0) }
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try Data(readme.utf8).write(to: files[0])
+            try raw.write(to: files[1])
+            try encoder.encode(daily).write(to: files[2])
+            usageExportDirectory = directory
+            usageExport = UsageExport(files: files)
+        } catch {
+            try? FileManager.default.removeItem(at: directory)
+            Toast.show("导出使用数据失败", kind: .warning)
+        }
+    }
+
     var body: some View {
         Form {
             // 近 30 天用量主卡（与 AI 账本「月」视图同源 SQLite 聚合）
             Section {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack {
+                VStack(alignment: .leading, spacing: PRSpacing.sm) {
+                    PRValueRow {
                         Text("近 30 天用量")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.white.opacity(0.75))
-                        Spacer()
+                            .font(.subheadline.weight(.semibold))
+                    } value: {
                         if let cost = estimatedCostYuan {
                             Text("约 \(formatYuan(cost))")
-                                .font(.caption.weight(.semibold).monospacedDigit())
-                                .foregroundStyle(.white.opacity(0.9))
+                                .font(.subheadline)
                         }
                     }
-                    Text("\(formatTokens(periodTotalTokens)) token")
-                        .font(.system(size: 28, weight: .bold, design: .rounded).monospacedDigit())
-                        .foregroundStyle(.white)
+                    Text("\(formatTokens(periodTotalTokens)) Token")
+                        .font(.system(.title, design: .serif).weight(.semibold).monospacedDigit())
 
                     if dailyLimit > 0 {
                         budgetBar(label: "今日预算", used: todayTokens, limit: dailyLimit)
@@ -651,15 +701,13 @@ struct PureReadAIUsageAndBudgetView: View {
                         budgetBar(label: "本月预算", used: calendarMonthTokens, limit: monthlyLimit)
                     }
 
-                    HStack(spacing: 12) {
-                        Text("近 30 天请求 \(periodRequests) 次")
-                        Text("·")
-                        Text("输入 \(formatTokens(periodPromptTokens))")
-                        Text("·")
-                        Text("输出 \(formatTokens(periodCompletionTokens))")
+                    PRValueRow {
+                        Text("请求 \(periodRequests) 次")
+                    } value: {
+                        Text("输入 \(formatTokens(periodPromptTokens)) · 输出 \(formatTokens(periodCompletionTokens))")
                     }
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.white.opacity(0.72))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(ReadingTheme.secondaryInk)
 
                     if totalCachedTokens > 0 {
                         let cachedSummary: String = {
@@ -670,20 +718,16 @@ struct PureReadAIUsageAndBudgetView: View {
                                 return "缓存命中：近 30 天 \(formatTokens(periodCachedTokens)) · 累计 \(formatTokens(totalCachedTokens))"
                             }
                             if periodCachedTokens > 0 {
-                                return "近 30 天缓存命中 \(formatTokens(periodCachedTokens)) token"
+                                return "近 30 天缓存命中 \(formatTokens(periodCachedTokens)) Token"
                             }
-                            return "累计缓存命中 \(formatTokens(totalCachedTokens)) token"
+                            return "累计缓存命中 \(formatTokens(totalCachedTokens)) Token"
                         }()
-                        Label(cachedSummary, systemImage: "bolt.fill")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.white.opacity(0.78))
+                        Text(cachedSummary)
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(ReadingTheme.secondaryInk)
                     }
                 }
-                .padding(16)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(ReadingTheme.emphasisSurface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
-                .listRowBackground(Color.clear)
+                .padding(.vertical, PRSpacing.xs)
             }
 
             if showStatisticsShortcut {
@@ -697,10 +741,10 @@ struct PureReadAIUsageAndBudgetView: View {
                                 .foregroundStyle(ReadingTheme.accent)
                                 .frame(width: 24)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("查看完整 AI 算力趋势大盘")
+                                Text("查看 AI 账本")
                                     .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(ReadingTheme.ink)
-                                Text("周/月/年多周期图表、书籍消耗排行与账本导出")
+                                Text("用量趋势、书籍排行和账本导出")
                                     .font(.caption)
                                     .foregroundStyle(ReadingTheme.secondaryInk)
                             }
@@ -715,7 +759,7 @@ struct PureReadAIUsageAndBudgetView: View {
                 HStack {
                     Text("今日已用")
                     Spacer()
-                    Text("\(formatTokens(todayTokens)) token")
+                    Text("\(formatTokens(todayTokens)) Token")
                         .monospacedDigit()
                         .foregroundStyle(ReadingTheme.secondaryInk)
                 }
@@ -750,40 +794,31 @@ struct PureReadAIUsageAndBudgetView: View {
                         Text("100%").tag(100)
                     }
                 }
-                HStack {
-                    Text("参考单价（¥/百万）")
-                        .font(.subheadline)
-                    Spacer()
-                    TextField("输入", text: $inputPricePerM)
-                        .keyboardType(.decimalPad)
-                        .multilineTextAlignment(.trailing)
-                        .frame(width: 64)
-                        .focused($focusedPriceField, equals: .inputPrice)
-                    Text("/").foregroundStyle(.secondary)
-                    TextField("输出", text: $outputPricePerM)
-                        .keyboardType(.decimalPad)
-                        .multilineTextAlignment(.trailing)
-                        .frame(width: 64)
-                        .focused($focusedPriceField, equals: .outputPrice)
-                }
             } header: {
                 Text("用量限额").textCase(nil)
             } footer: {
-                Text("达到后台限额比例时自动暂停批量章节分析，保留剩余额度给手动提问。")
+                Text("达到后台限额比例时暂停后台章节预处理，保留剩余额度给手动提问。")
             }
+
+            Section {
+                priceField("输入单价", text: $inputPricePerM, focus: .inputPrice)
+                priceField("输出单价", text: $outputPricePerM, focus: .outputPrice)
+            } header: {
+                Text("参考单价（元 / 百万 Token）").textCase(nil)
+            }
+
+            localUsageSection
 
             if !byModelStats.isEmpty {
                 Section("按模型") {
                     ForEach(byModelStats, id: \.model) { row in
-                        HStack(spacing: 8) {
+                        PRValueRow {
                             Text(row.model)
                                 .font(.subheadline)
-                                .lineLimit(1)
-                            Spacer(minLength: 8)
-                            Text("\(row.count) 次 · \(formatTokens(row.tokens))")
-                                .font(.caption.monospacedDigit())
+                        } value: {
+                            Text("\(row.count) 次 · \(formatTokens(row.tokens)) Token")
+                                .font(.caption)
                                 .foregroundStyle(ReadingTheme.secondaryInk)
-                                .fixedSize(horizontal: true, vertical: false)
                         }
                     }
                 }
@@ -792,15 +827,13 @@ struct PureReadAIUsageAndBudgetView: View {
             if !byFeatureStats.isEmpty {
                 Section("按功能") {
                     ForEach(byFeatureStats, id: \.feature) { row in
-                        HStack(spacing: 8) {
+                        PRValueRow {
                             Text(row.feature)
                                 .font(.subheadline)
-                                .lineLimit(1)
-                            Spacer(minLength: 8)
-                            Text("\(row.count) 次 · \(formatTokens(row.tokens)) token")
-                                .font(.caption.monospacedDigit())
+                        } value: {
+                            Text("\(row.count) 次 · \(formatTokens(row.tokens)) Token")
+                                .font(.caption)
                                 .foregroundStyle(ReadingTheme.secondaryInk)
-                                .fixedSize(horizontal: true, vertical: false)
                         }
                     }
                 }
@@ -810,24 +843,24 @@ struct PureReadAIUsageAndBudgetView: View {
                 Section {
                     DisclosureGroup(isExpanded: $showRecentRequests) {
                         ForEach(Array(records.prefix(20))) { rec in
-                            HStack(alignment: .center, spacing: 8) {
-                                VStack(alignment: .leading, spacing: 3) {
+                            VStack(alignment: .leading, spacing: PRSpacing.xxs) {
+                                PRValueRow {
                                     Text(resolvedBookDisplayTitle(for: rec))
                                         .font(.subheadline.weight(.medium))
-                                        .foregroundStyle(ReadingTheme.ink)
-                                        .lineLimit(1)
-                                    Text("\(rec.taskKind) · \(rec.model) · \(rec.latencyMs) ms · \(shortTimestamp(rec.timestamp))")
-                                        .font(.caption2.monospacedDigit())
-                                        .foregroundStyle(ReadingTheme.secondaryInk)
-                                        .lineLimit(1)
+                                } value: {
+                                    Text(rec.succeeded ? "\(rec.totalTokens) Token" : "失败")
+                                        .font(.caption)
+                                        .foregroundStyle(rec.succeeded ? ReadingTheme.secondaryInk : ReadingTheme.statusDanger)
                                 }
-                                Spacer(minLength: 8)
-                                Text(rec.succeeded ? "\(rec.totalTokens) tok" : "失败")
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(rec.succeeded ? ReadingTheme.secondaryInk : ReadingTheme.statusDanger)
-                                    .fixedSize(horizontal: true, vertical: false)
+                                PRValueRow {
+                                    Text("\(rec.taskKind) · \(rec.model)")
+                                } value: {
+                                    Text("\(rec.latencyMs) ms · \(shortTimestamp(rec.timestamp))")
+                                }
+                                .font(.caption)
+                                .foregroundStyle(ReadingTheme.secondaryInk)
                             }
-                            .padding(.vertical, 2)
+                            .padding(.vertical, PRSpacing.xxs)
                         }
                         if records.count > 20 {
                             Text("仅展示最近 20 条，共 \(records.count) 条记录")
@@ -848,8 +881,9 @@ struct PureReadAIUsageAndBudgetView: View {
                 }
             }
         }
+        .prFormBackground()
         .readingDismissKeyboardOnScroll()
-        .navigationTitle("AI 用量与预算")
+        .navigationTitle(showStatisticsShortcut ? "本地使用统计与用量" : "用量与预算")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .keyboard) {
@@ -859,10 +893,26 @@ struct PureReadAIUsageAndBudgetView: View {
                 }
             }
         }
+        .sheet(item: $usageExport, onDismiss: {
+            if let directory = usageExportDirectory {
+                try? FileManager.default.removeItem(at: directory)
+                usageExportDirectory = nil
+            }
+        }) { export in
+            UsageShareSheet(files: export.files)
+        }
         .task {
             records = await container.aiService.loadUsageRecords()
+            usageLedger = await container.aiService.loadUsageRecords(limit: -1)
+            do {
+                localEvents = try PureReadLocalUsage.shared.entries()
+            } catch {
+                Toast.show("本地使用统计读取失败", kind: .warning)
+            }
         }
         .task(id: analyticsLoadKey) {
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard !Task.isCancelled else { return }
             let loaded = await container.aiService.loadAnalytics(
                 period: .month,
                 inputPricePerM: parsedInputPricePerM,
@@ -876,12 +926,25 @@ struct PureReadAIUsageAndBudgetView: View {
                 Task {
                     await container.aiService.clearUsageRecords()
                     records = []
+                    usageLedger = []
                     monthlyAnalytics = .empty(period: .month)
                     analyticsReloadTick &+= 1
                     Toast.show("已清除 AI 用量记录")
                 }
             }
             Button("取消", role: .cancel) {}
+        }
+    }
+
+    private func priceField(_ title: String, text: Binding<String>, focus: PriceFocusField) -> some View {
+        HStack(spacing: PRSpacing.sm) {
+            Text(title).layoutPriority(1)
+            TextField("未设置", text: text)
+                .keyboardType(.decimalPad)
+                .monospacedDigit()
+                .multilineTextAlignment(.trailing)
+                .focused($focusedPriceField, equals: focus)
+                .accessibilityLabel(title)
         }
     }
 
@@ -939,22 +1002,16 @@ struct PureReadAIUsageAndBudgetView: View {
         let ratio = min(1.0, Double(used) / Double(max(1, limit)))
         let barColor: Color = ratio >= 1.0
             ? ReadingTheme.statusDanger
-            : (ratio * 100 >= Double(bgStopPercent) ? ReadingTheme.statusWarning : .white)
-        return VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text(label).font(.caption2).foregroundStyle(.white.opacity(0.75))
-                Spacer()
+            : (ratio * 100 >= Double(bgStopPercent) ? ReadingTheme.statusWarning : ReadingTheme.accent)
+        return VStack(alignment: .leading, spacing: PRSpacing.xxs) {
+            PRValueRow {
+                Text(label)
+            } value: {
                 Text("\(formatTokens(used)) / \(formatTokens(limit))")
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.white.opacity(0.85))
             }
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(Color.white.opacity(0.18))
-                    Capsule().fill(barColor).frame(width: max(4, geo.size.width * ratio))
-                }
-            }
-            .frame(height: 5)
+            .font(.caption)
+            .foregroundStyle(ReadingTheme.secondaryInk)
+            ProgressView(value: ratio).tint(barColor)
         }
     }
 }
@@ -977,4 +1034,20 @@ private func formatTokens(_ n: Int) -> String {
     if n >= 1_000_000 { return String(format: "%.2fM", Double(n) / 1_000_000.0) }
     if n >= 1_000 { return String(format: "%.1fk", Double(n) / 1_000.0) }
     return "\(n)"
+}
+
+
+private struct UsageExport: Identifiable {
+    let id = UUID()
+    let files: [URL]
+}
+
+private struct UsageShareSheet: UIViewControllerRepresentable {
+    let files: [URL]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: files, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }

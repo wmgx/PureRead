@@ -220,6 +220,7 @@ final class PureReadCrashReporter: NSObject, @unchecked Sendable {
     }
 
     private let lock = NSLock()
+    private let markerWriteQueue = DispatchQueue(label: "top.wmgx.pureread.crash-marker", qos: .utility)
     private var started = false
     private var directoryURL: URL = PureReadPersistentDiagnosticSink.defaultDirectoryURL()
     private var crashFileURL: URL { directoryURL.appendingPathComponent("last_crash.log") }
@@ -275,7 +276,7 @@ final class PureReadCrashReporter: NSObject, @unchecked Sendable {
         breadcrumbString = "app.launch"
         lock.unlock()
         writeBreadcrumbToSignalBuffer("app.launch")
-        persistMarker(marker)
+        persistMarker(marker, synchronous: true)
         installLifecycleObservers()
 
         // 5. 注册独立信号栈 + POSIX 致命信号处理器 + ObjC 异常处理器 + MetricKit
@@ -306,7 +307,7 @@ final class PureReadCrashReporter: NSObject, @unchecked Sendable {
         lock.unlock()
 
         if persistMarkerImmediately, let updated {
-            persistMarker(updated)
+            persistMarker(updated, synchronous: false)
         }
     }
 
@@ -455,13 +456,21 @@ final class PureReadCrashReporter: NSObject, @unchecked Sendable {
         }
         lock.unlock()
         if let snapshot {
-            persistMarker(snapshot)
+            persistMarker(snapshot, synchronous: true)
         }
     }
 
-    private func persistMarker(_ marker: SessionMarker) {
-        if let data = try? JSONEncoder().encode(marker) {
-            try? data.write(to: markerFileURL, options: .atomic)
+    private func persistMarker(_ marker: SessionMarker, synchronous: Bool = false) {
+        let url = markerFileURL
+        let writeWork: @Sendable () -> Void = {
+            if let data = try? JSONEncoder().encode(marker) {
+                try? data.write(to: url, options: .atomic)
+            }
+        }
+        if synchronous {
+            markerWriteQueue.sync(execute: writeWork)
+        } else {
+            markerWriteQueue.async(execute: writeWork)
         }
     }
 

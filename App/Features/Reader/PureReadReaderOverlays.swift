@@ -252,7 +252,7 @@ struct PureReadChangeSourceSheet: View {
                 page: 1,
                 sources: sources,
                 maxConcurrency: concurrency,
-                perSourceTimeoutSeconds: 10
+                perSourceTimeoutSeconds: 25
             )
             var rawHits: [PureReadSearchResult] = []
             var seenKeys: Set<String> = []
@@ -378,7 +378,10 @@ struct PureReadChangeSourceSheet: View {
             if currentBook.bookUrl != draft.bookUrl {
                 await container.migrateBookMetadataAfterSourceSwitch(
                     from: currentBook.bookUrl,
-                    to: draft.bookUrl
+                    to: draft.bookUrl,
+                    bookName: draft.name,
+                    author: draft.author,
+                    newChapters: newChapters
                 )
                 try? await container.libraryStore.deleteBook(bookUrl: currentBook.bookUrl)
             }
@@ -408,7 +411,7 @@ struct PureReadChangeSourceSheet: View {
     }
 }
 
-// MARK: - 2. 阅读页内朗读悬浮胶囊（可上下拖动、贴边收起耳标、进度环播控、自由翻页回位条）
+// MARK: - 2. 阅读页听书浮窗（悬浮球、播控胶囊、贴边把手）
 
 /// 内侧圆角、贴边平直的耳标形状（靠右停靠圆左上/左下，靠左停靠圆右上/右下）。
 private struct PureReadEdgeDockTabShape: Shape {
@@ -429,138 +432,182 @@ private struct PureReadEdgeDockTabShape: Shape {
 struct PureReadReaderFloatingAudioCapsule: View {
     @ObservedObject var audio: PureReadAudioPlaybackController
     let book: PureReadBook
+    let isListening: Bool
     let isViewingDifferentPosition: Bool
     let surfaceColor: Color
     let inkColor: Color
-    let liftForBottomChrome: Bool
+    let bottomChromeHeight: CGFloat?
     var footerClearance: CGFloat = 34
+    var isVisible: Bool = true
+    let idleReturnToken: UUID?
     let onExpandFullScreen: () -> Void
     let onReturnToSpokenPosition: () -> Void
     let onSpeakFromCurrentPage: () -> Void
 
     @AppStorage("pureread.audioCapsule.isCollapsed") private var isCollapsed = false
-    @AppStorage("pureread.audioCapsule.dockTrailing") private var dockTrailing = true
-    @AppStorage("pureread.audioCapsule.verticalOffset") private var verticalOffset: Double = 0
+    @AppStorage("pureread.aiOrbTrailing") private var dockTrailing = true
+    @AppStorage("pureread.aiOrbYRatio") private var yRatio = 0.56
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var dragDelta: CGSize = .zero
     @State private var bufferSpinnerAngle: Double = 0
+    @Environment(\.scenePhase) private var scenePhase
 
     private var chapterProgress: Double {
         guard !audio.segments.isEmpty else { return 0 }
         return min(1.0, max(0.0, Double(audio.currentSegmentIndex + 1) / Double(audio.segments.count)))
     }
 
+    private var showsReturnBar: Bool {
+        isViewingDifferentPosition && bottomChromeHeight == nil
+    }
+
+    private var timerLabel: String? {
+        if audio.stopAfterCurrentChapter { return "本章末" }
+        return audio.sleepMinutesRemaining.map { "\($0)分" }
+    }
+
     var body: some View {
         GeometryReader { geo in
-            let bottomDriftBarHeight: CGFloat = (isViewingDifferentPosition && !liftForBottomChrome) ? 56 : 0
-            let footerBase: CGFloat = footerClearance + 14 + bottomDriftBarHeight
-            let maxUp = -max(60, geo.size.height - footerBase - 116)
-            // 仅当悬浮球停靠在底栏覆盖区内时才平滑上移避让，停靠在中上部时不位移
-            let chromeMinLift: CGFloat = liftForBottomChrome ? -max(0, 216 - footerBase) : 0
-            let savedY = CGFloat(verticalOffset)
-            let effectiveAnchorY = min(chromeMinLift, savedY)
-            let clampedVertical = min(chromeMinLift, max(maxUp, effectiveAnchorY + dragDelta.height))
-            let horizontalFollow: CGFloat = isCollapsed
-                ? (dockTrailing ? min(0, max(-32, dragDelta.width)) : max(0, min(32, dragDelta.width)))
-                : dragDelta.width
+            let size = geo.size
+            let isTab = isListening && isCollapsed
+            // 球、播控和贴边把手共用同一侧和中心高度。临时避让菜单不改写停靠点。
+            let bottom = max(footerClearance + 14 + (showsReturnBar ? 56 : 0), (bottomChromeHeight ?? 0) + 12)
+            let maxY = max(28, size.height - bottom - 28)
+            let minY = min(maxY, 96)
+            let baseY = min(maxY, max(minY, size.height * yRatio))
+            let liveY = min(maxY, max(minY, baseY + dragDelta.height))
+            let inward = dragDelta.width * (dockTrailing ? -1 : 1)
+            let buttonsWidth: CGFloat = (showsReturnBar ? 3 : 4) * 44
+            let expandedWidth = buttonsWidth + PRSpacing.xs + 2 * PRSpacing.xxs + (timerLabel == nil ? 0 : 60)
+            let controlWidth = isListening ? expandedWidth : 44
+            let followX = min(isTab ? 32 : max(0, size.width - controlWidth - 2 * PRSpacing.sm), max(0, inward))
+            let switchSideDistance = isListening ? size.width * 0.36 : size.width / 2 - 34
 
             ZStack(alignment: .bottom) {
-                // 边听边自由翻页（支持同章翻页或跨章浏览）时，底部中央浮出「原进度 | × | 从本页听」回位胶囊
-                if isViewingDifferentPosition && !liftForBottomChrome {
-                    HStack(spacing: 0) {
-                        Button(action: onReturnToSpokenPosition) {
-                            Label("原进度", systemImage: "arrow.uturn.backward")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(inkColor)
-                                .padding(.horizontal, 13)
-                                .padding(.vertical, 9)
-                        }
-                        .buttonStyle(.plain)
+                if showsReturnBar {
+                    returnBar
+                        .id(isCollapsed)
+                        .padding(.bottom, footerClearance)
+                        .transition(PRMotion.chromeTransition(.bottom, safeAreaInset: geo.safeAreaInsets.bottom, reduceMotion: reduceMotion))
+                }
 
-                        Rectangle().fill(inkColor.opacity(0.14)).frame(width: 0.5, height: 18)
-
+                ZStack(alignment: dockTrailing ? .trailing : .leading) {
+                    if isTab {
+                        collapsedEdgeTab
+                    } else if isListening {
+                        expandedCapsule
+                            .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.8, anchor: dockTrailing ? .trailing : .leading)))
+                    } else {
                         Button {
-                            audio.stop()
+                            isCollapsed = false
+                            onSpeakFromCurrentPage()
                         } label: {
-                            Image(systemName: "xmark")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(inkColor.opacity(0.65))
-                                .frame(width: 34, height: 34)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("停止朗读")
-
-                        Rectangle().fill(inkColor.opacity(0.14)).frame(width: 0.5, height: 18)
-
-                        Button(action: onSpeakFromCurrentPage) {
-                            Label("从本页听", systemImage: "headphones")
-                                .font(.caption.weight(.semibold))
+                            Image(systemName: "headphones")
+                                .font(.system(size: 18, weight: .medium))
                                 .foregroundStyle(inkColor)
-                                .padding(.horizontal, 13)
-                                .padding(.vertical, 9)
+                                .frame(width: 44, height: 44)
+                                .contentShape(Circle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("听书")
+                        .accessibilityIdentifier("reader.audioButton")
                     }
-                    .background(surfaceColor.opacity(0.96), in: Capsule())
-                    .overlay {
-                        Capsule().strokeBorder(inkColor.opacity(0.12), lineWidth: 0.5)
-                    }
-                    .shadow(color: .black.opacity(0.18), radius: 10, y: 2)
-                    .padding(.bottom, footerClearance)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
-
-                // 贴边悬浮胶囊（固定外层坐标系采样位移，彻底杜绝跟手偏移自激抖动）
-                HStack {
-                    if dockTrailing { Spacer() }
-
-                    Group {
-                        if isCollapsed {
-                            collapsedEdgeTab
-                        } else {
-                            expandedCapsule
-                        }
+                .background {
+                    if !isTab {
+                        Capsule()
+                            .fill(surfaceColor)
+                            .overlay(Capsule().strokeBorder(inkColor.opacity(0.12), lineWidth: 0.5))
+                            .shadow(color: .black.opacity(0.10), radius: 8, y: 2)
                     }
-                    .highPriorityGesture(
-                        DragGesture(minimumDistance: 6, coordinateSpace: .named("readerAudioCapsuleSpace"))
-                            .onChanged { value in
-                                dragDelta = value.translation
-                            }
-                            .onEnded { value in
-                                let clampedY = min(0, max(maxUp, effectiveAnchorY + value.translation.height))
-                                withAnimation(.spring(response: 0.30, dampingFraction: 0.85)) {
-                                    verticalOffset = Double(clampedY)
-                                    if isCollapsed {
-                                        if (dockTrailing && value.translation.width < -24) || (!dockTrailing && value.translation.width > 24) {
-                                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                            isCollapsed = false
-                                        }
-                                    } else {
-                                        if (dockTrailing && value.translation.width > 28) || (!dockTrailing && value.translation.width < -28) {
-                                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                            isCollapsed = true
-                                        } else if abs(value.translation.width) > geo.size.width * 0.36 {
-                                            dockTrailing = value.translation.width > 0
-                                        }
-                                    }
-                                    dragDelta = .zero
+                }
+                .highPriorityGesture(
+                    DragGesture(minimumDistance: 6, coordinateSpace: .named("readerAudioCapsuleSpace"))
+                        .onChanged { dragDelta = $0.translation }
+                        .onEnded { value in
+                            let dx = value.translation.width * (dockTrailing ? -1 : 1)
+                            withAnimation(reduceMotion ? nil : PRMotion.snappy) {
+                                if abs(value.translation.height) > 4 {
+                                    let finalY = min(maxY, max(minY, baseY + value.translation.height))
+                                    yRatio = Double(finalY / max(1, size.height))
                                 }
+                                if isListening && ((isTab && dx > 24) || (!isTab && dx < -28)) {
+                                    PRHaptics.tap()
+                                    isCollapsed.toggle()
+                                } else if dx > switchSideDistance {
+                                    dockTrailing.toggle()
+                                }
+                                dragDelta = .zero
                             }
-                    )
-
-                    if !dockTrailing { Spacer() }
-                }
-                .padding(.horizontal, isCollapsed ? 0 : 12)
-                .padding(.bottom, footerBase)
-                .offset(x: horizontalFollow, y: clampedVertical)
-                .animation(.spring(response: 0.30, dampingFraction: 0.85), value: liftForBottomChrome)
-                .animation(.spring(response: 0.30, dampingFraction: 0.85), value: isViewingDifferentPosition)
-                .onChange(of: geo.size.height) { _ in
-                    verticalOffset = Double(min(0, max(maxUp, CGFloat(verticalOffset))))
-                }
+                        }
+                )
+                .padding(.horizontal, isTab ? 0 : PRSpacing.sm)
+                .frame(maxWidth: .infinity, alignment: dockTrailing ? .trailing : .leading)
+                .position(x: size.width / 2 + (dockTrailing ? -followX : followX), y: liveY)
+                .animation(reduceMotion ? nil : PRMotion.standard, value: isListening)
+                .animation(reduceMotion ? nil : PRMotion.standard, value: bottomChromeHeight)
+                .animation(reduceMotion ? nil : PRMotion.standard, value: showsReturnBar)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
             .coordinateSpace(name: "readerAudioCapsuleSpace")
         }
+    }
+
+    private var returnBar: some View {
+        let token = isVisible && scenePhase == .active && audio.isPlaying && dragDelta == .zero
+            ? idleReturnToken : nil
+        return HStack(spacing: 8) {
+            HStack(spacing: 0) {
+                Button(action: onReturnToSpokenPosition) {
+                    Label("原进度", systemImage: "arrow.uturn.backward")
+                        .padding(.horizontal, 14)
+                        .frame(height: 44)
+                        .contentShape(Rectangle())
+                }
+                Rectangle().fill(ReadingTheme.onAccent.opacity(0.28)).frame(width: 1, height: 16)
+                Button(action: onSpeakFromCurrentPage) {
+                    Label("从本页听", systemImage: "headphones")
+                        .padding(.horizontal, 14)
+                        .frame(height: 44)
+                        .contentShape(Rectangle())
+                }
+            }
+            .font(.subheadline.weight(.semibold))
+            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+            .lineLimit(1)
+            .minimumScaleFactor(0.8)
+            .foregroundStyle(ReadingTheme.onAccent)
+            .background(ReadingTheme.accentFill, in: Capsule())
+
+            stopButton
+                .background(surfaceColor, in: Circle())
+                .overlay(Circle().strokeBorder(inkColor.opacity(0.12), lineWidth: 0.5))
+        }
+        .buttonStyle(.plain)
+        .shadow(color: .black.opacity(0.10), radius: 8, y: 2)
+        .padding(.horizontal, 12)
+        // 仅浏览操作重置计时。换句不重置，胶囊消失时 SwiftUI 自动取消。
+        .task(id: token) {
+            guard token != nil else { return }
+            try? await Task.sleep(nanoseconds: 45_000_000_000)
+            guard !Task.isCancelled, audio.isPlaying else { return }
+            onReturnToSpokenPosition()
+        }
+    }
+
+    private var stopButton: some View {
+        Button {
+            PRHaptics.tap()
+            audio.stop()
+        } label: {
+            Image(systemName: "xmark")
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(inkColor.opacity(0.75))
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("停止朗读")
     }
 
     private var expandedCapsule: some View {
@@ -585,27 +632,31 @@ struct PureReadReaderFloatingAudioCapsule: View {
                 }
             }
             .buttonStyle(.plain)
-            .padding(.trailing, 10)
+            .padding(.trailing, PRSpacing.xs)
             .accessibilityLabel("展开沉浸听书")
 
             // 40×40 圆形播控 + 2pt 进度环（缓冲态为 24% 旋转弧）
             Button {
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                PRHaptics.tap()
                 audio.togglePlayPause()
             } label: {
                 ZStack {
                     Circle()
                         .stroke(inkColor.opacity(0.15), lineWidth: 2)
-                    if audio.isSynthesizing {
+                    if isVisible && audio.isSynthesizing {
                         Circle()
                             .trim(from: 0, to: 0.24)
                             .stroke(inkColor.opacity(0.82), style: StrokeStyle(lineWidth: 2, lineCap: .round))
                             .rotationEffect(.degrees(bufferSpinnerAngle))
                             .onAppear {
                                 bufferSpinnerAngle = 0
-                                withAnimation(.linear(duration: 1.0).repeatForever(autoreverses: false)) {
+                                guard !reduceMotion else { return }
+                                withAnimation(PRMotion.continuousRotation) {
                                     bufferSpinnerAngle = 360
                                 }
+                            }
+                            .onDisappear {
+                                bufferSpinnerAngle = 0
                             }
                     } else {
                         Circle()
@@ -619,74 +670,51 @@ struct PureReadReaderFloatingAudioCapsule: View {
                         .offset(x: audio.isPlaying ? 0 : 1)
                 }
                 .frame(width: 40, height: 40)
-                .frame(minHeight: 44)
+                .frame(width: 44, height: 44)
                 .contentShape(Circle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(audio.isPlaying ? "暂停朗读" : "继续朗读")
 
-            // 定时关闭倒计时区（无定时则保留 6pt 紧凑呼吸占位，均可点进沉浸听书）
-            Button(action: onExpandFullScreen) {
-                if audio.stopAfterCurrentChapter {
-                    Text("本章末")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(inkColor.opacity(0.68))
-                        .padding(.horizontal, 8)
-                        .frame(height: 44)
-                } else if let mins = audio.sleepMinutesRemaining {
-                    Text("\(mins)分")
-                        .font(.system(size: 13, weight: .medium).monospacedDigit())
-                        .foregroundStyle(inkColor.opacity(0.68))
-                        .padding(.horizontal, 8)
-                        .frame(height: 44)
-                } else {
-                    Color.clear
-                        .frame(width: 6, height: 44)
+            if let timerLabel {
+                Button(action: onExpandFullScreen) {
+                    Text(timerLabel)
+                        .font(.caption.weight(.medium).monospacedDigit())
+                        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                        .foregroundStyle(inkColor.opacity(0.75))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .frame(width: 60, height: 44)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
 
-            // 40×44 关闭按钮
-            Button {
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                audio.stop()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(inkColor.opacity(0.75))
-                    .frame(width: 40, height: 44)
-                    .contentShape(Rectangle())
+            if !showsReturnBar {
+                stopButton
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("停止朗读")
 
             if dockTrailing {
                 collapseButton
             }
         }
-        .padding(.leading, dockTrailing ? 6 : 4)
-        .padding(.trailing, dockTrailing ? 4 : 8)
+        .padding(.horizontal, PRSpacing.xxs)
         .frame(height: 56)
-        .background(surfaceColor, in: Capsule())
-        .overlay {
-            Capsule().strokeBorder(inkColor.opacity(0.10), lineWidth: 0.5)
-        }
-        .shadow(color: .black.opacity(0.18), radius: 10, y: 2)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("reader.floatingAudioCapsule")
     }
 
     private var collapseButton: some View {
         Button {
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+            PRHaptics.tap()
+            withAnimation(reduceMotion ? nil : PRMotion.snappy) {
                 isCollapsed = true
             }
         } label: {
             Image(systemName: dockTrailing ? "chevron.right" : "chevron.left")
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(inkColor.opacity(0.55))
-                .frame(width: 28, height: 44)
+                .frame(width: 44, height: 44)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -695,8 +723,8 @@ struct PureReadReaderFloatingAudioCapsule: View {
 
     private var collapsedEdgeTab: some View {
         Button {
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+            PRHaptics.tap()
+            withAnimation(reduceMotion ? nil : PRMotion.snappy) {
                 isCollapsed = false
             }
         } label: {
@@ -710,14 +738,16 @@ struct PureReadReaderFloatingAudioCapsule: View {
             }
             .frame(width: 26, height: 48)
             .background(
-                surfaceColor.opacity(0.95),
+                surfaceColor,
                 in: PureReadEdgeDockTabShape(dockTrailing: dockTrailing, radius: 14)
             )
             .overlay {
                 PureReadEdgeDockTabShape(dockTrailing: dockTrailing, radius: 14)
                     .stroke(inkColor.opacity(0.14), lineWidth: 0.5)
             }
-            .shadow(color: .black.opacity(0.18), radius: 8, y: 2)
+            .shadow(color: .black.opacity(0.10), radius: 6, y: 2)
+            .frame(width: 44, alignment: dockTrailing ? .trailing : .leading)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("展开听书浮窗")
@@ -915,6 +945,11 @@ struct PureReadQuickAmbientHalfSheet: View {
         .padding(18)
         .background(ReadingTheme.canvas.ignoresSafeArea())
         .readingScrollableHalfSheet(fraction: 0.48)
+        .onDisappear {
+            if !UnifiedSpeechAudioEngine.shared.isCoordinatedExternally, ambient.isPlaying {
+                ambient.stop()
+            }
+        }
     }
 }
 
@@ -1575,7 +1610,7 @@ struct PureReadReaderQuoteCardSheet: View {
                     ForEach(PureReadQuoteCardTemplate.allCases) { template in
                         let selected = selectedTemplate == template
                         Button {
-                            withAnimation(.easeInOut(duration: 0.18)) {
+                            withAnimation(PRMotion.snappy) {
                                 selectedTemplate = template
                             }
                         } label: {
@@ -1705,94 +1740,6 @@ struct PureReadReaderQuoteCardSheet: View {
     }
 }
 
-// MARK: - 5. 阅读器内 AI 悬浮球（呼出菜单时显示，44×44pt 可拖拽并吸附左右边缘，默认右停靠避开左侧听书胶囊）
-
-struct PureReadFloatingAIOrb: View {
-    let isRunningJob: Bool
-    let isDarkCanvas: Bool
-    let onTap: () -> Void
-
-    @AppStorage("pureread.aiOrbTrailing") private var dockTrailing: Bool = true
-    @AppStorage("pureread.aiOrbYRatio") private var yRatio: Double = 0.56
-
-    @State private var dragDelta: CGSize = .zero
-    @State private var isDragging: Bool = false
-    @State private var pulseScale: CGFloat = 1.0
-
-    var body: some View {
-        GeometryReader { geo in
-            let orbSize: CGFloat = 44
-            let edgeInset: CGFloat = 10
-            let minY = geo.size.height * 0.18
-            let maxY = geo.size.height * 0.66
-            let baseY = min(maxY, max(minY, geo.size.height * yRatio))
-            let baseX = dockTrailing
-                ? (geo.size.width - edgeInset - orbSize / 2)
-                : (edgeInset + orbSize / 2)
-            let liveX = min(geo.size.width - edgeInset - orbSize / 2, max(edgeInset + orbSize / 2, baseX + dragDelta.width))
-            let liveY = min(geo.size.height * 0.68, max(geo.size.height * 0.16, baseY + dragDelta.height))
-
-            ZStack {
-                if isRunningJob {
-                    Circle()
-                        .stroke(ReadingTheme.accent.opacity(0.45), lineWidth: 2)
-                        .frame(width: orbSize + 8, height: orbSize + 8)
-                        .scaleEffect(pulseScale)
-                        .opacity(2.0 - pulseScale)
-                        .onAppear {
-                            withAnimation(.easeOut(duration: 1.3).repeatForever(autoreverses: false)) {
-                                pulseScale = 1.45
-                            }
-                        }
-                }
-
-                Button(action: onTap) {
-                    ZStack {
-                        Circle()
-                            .fill(isDarkCanvas ? Color(white: 0.18).opacity(0.92) : Color.white.opacity(0.92))
-                            .overlay {
-                                Circle().strokeBorder(ReadingTheme.separator.opacity(0.85), lineWidth: 0.7)
-                            }
-                            .shadow(color: .black.opacity(isDarkCanvas ? 0.35 : 0.14), radius: 10, y: 4)
-                        if isRunningJob {
-                            ProgressView()
-                                .controlSize(.small)
-                        } else {
-                            Image(systemName: "sparkles")
-                                .font(.system(size: 18, weight: .medium))
-                                .foregroundStyle(ReadingTheme.ink)
-                        }
-                    }
-                    .frame(width: orbSize, height: orbSize)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("AI 伴读")
-                .accessibilityIdentifier("reader.aiButton")
-            }
-            .opacity(isDragging || isRunningJob ? 1.0 : 0.88)
-            .position(x: liveX, y: liveY)
-            .highPriorityGesture(
-                DragGesture(minimumDistance: 10, coordinateSpace: .named("readerAIOrbSpace"))
-                    .onChanged { val in
-                        isDragging = true
-                        dragDelta = val.translation
-                    }
-                    .onEnded { val in
-                        let finalX = baseX + val.translation.width
-                        let finalY = min(maxY, max(minY, baseY + val.translation.height))
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
-                            dockTrailing = finalX >= geo.size.width * 0.5
-                            yRatio = Double(finalY / max(1, geo.size.height))
-                            dragDelta = .zero
-                            isDragging = false
-                        }
-                    }
-            )
-            .coordinateSpace(name: "readerAIOrbSpace")
-        }
-    }
-}
-
 // MARK: - EPUB 内联插图全屏缩放灯箱（1x–4x 捏合/双击缩放 + 夜间柔光防刺眼开关）
 
 struct PureReadImageLightboxOverlay: View {
@@ -1852,7 +1799,7 @@ struct PureReadImageLightboxOverlay: View {
                             }
                             .onEnded { value in
                                 let next = min(4.0, max(1.0, scale * value))
-                                withAnimation(.spring(response: 0.25, dampingFraction: 0.86)) {
+                                withAnimation(PRMotion.snappy) {
                                     scale = next
                                     liveMagnification = 1.0
                                     if next <= 1.02 {
@@ -1877,14 +1824,14 @@ struct PureReadImageLightboxOverlay: View {
                                 let maxY = geo.size.height * (effectiveScale - 1) * 0.5
                                 let clampedX = min(maxX, max(-maxX, offset.width + value.translation.width))
                                 let clampedY = min(maxY, max(-maxY, offset.height + value.translation.height))
-                                withAnimation(.spring(response: 0.25, dampingFraction: 0.88)) {
+                                withAnimation(PRMotion.snappy) {
                                     offset = CGSize(width: clampedX, height: clampedY)
                                     liveDrag = .zero
                                 }
                             }
                     )
                     .onTapGesture(count: 2) {
-                        withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
+                        withAnimation(PRMotion.snappy) {
                             if scale > 1.2 {
                                 scale = 1.0
                                 offset = .zero
@@ -1920,7 +1867,7 @@ struct PureReadImageLightboxOverlay: View {
 
                     if effectiveScale > 1.05 {
                         Button {
-                            withAnimation(.spring(response: 0.25, dampingFraction: 0.86)) {
+                            withAnimation(PRMotion.snappy) {
                                 scale = 1.0
                                 offset = .zero
                             }
@@ -1936,7 +1883,7 @@ struct PureReadImageLightboxOverlay: View {
                     }
 
                     Button {
-                        withAnimation(.easeInOut(duration: 0.16)) {
+                        withAnimation(PRMotion.snappy) {
                             softenBrightness.toggle()
                         }
                     } label: {
@@ -1967,5 +1914,537 @@ struct PureReadImageLightboxOverlay: View {
             softenBrightness = defaultSoftenInDark
         }
         .transition(.opacity)
+    }
+}
+
+// MARK: - 半屏/全屏通用段评抽屉（完全书源无关）
+
+struct PureReadParagraphCommentSheetRequest: Identifiable, Hashable {
+    var id: String { "\(chapter.url)|\(badge.paragraphKey)" }
+    let badge: PureReadParagraphCommentBadge
+    let paragraphText: String
+    let chapter: PureReadChapter
+    let book: PureReadBook
+    let source: PureReadBookSource
+}
+
+struct PureReadParagraphCommentSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+    @EnvironmentObject private var container: PureReadAppContainer
+
+    let request: PureReadParagraphCommentSheetRequest
+
+    @State private var selectedSort: PureReadParagraphCommentSort = .hot
+    @State private var comments: [PureReadParagraphComment] = []
+    @State private var totalCount: Int = 0
+    @State private var displayQuote: String = ""
+    @State private var expandQuote = false
+    @State private var hasMore = false
+    @State private var nextCursor: String? = nil
+    @State private var nextPage = 1
+    @State private var isLoading = true
+    @State private var isLoadingMore = false
+    @State private var errorMessage: String? = nil
+
+    private var supportedSorts: [PureReadParagraphCommentSort] {
+        let configured = request.source.ruleParaComments?.supportedSorts ?? [.hot, .latest]
+        return configured.isEmpty ? [.hot, .latest] : configured
+    }
+
+    private var accentColor: Color {
+        colorScheme == .dark
+            ? Color(red: 1.00, green: 0.56, blue: 0.34)
+            : Color(red: 0.90, green: 0.39, blue: 0.16)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            headerBar
+            Divider().opacity(0.45)
+            quoteHeaderCard
+            sortToolbar
+            Divider().opacity(0.35)
+            contentArea
+        }
+        .background(ReadingTheme.surface.ignoresSafeArea())
+        .task(id: selectedSort) {
+            await loadFirstPage(forceRefresh: false)
+        }
+        .onAppear {
+            totalCount = request.badge.count
+            displayQuote = request.paragraphText
+            if !supportedSorts.contains(selectedSort), let first = supportedSorts.first {
+                selectedSort = first
+            }
+        }
+    }
+
+    private var headerBar: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 6) {
+                Text("段评")
+                    .font(.headline)
+                    .foregroundStyle(ReadingTheme.ink)
+                if totalCount > 0 {
+                    Text("\(totalCount) 条")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(ReadingTheme.secondaryInk)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(ReadingTheme.flatCard, in: Capsule())
+                }
+            }
+            Spacer()
+            Button {
+                dismiss()
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.title3)
+                    .foregroundStyle(ReadingTheme.secondaryInk.opacity(0.72))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("关闭段评")
+        }
+        .padding(.horizontal, 18)
+        .padding(.top, 14)
+        .padding(.bottom, 10)
+    }
+
+    private var quoteHeaderCard: some View {
+        let quoteText = displayQuote.trimmingCharacters(in: .whitespacesAndNewlines)
+        return Group {
+            if !quoteText.isEmpty {
+                Button {
+                    withAnimation(PRMotion.snappy) {
+                        expandQuote.toggle()
+                    }
+                } label: {
+                    HStack(alignment: .top, spacing: 10) {
+                        RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                            .fill(accentColor.opacity(0.75))
+                            .frame(width: 3)
+                            .padding(.vertical, 2)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(quoteText)
+                                .font(.footnote)
+                                .foregroundStyle(ReadingTheme.ink.opacity(0.76))
+                                .lineSpacing(3)
+                                .lineLimit(expandQuote ? nil : 2)
+                                .multilineTextAlignment(.leading)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            if quoteText.count > 44 {
+                                Text(expandQuote ? "收起原文" : "展开原文")
+                                    .font(.caption2)
+                                    .foregroundStyle(ReadingTheme.secondaryInk.opacity(0.85))
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .padding(.horizontal, 16)
+                .padding(.top, 10)
+                .padding(.bottom, 6)
+            }
+        }
+    }
+
+    private var sortToolbar: some View {
+        HStack {
+            Text(selectedSort == .hot ? "热门想法" : "最新想法")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(ReadingTheme.ink)
+            Spacer()
+            if supportedSorts.count > 1 {
+                HStack(spacing: 2) {
+                    ForEach(supportedSorts, id: \.self) { sort in
+                        let active = selectedSort == sort
+                        Button {
+                            guard selectedSort != sort else { return }
+                            PRHaptics.tap()
+                            selectedSort = sort
+                        } label: {
+                            Text(sort.displayName)
+                                .font(.caption.weight(active ? .semibold : .regular))
+                                .foregroundStyle(active ? ReadingTheme.ink : ReadingTheme.secondaryInk)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(
+                                    active ? ReadingTheme.surface : Color.clear,
+                                    in: Capsule()
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(2)
+                .background(ReadingTheme.flatCard, in: Capsule())
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+    }
+
+    @ViewBuilder
+    private var contentArea: some View {
+        if isLoading && comments.isEmpty {
+            VStack(spacing: 12) {
+                Spacer(minLength: 48)
+                ProgressView()
+                    .tint(accentColor)
+                Text("正在加载段评…")
+                    .font(.subheadline)
+                    .foregroundStyle(ReadingTheme.secondaryInk)
+                Spacer()
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if let errorMessage, comments.isEmpty {
+            VStack(spacing: 12) {
+                Spacer(minLength: 48)
+                Image(systemName: "bubble.left.and.exclamationmark.bubble.right")
+                    .font(.system(size: 32))
+                    .foregroundStyle(ReadingTheme.secondaryInk.opacity(0.6))
+                Text(errorMessage)
+                    .font(.subheadline)
+                    .foregroundStyle(ReadingTheme.secondaryInk)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 28)
+                Button {
+                    Task { await loadFirstPage(forceRefresh: true) }
+                } label: {
+                    Text("重试")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 8)
+                        .background(accentColor, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                Spacer()
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if comments.isEmpty {
+            VStack(spacing: 10) {
+                Spacer(minLength: 48)
+                Image(systemName: "text.bubble")
+                    .font(.system(size: 30))
+                    .foregroundStyle(ReadingTheme.secondaryInk.opacity(0.55))
+                Text("这一段暂时还没有评论")
+                    .font(.subheadline)
+                    .foregroundStyle(ReadingTheme.secondaryInk)
+                Spacer()
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(comments) { item in
+                        commentRow(item)
+                        Divider()
+                            .opacity(0.28)
+                            .padding(.leading, 56)
+                    }
+                    footerLoadMoreView
+                }
+                .padding(.bottom, 20)
+            }
+        }
+    }
+
+    private func commentRow(_ item: PureReadParagraphComment) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            commentAvatar(name: item.authorName, urlString: item.authorAvatarURL)
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .center, spacing: 6) {
+                    Text(item.authorName)
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(ReadingTheme.ink.opacity(0.78))
+                        .lineLimit(1)
+
+                    ForEach(item.authorBadges.prefix(2), id: \.self) { tag in
+                        let isAuthor = tag == "作者"
+                        Text(tag)
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(isAuthor ? accentColor : ReadingTheme.secondaryInk)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(
+                                isAuthor ? accentColor.opacity(0.14) : ReadingTheme.flatCard,
+                                in: RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            )
+                    }
+
+                    Spacer(minLength: 4)
+
+                    HStack(spacing: 3) {
+                        Image(systemName: "hand.thumbsup")
+                            .font(.system(size: 11))
+                        if item.likeCount > 0 {
+                            Text(Self.formatCompactCount(item.likeCount))
+                                .font(.caption2.monospacedDigit())
+                        }
+                    }
+                    .foregroundStyle(ReadingTheme.secondaryInk.opacity(0.85))
+                }
+
+                if !item.content.isEmpty {
+                    Text(item.content)
+                        .font(.system(size: 15))
+                        .foregroundStyle(ReadingTheme.ink)
+                        .lineSpacing(4)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .contextMenu {
+                            Button {
+                                UIPasteboard.general.string = item.content
+                                Toast.show("已复制评论")
+                            } label: {
+                                Label("复制评论", systemImage: "doc.on.doc")
+                            }
+                        }
+                }
+
+                if !item.imageURLs.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(item.imageURLs.prefix(4), id: \.self) { urlStr in
+                                if let url = URL(string: urlStr) {
+                                    AsyncImage(url: url) { phase in
+                                        switch phase {
+                                        case .success(let image):
+                                            image
+                                                .resizable()
+                                                .scaledToFill()
+                                        default:
+                                            Rectangle().fill(ReadingTheme.flatCard)
+                                        }
+                                    }
+                                    .frame(width: 88, height: 88)
+                                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                }
+                            }
+                        }
+                    }
+                    .padding(.top, 2)
+                }
+
+                HStack(spacing: 10) {
+                    if let tsText = Self.formatTime(display: item.timeDisplay, timestamp: item.createdAt) {
+                        Text(tsText)
+                            .font(.caption2)
+                            .foregroundStyle(ReadingTheme.secondaryInk.opacity(0.8))
+                    }
+                    if item.replyCount > 0 {
+                        Text("\(item.replyCount) 条回复")
+                            .font(.caption2)
+                            .foregroundStyle(ReadingTheme.secondaryInk.opacity(0.85))
+                    }
+                    if item.hasAuthorLike {
+                        Text("作者赞过")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(accentColor)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(accentColor.opacity(0.11), in: Capsule())
+                    }
+                }
+                .padding(.top, 1)
+
+                if !item.topReplies.isEmpty {
+                    VStack(alignment: .leading, spacing: 5) {
+                        ForEach(item.topReplies.prefix(3)) { reply in
+                            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                                Text("\(reply.authorName)：")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundColor(ReadingTheme.ink.opacity(0.75))
+                                + Text(reply.content)
+                                    .font(.caption)
+                                    .foregroundColor(ReadingTheme.ink.opacity(0.88))
+                            }
+                            .lineSpacing(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                        }
+                        if item.replyCount > item.topReplies.count {
+                            Text("共 \(item.replyCount) 条回复")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(accentColor.opacity(0.88))
+                                .padding(.top, 1)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .padding(.top, 2)
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+    }
+
+    @ViewBuilder
+    private func commentAvatar(name: String, urlString: String?) -> some View {
+        let initial = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1))
+        let fallbackColor = Self.avatarColor(for: name)
+        let placeholder = ZStack {
+            Circle().fill(fallbackColor.opacity(0.18))
+            Text(initial.isEmpty ? "书" : initial)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(fallbackColor)
+        }
+        if let urlString, let url = URL(string: urlString) {
+            AsyncImage(url: url) { phase in
+                switch phase {
+                case .success(let image):
+                    image.resizable().scaledToFill()
+                default:
+                    placeholder
+                }
+            }
+            .frame(width: 30, height: 30)
+            .clipShape(Circle())
+        } else {
+            placeholder.frame(width: 30, height: 30)
+        }
+    }
+
+    @ViewBuilder
+    private var footerLoadMoreView: some View {
+        if hasMore {
+            HStack(spacing: 8) {
+                if isLoadingMore {
+                    ProgressView().scaleEffect(0.85)
+                    Text("正在加载更多…")
+                        .font(.caption)
+                        .foregroundStyle(ReadingTheme.secondaryInk)
+                } else {
+                    Button {
+                        Task { await loadNextPage() }
+                    } label: {
+                        Text("加载更多段评")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(accentColor)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 6)
+                            .background(ReadingTheme.flatCard, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 16)
+            .onAppear {
+                if !isLoadingMore {
+                    Task { await loadNextPage() }
+                }
+            }
+        } else {
+            Text("已显示全部段评 · 当前为只读浏览")
+                .font(.caption2)
+                .foregroundStyle(ReadingTheme.secondaryInk.opacity(0.75))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 16)
+        }
+    }
+
+    private func loadFirstPage(forceRefresh: Bool) async {
+        isLoading = true
+        errorMessage = nil
+        hasMore = false
+        nextCursor = nil
+        nextPage = 1
+        do {
+            let page = try await container.sourceService.fetchParagraphComments(
+                chapter: request.chapter,
+                book: request.book,
+                source: request.source,
+                paragraphKey: request.badge.paragraphKey,
+                sort: selectedSort,
+                cursor: nil,
+                page: 1,
+                forceRefresh: forceRefresh
+            )
+            comments = page.comments
+            if page.totalCount > 0 { totalCount = page.totalCount }
+            if let q = page.paragraphQuote?.trimmingCharacters(in: .whitespacesAndNewlines), !q.isEmpty {
+                displayQuote = q
+            }
+            hasMore = page.hasMore
+            nextCursor = page.nextCursor
+            nextPage = 2
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+        isLoading = false
+    }
+
+    private func loadNextPage() async {
+        guard hasMore, !isLoadingMore else { return }
+        isLoadingMore = true
+        defer { isLoadingMore = false }
+        do {
+            let page = try await container.sourceService.fetchParagraphComments(
+                chapter: request.chapter,
+                book: request.book,
+                source: request.source,
+                paragraphKey: request.badge.paragraphKey,
+                sort: selectedSort,
+                cursor: nextCursor,
+                page: nextPage
+            )
+            let existingIDs = Set(comments.map(\.id))
+            let appended = page.comments.filter { !existingIDs.contains($0.id) }
+            comments.append(contentsOf: appended)
+            hasMore = page.hasMore && !appended.isEmpty
+            nextCursor = page.nextCursor
+            nextPage += 1
+        } catch {
+            Toast.show("加载更多失败：\(error.localizedDescription)")
+        }
+    }
+
+    private static func formatCompactCount(_ count: Int) -> String {
+        if count >= 10_000 {
+            let v = Double(count) / 10_000.0
+            return String(format: "%.1fw", v).replacingOccurrences(of: ".0w", with: "w")
+        }
+        if count >= 1_000 {
+            let v = Double(count) / 1_000.0
+            return String(format: "%.1fk", v).replacingOccurrences(of: ".0k", with: "k")
+        }
+        return "\(count)"
+    }
+
+    private static func formatTime(display: String?, timestamp: Int?) -> String? {
+        if let display, !display.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return display
+        }
+        guard let timestamp, timestamp > 0 else { return nil }
+        let date = Date(timeIntervalSince1970: TimeInterval(timestamp))
+        let delta = Int(Date().timeIntervalSince(date))
+        if delta < 60 { return "刚刚" }
+        if delta < 3600 { return "\(delta / 60)分钟前" }
+        if delta < 86_400 { return "\(delta / 3600)小时前" }
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "zh_CN")
+        let cal = Calendar.current
+        fmt.dateFormat = cal.isDate(date, equalTo: Date(), toGranularity: .year) ? "MM-dd" : "yyyy-MM-dd"
+        return fmt.string(from: date)
+    }
+
+    private static func avatarColor(for name: String) -> Color {
+        let palette: [Color] = [
+            Color(red: 0.88, green: 0.42, blue: 0.24),
+            Color(red: 0.24, green: 0.56, blue: 0.82),
+            Color(red: 0.30, green: 0.64, blue: 0.46),
+            Color(red: 0.62, green: 0.42, blue: 0.78),
+            Color(red: 0.76, green: 0.54, blue: 0.20),
+        ]
+        let hash = abs(name.hashValue)
+        return palette[hash % palette.count]
     }
 }

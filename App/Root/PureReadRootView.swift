@@ -46,6 +46,7 @@ private enum PureReadSidebarDestination: String, CaseIterable, Identifiable, Has
 struct PureReadRootView: View {
     @EnvironmentObject private var container: PureReadAppContainer
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.scenePhase) private var scenePhase
     @AppStorage("pureread.defaultLaunchTab") private var defaultLaunchTab: Int = 0
     @AppStorage("pureread.restoreLastReadingOnLaunch") private var restoreLastReadingOnLaunch: Bool = false
 
@@ -78,6 +79,7 @@ struct PureReadRootView: View {
         .toggleStyle(SwitchToggleStyle(tint: ReadingTheme.toggleTint))
         .id(container.useOLEDPureBlack)
         .onAppear {
+            PRHaptics.prepare()
             guard !didApplyLaunchTab else { return }
             didApplyLaunchTab = true
             switch defaultLaunchTab {
@@ -92,6 +94,29 @@ struct PureReadRootView: View {
                 sidebarSelection = .bookshelf
             }
             attemptRestoreLastReadingIfNeeded()
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase == .active {
+                PRHaptics.prepare()
+                Task {
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    await container.sourceManager.syncSubscriptions(isOnWiFi: container.isOnWiFi, forceAll: false)
+                }
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { container.sourceManager.pendingIncomingSourceURL != nil },
+            set: { if !$0 { container.sourceManager.pendingIncomingSourceURL = nil } }
+        )) {
+            if let incoming = container.sourceManager.pendingIncomingSourceURL {
+                PureReadSourceAddSheet(
+                    manager: container.sourceManager,
+                    initialURL: incoming
+                ) { _ in
+                    container.sourceManager.pendingIncomingSourceURL = nil
+                }
+                .environmentObject(container)
+            }
         }
         .onChange(of: container.books.count) { _ in
             attemptRestoreLastReadingIfNeeded()
@@ -115,7 +140,9 @@ struct PureReadRootView: View {
                 audio: container.audioController,
                 book: book,
                 chapterTitle: container.audioController.currentChapterTitle,
-                chapterBody: container.audioController.activeChapterBody
+                chapterBody: container.audioController.activeChapterBody,
+                onRequestPreviousChapter: container.audioController.onRequestPreviousChapter,
+                onRequestNextChapter: container.audioController.onRequestNextChapter
             )
             .environmentObject(container)
         }
@@ -135,9 +162,9 @@ struct PureReadRootView: View {
     private func returnToBookshelfFromRootEdgeBack() {
         lastBookshelfExitSwipeAt = .distantPast
         #if canImport(UIKit)
-        UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.6)
+        PRHaptics.tap(intensity: 0.6)
         #endif
-        withAnimation(.easeInOut(duration: 0.22)) {
+        withAnimation(PRMotion.standard) {
             selectedTab = .bookshelf
             sidebarSelection = .bookshelf
         }
@@ -153,7 +180,7 @@ struct PureReadRootView: View {
         } else {
             lastBookshelfExitSwipeAt = now
             #if canImport(UIKit)
-            UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.55)
+            PRHaptics.tap(intensity: 0.55)
             #endif
             Toast.show("再滑一次退出纯阅", kind: .information)
         }
@@ -203,6 +230,7 @@ struct PureReadRootView: View {
                     }
                 }
                 .listStyle(.sidebar)
+                .prFormBackground()
                 .navigationTitle("纯阅")
             } detail: {
                 switch sidebarSelection ?? .bookshelf {
@@ -230,93 +258,110 @@ struct PureReadRootView: View {
 
 /// 全局悬浮听书迷你栏：后台听书时浮现在 TabBar / 底部上方，随时暂停/续播或点击展开沉浸听书面板。
 struct PureReadGlobalMiniAudioBar: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @GestureState(resetTransaction: Transaction(animation: PRMotion.standard))
+    private var dragY: CGFloat? = nil
     @ObservedObject var audio: PureReadAudioPlaybackController
     let bottomInset: CGFloat
     let onExpand: () -> Void
 
     var body: some View {
-        if audio.hasActiveSession {
-            HStack(spacing: 12) {
-                PureReadBookCoverView(
-                    title: audio.currentBookTitle,
-                    author: audio.activeBook?.author ?? "",
-                    coverURL: audio.activeBook?.customCoverUrl ?? audio.activeBook?.coverUrl,
-                    cornerRadius: 6,
-                    showsTitleOverlay: false
-                )
-                .frame(width: 32, height: 42)
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(audio.currentBookTitle)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(ReadingTheme.ink)
-                        .lineLimit(1)
-                    Text(audio.currentSegmentText.isEmpty ? audio.currentChapterTitle : audio.currentSegmentText)
-                        .font(.caption)
-                        .foregroundStyle(ReadingTheme.secondaryInk)
-                        .lineLimit(1)
-                }
-
-                Spacer(minLength: 4)
-
-                Button {
-                    audio.togglePlayPause()
-                } label: {
-                    ZStack {
-                        Circle()
-                            .stroke(ReadingTheme.separator, lineWidth: 2)
-                        Circle()
-                            .trim(from: 0, to: audio.progressFraction)
-                            .stroke(ReadingTheme.accent, style: StrokeStyle(lineWidth: 2, lineCap: .round))
-                            .rotationEffect(.degrees(-90))
-                        if audio.isSynthesizing {
-                            ProgressView().controlSize(.mini)
-                        } else {
-                            Image(systemName: audio.isPlaying ? "pause.fill" : "play.fill")
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(ReadingTheme.ink)
-                        }
-                    }
-                    .frame(width: 34, height: 34)
-                }
-                .buttonStyle(.plain)
-
-                Button {
-                    audio.stop()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(ReadingTheme.secondaryInk)
-                        .frame(width: 28, height: 28)
-                }
-                .buttonStyle(.plain)
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .strokeBorder(ReadingTheme.separator.opacity(0.75), lineWidth: 0.6)
-            }
-            .shadow(color: .black.opacity(0.10), radius: 14, y: 4)
-            .padding(.horizontal, 16)
-            .padding(.bottom, bottomInset)
-            .contentShape(Rectangle())
-            .onTapGesture { onExpand() }
-            .gesture(
-                DragGesture(minimumDistance: 16)
-                    .onEnded { val in
-                        guard abs(val.translation.height) > abs(val.translation.width) * 1.2 else { return }
-                        if val.translation.height < -24 {
-                            onExpand()
-                        } else if val.translation.height > 44 {
-                            audio.stop()
-                        }
-                    }
-            )
-            .transition(.move(edge: .bottom).combined(with: .opacity))
-            .animation(.easeInOut(duration: 0.2), value: audio.hasActiveSession)
+        Group {
+            if audio.hasActiveSession { miniPlayer }
         }
+        .animation(PRMotion.adaptive(PRMotion.standard, reduceMotion: reduceMotion), value: audio.hasActiveSession)
+    }
+
+    private var miniPlayer: some View {
+        HStack(spacing: PRSpacing.sm) {
+            PureReadBookCoverView(
+                title: audio.currentBookTitle,
+                author: audio.activeBook?.author ?? "",
+                coverURL: audio.activeBook?.customCoverUrl ?? audio.activeBook?.coverUrl,
+                cornerRadius: PRRadius.cover,
+                showsTitleOverlay: false
+            )
+            .frame(width: 32, height: 42)
+            .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: PRSpacing.xxs) {
+                Text(audio.currentBookTitle)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(ReadingTheme.ink)
+                    .lineLimit(1)
+                Text(audio.currentSegmentText.isEmpty ? audio.currentChapterTitle : audio.currentSegmentText)
+                    .font(.caption)
+                    .foregroundStyle(ReadingTheme.secondaryInk)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 4)
+
+            Button {
+                audio.togglePlayPause()
+            } label: {
+                ZStack {
+                    Circle()
+                        .stroke(ReadingTheme.separator, lineWidth: 2)
+                    Circle()
+                        .trim(from: 0, to: audio.progressFraction)
+                        .stroke(ReadingTheme.accent, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
+                    if audio.isSynthesizing {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Image(systemName: audio.isPlaying ? "pause.fill" : "play.fill")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(ReadingTheme.ink)
+                    }
+                }
+                .frame(width: 34, height: 34)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(PureReadPressStyle())
+            .accessibilityLabel(audio.isPlaying ? "暂停朗读" : "继续朗读")
+
+            Button {
+                audio.stop()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(ReadingTheme.secondaryInk)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(PureReadPressStyle())
+            .accessibilityLabel("停止朗读")
+        }
+        .padding(.horizontal, PRSpacing.sm)
+        .padding(.vertical, PRSpacing.xs)
+        .prFloatingSurface()
+        .contentShape(RoundedRectangle(cornerRadius: PRRadius.card, style: .continuous))
+        .onTapGesture { onExpand() }
+        .accessibilityAction(named: Text("打开沉浸听书"), onExpand)
+        .gesture(
+            DragGesture(minimumDistance: 12, coordinateSpace: .global)
+                .updating($dragY) { value, offset, transaction in
+                    let translation = value.translation
+                    guard offset != nil || abs(translation.height) > abs(translation.width) * 1.2 else { return }
+                    transaction.animation = nil
+                    offset = min(56, max(-48, translation.height))
+                }
+                .onEnded { val in
+                    guard abs(val.translation.height) > abs(val.translation.width) * 1.2,
+                          val.translation.height * val.predictedEndTranslation.height > 0 else { return }
+                    if val.translation.height < -24 {
+                        onExpand()
+                    } else if val.translation.height > 44 {
+                        audio.stop()
+                    }
+                }
+        )
+        .offset(y: reduceMotion ? 0 : (dragY ?? 0))
+        .padding(.horizontal, PRSpacing.md)
+        .padding(.bottom, bottomInset)
+        .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
     }
 }
 

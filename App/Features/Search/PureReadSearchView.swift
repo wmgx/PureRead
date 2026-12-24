@@ -213,6 +213,20 @@ struct PureReadSearchView: View {
             .onChange(of: container.sources.count) { _ in
                 refreshExploreReadyCount()
             }
+            .onDisappear {
+                if isSearching {
+                    searchTask?.cancel()
+                    searchTask = nil
+                    isSearching = false
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+                if isSearching {
+                    searchTask?.cancel()
+                    searchTask = nil
+                    isSearching = false
+                }
+            }
             .sheet(isPresented: $showScopeSheet) {
                 scopePickerSheet
             }
@@ -309,20 +323,17 @@ struct PureReadSearchView: View {
             HStack(spacing: 12) {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 18, weight: .medium))
-                    .foregroundStyle(ReadingTheme.ink)
+                    .foregroundStyle(ReadingTheme.accent)
                 Text("搜索书名或作者")
                     .font(.body)
-                    .foregroundStyle(ReadingTheme.ink)
+                    .foregroundStyle(ReadingTheme.secondaryInk)
                 Spacer()
-                Image(systemName: "chevron.right")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(ReadingTheme.secondaryInk.opacity(0.65))
             }
             .padding(.horizontal, 18)
-            .frame(height: 54)
-            .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .frame(minHeight: 54)
+            .background(ReadingTheme.accentSoft, in: RoundedRectangle(cornerRadius: 16))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PureReadPressStyle(scale: 0.99))
         .padding(.horizontal, 20)
         .padding(.bottom, 16)
     }
@@ -518,86 +529,61 @@ struct PureReadSearchView: View {
                     .padding(.bottom, 2)
                 }
 
-                // 扁平主发现卡 1：按书源浏览（空书源时直接导流去导入书源）
-                NavigationLink {
-                    if enabledSources.isEmpty {
+                PureReadSettingsSection(title: "书库") {
+                    NavigationLink {
+                        if enabledSources.isEmpty {
+                            PureReadSourcesView()
+                        } else {
+                            PureReadExploreSourcesView()
+                        }
+                    } label: {
+                        PureReadSettingsRow(
+                            title: "按书源浏览",
+                            icon: "books.vertical",
+                            subtitle: enabledSources.isEmpty ? "添加书源后浏览分类和榜单"
+                                : (cachedExploreReadyCount > 0
+                                   ? "\(cachedExploreReadyCount) 个书源提供分类和榜单"
+                                   : "\(enabledSources.count) 个启用书源")
+                        )
+                    }
+                    .buttonStyle(PureReadPressStyle())
+
+                    NavigationLink {
+                        PureReadOPDSBrowserView()
+                    } label: {
+                        PureReadSettingsRow(
+                            title: "OPDS 书库",
+                            icon: "server.rack",
+                            subtitle: "连接个人或公版书库",
+                            showsSeparator: false
+                        )
+                    }
+                    .buttonStyle(PureReadPressStyle())
+                }
+
+                PureReadSettingsSection(title: "导入与管理") {
+                    NavigationLink {
                         PureReadSourcesView()
-                    } else {
-                        PureReadExploreSourcesView()
+                    } label: {
+                        PureReadSettingsRow(
+                            title: "管理书源",
+                            icon: "globe",
+                            value: container.sources.isEmpty ? nil : "\(container.sources.count) 条"
+                        )
                     }
-                } label: {
-                    HStack(spacing: 14) {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("按书源浏览")
-                                .font(.system(size: 17, weight: .semibold))
-                                .foregroundStyle(ReadingTheme.ink)
-                            Text(cachedExploreReadyCount == 0
-                                 ? (enabledSources.isEmpty ? "尚未导入书源 · 点击前往导入" : "\(enabledSources.count) 个启用书源 · 浏览分类榜单")
-                                 : "\(cachedExploreReadyCount) 个含分类榜单书源 · 排行榜与频道发现")
-                                .font(.footnote)
-                                .foregroundStyle(ReadingTheme.secondaryInk)
-                                .lineLimit(1)
-                        }
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(ReadingTheme.secondaryInk.opacity(0.65))
+                    .buttonStyle(PureReadPressStyle())
+
+                    NavigationLink {
+                        PureReadWiFiTransferView()
+                    } label: {
+                        PureReadSettingsRow(
+                            title: "Wi-Fi 局域网传书",
+                            icon: "wifi",
+                            showsSeparator: false
+                        )
                     }
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 18)
-                    .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .buttonStyle(PureReadPressStyle())
                 }
-                .buttonStyle(.plain)
-
-                // 扁平主发现卡 2：OPDS 书库
-                NavigationLink {
-                    PureReadOPDSBrowserView()
-                } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: "server.rack")
-                            .font(.system(size: 18, weight: .regular))
-                            .foregroundStyle(ReadingTheme.ink)
-                            .frame(width: 40, height: 40)
-                            .background(Color(uiColor: .tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("OPDS 书库")
-                                .font(.system(size: 17, weight: .semibold))
-                                .foregroundStyle(ReadingTheme.ink)
-                            Text("连接 Calibre、Komga、Kavita 或公版书库")
-                                .font(.caption)
-                                .foregroundStyle(ReadingTheme.secondaryInk)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.85)
-                        }
-                        Spacer(minLength: 4)
-                        Image(systemName: "chevron.right")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(ReadingTheme.secondaryInk.opacity(0.65))
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 16)
-                    .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                }
-                .buttonStyle(.plain)
-
-                Rectangle()
-                    .fill(ReadingTheme.separator)
-                    .frame(height: 0.5)
-                    .padding(.vertical, 6)
-
-                NavigationLink {
-                    PureReadSourcesView()
-                } label: {
-                    flatSecondaryRow(title: "管理书源", icon: "globe", value: enabledSources.isEmpty ? nil : "\(container.sources.count) 条")
-                }
-                .buttonStyle(.plain)
-
-                NavigationLink {
-                    PureReadWiFiTransferView()
-                } label: {
-                    flatSecondaryRow(title: "Wi-Fi 局域网传书", icon: "wifi", value: nil)
-                }
-                .buttonStyle(.plain)
             }
             .padding(.horizontal, 20)
             .frame(maxWidth: 760)
@@ -606,28 +592,6 @@ struct PureReadSearchView: View {
         }
     }
 
-    private func flatSecondaryRow(title: String, icon: String, value: String?) -> some View {
-        HStack(spacing: 14) {
-            Image(systemName: icon)
-                .font(.system(size: 18, weight: .regular))
-                .foregroundStyle(ReadingTheme.ink)
-                .frame(width: 24)
-            Text(title)
-                .font(.body)
-                .foregroundStyle(ReadingTheme.ink)
-            Spacer()
-            if let value {
-                Text(value)
-                    .font(.subheadline)
-                    .foregroundStyle(ReadingTheme.secondaryInk)
-            }
-            Image(systemName: "chevron.right")
-                .font(.caption.weight(.medium))
-                .foregroundStyle(ReadingTheme.secondaryInk.opacity(0.65))
-        }
-        .padding(.vertical, 10)
-        .contentShape(Rectangle())
-    }
 
     private var resultsBody: some View {
         let results = displayedResults
@@ -972,7 +936,7 @@ struct PureReadSearchView: View {
                 page: targetPage,
                 sources: targets,
                 maxConcurrency: maxConcurrency,
-                perSourceTimeoutSeconds: 10
+                perSourceTimeoutSeconds: 25
             )
 
             for await outcome in stream {
@@ -1066,8 +1030,9 @@ struct PureReadExploreSourcesView: View {
     }
 
     var body: some View {
+        let items = exploreSources
         List {
-            if exploreSources.isEmpty {
+            if items.isEmpty {
                 Section {
                     VStack(spacing: 10) {
                         Image(systemName: "safari")
@@ -1084,7 +1049,7 @@ struct PureReadExploreSourcesView: View {
                     .padding(.vertical, 24)
                 }
             } else {
-                ForEach(exploreSources, id: \.source.bookSourceUrl) { item in
+                ForEach(items, id: \.source.bookSourceUrl) { item in
                     Section {
                         NavigationLink {
                             PureReadExploreCategoryFeedView(source: item.source, initialCategory: item.categories.first)

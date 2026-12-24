@@ -22,26 +22,26 @@ struct PureReadSettingsView: View {
     var body: some View {
         ReadingNavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 24) {
+                VStack(alignment: .leading, spacing: PRSpacing.xxs) {
                     PureReadPageHeader(title: "我的") {
                         EmptyView()
                     }
 
-                    VStack(alignment: .leading, spacing: 24) {
+                    VStack(alignment: .leading, spacing: PRSpacing.xl) {
                         PureReadSettingsSection(title: "我的阅读") {
                             NavigationLink {
                                 PureReadReadingHistoryView()
                             } label: {
                                 PureReadSettingsRow(title: "阅读记录", icon: "clock")
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(PureReadPressStyle())
 
                             NavigationLink {
                                 PureReadStatisticsView()
                             } label: {
                                 PureReadSettingsRow(title: "阅读统计", icon: "chart.bar")
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(PureReadPressStyle())
 
                             NavigationLink {
                                 PureReadKnowledgeHubView()
@@ -53,7 +53,7 @@ struct PureReadSettingsView: View {
                                     showsSeparator: false
                                 )
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(PureReadPressStyle())
                         }
 
                         PureReadSettingsSection(title: "阅读偏好") {
@@ -66,7 +66,7 @@ struct PureReadSettingsView: View {
                                     value: container.defaultTTSEngine?.name
                                 )
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(PureReadPressStyle())
 
                             NavigationLink {
                                 PureReadAISettingsAndUsageView()
@@ -78,7 +78,7 @@ struct PureReadSettingsView: View {
                                     showsSeparator: false
                                 )
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(PureReadPressStyle())
                         }
 
                         PureReadSettingsSection(title: "内容与来源") {
@@ -91,7 +91,7 @@ struct PureReadSettingsView: View {
                                     value: container.sources.isEmpty ? nil : "\(container.sources.count) 条"
                                 )
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(PureReadPressStyle())
 
                             NavigationLink {
                                 PureReadAdvancedSettingsView()
@@ -102,7 +102,7 @@ struct PureReadSettingsView: View {
                                     showsSeparator: false
                                 )
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(PureReadPressStyle())
                         }
 
                         PureReadSettingsSection(title: "应用与数据") {
@@ -112,10 +112,6 @@ struct PureReadSettingsView: View {
                                     Text("浅色").tag("1")
                                     Text("深色").tag("2")
                                 }
-                                if container.appThemeMode == "0" || container.appThemeMode == "2" {
-                                    Divider()
-                                    Toggle("深色使用 OLED 纯黑背景", isOn: $container.useOLEDPureBlack)
-                                }
                             } label: {
                                 PureReadSettingsRow(
                                     title: "应用外观",
@@ -123,14 +119,22 @@ struct PureReadSettingsView: View {
                                     value: appearanceTitle
                                 )
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(PureReadPressStyle())
+
+                            if container.appThemeMode == "0" || container.appThemeMode == "2" {
+                                PureReadSettingsRow(
+                                    title: "深色使用 OLED 纯黑背景",
+                                    icon: "moon",
+                                    toggle: $container.useOLEDPureBlack
+                                )
+                            }
 
                             NavigationLink {
                                 PureReadStartupSettingsView()
                             } label: {
                                 PureReadSettingsRow(title: "启动与手势", icon: "hand.draw")
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(PureReadPressStyle())
 
                             NavigationLink {
                                 PureReadDownloadQueueView()
@@ -141,41 +145,38 @@ struct PureReadSettingsView: View {
                                     value: container.downloadSnapshots.isEmpty ? nil : "\(container.downloadSnapshots.count) 项"
                                 )
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(PureReadPressStyle())
 
                             NavigationLink {
                                 PureReadSyncAndBackupView()
                             } label: {
                                 PureReadSettingsRow(title: "同步与备份", icon: "icloud")
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(PureReadPressStyle())
 
                             NavigationLink {
                                 PureReadStorageMaintenanceView()
                             } label: {
                                 PureReadSettingsRow(title: "存储空间", icon: "internaldrive")
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(PureReadPressStyle())
 
                             NavigationLink {
                                 PureReadDiagnosticsAndAboutView()
                             } label: {
                                 PureReadSettingsRow(title: "帮助与关于", icon: "info.circle", showsSeparator: false)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(PureReadPressStyle())
                         }
                     }
-                    .padding(.horizontal, 20)
+                    .padding(.horizontal, PRSpacing.page)
                 }
                 .frame(maxWidth: 760)
                 .frame(maxWidth: .infinity)
-                .padding(.bottom, container.audioController.hasActiveSession ? 104 : 32)
+                .padding(.bottom, container.audioController.hasActiveSession ? 104 : PRSpacing.xxl)
             }
             .background(ReadingTheme.profileCanvas.ignoresSafeArea())
             .readingHideNavBar(when: horizontalSizeClass != .regular)
-            .task {
-                await refreshSummaryBadges()
-            }
             .onAppear {
                 Task { await refreshSummaryBadges() }
             }
@@ -765,7 +766,7 @@ struct PureReadStorageMaintenanceView: View {
 
                     if bookStorageItems.count > collapsedBookLimit {
                         Button {
-                            withAnimation(.easeInOut(duration: 0.2)) {
+                            withAnimation(PRMotion.standard) {
                                 showAllBookStorage.toggle()
                             }
                         } label: {
@@ -812,6 +813,7 @@ struct PureReadStorageMaintenanceView: View {
                 Text("清理缓存仅移除临时阅读缓存与网页缓存，不会删除已主动离线下载的章节。")
             }
         }
+        .prFormBackground()
         .navigationTitle("存储空间")
         .navigationBarTitleDisplayMode(.inline)
         .task {
@@ -1104,6 +1106,7 @@ struct PureReadDiagnosticsAndAboutView: View {
                     .foregroundStyle(.secondary)
             }
         }
+        .prFormBackground()
         .navigationTitle("帮助与关于")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
@@ -1786,6 +1789,7 @@ struct PureReadAdvancedSettingsView: View {
                 NavigationLink("Wi-Fi 局域网传书") { PureReadWiFiTransferView() }
             }
         }
+        .prFormBackground()
         .navigationTitle("高级设置")
         .navigationBarTitleDisplayMode(.inline)
     }
@@ -1802,7 +1806,7 @@ private struct PureReadStartupSettingsView: View {
     var body: some View {
         Form {
             Section {
-                Toggle("全局侧边阻尼返回", isOn: $edgeBackEnabled)
+                Toggle("额外的侧边返回手势", isOn: $edgeBackEnabled)
                     .tint(ReadingTheme.toggleTint)
                 if edgeBackEnabled {
                     Picker("触发边缘", selection: $edgeBackBothSides) {
@@ -1813,7 +1817,7 @@ private struct PureReadStartupSettingsView: View {
             } header: {
                 Text("全局返回手势")
             } footer: {
-                Text("从屏幕边缘向内轻滑即可返回上一页。")
+                Text("左侧使用系统侧滑返回。启用后，根页面和全屏阅读器也支持从边缘返回。")
             }
             Section("启动行为") {
                 Picker("默认启动页面", selection: $defaultTab) {
@@ -1833,6 +1837,7 @@ private struct PureReadStartupSettingsView: View {
                 Text("开启预下后，无论是自动检查还是手动下拉刷新书架，发现新章节都会仅在 Wi-Fi 下静默预缓存最新 3 章，通勤或弱网时可直接翻阅。")
             }
         }
+        .prFormBackground()
         .navigationTitle("启动与手势")
         .navigationBarTitleDisplayMode(.inline)
     }

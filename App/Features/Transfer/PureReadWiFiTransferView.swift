@@ -10,6 +10,10 @@ struct PureReadWiFiTransferView: View {
     @State private var requirePIN: Bool = true
     @State private var pairingPIN: String = WiFiTransferServer.generatePairingToken()
     @State private var logs: [String] = []
+    @State private var cachedQRCodeURL: String = ""
+    @State private var cachedQRCodeImage: UIImage? = nil
+
+    private static let sharedCIContext = CIContext(options: [.useSoftwareRenderer: false])
 
     var body: some View {
         Form {
@@ -43,7 +47,7 @@ struct PureReadWiFiTransferView: View {
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                     }
-                    if let qr = generateQRCode(for: urlStr) {
+                    if let qr = cachedQRCodeImage, cachedQRCodeURL == urlStr {
                         HStack {
                             Spacer()
                             Image(uiImage: qr)
@@ -77,6 +81,12 @@ struct PureReadWiFiTransferView: View {
         }
         .navigationTitle("Wi-Fi 局域网传书")
         .onDisappear { stopServer() }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+            if isRunning {
+                stopServer()
+                logs.insert("已随 App 退后台自动暂停局域网服务以节省电量", at: 0)
+            }
+        }
     }
 
     private var isRunning: Bool {
@@ -91,6 +101,16 @@ struct PureReadWiFiTransferView: View {
         srv.onStateChange = { newState in
             Task { @MainActor in
                 self.serverState = newState
+                if case .running(let host, let port) = newState {
+                    let nextURL = "http://\(host):\(port)"
+                    if self.cachedQRCodeURL != nextURL || self.cachedQRCodeImage == nil {
+                        self.cachedQRCodeURL = nextURL
+                        self.cachedQRCodeImage = Self.generateQRCode(for: nextURL)
+                    }
+                } else {
+                    self.cachedQRCodeURL = ""
+                    self.cachedQRCodeImage = nil
+                }
             }
         }
         srv.onTokenRotated = { newPIN in
@@ -128,16 +148,17 @@ struct PureReadWiFiTransferView: View {
         server?.stop()
         server = nil
         serverState = .stopped
+        cachedQRCodeURL = ""
+        cachedQRCodeImage = nil
     }
 
-    private func generateQRCode(for string: String) -> UIImage? {
+    private static func generateQRCode(for string: String) -> UIImage? {
         guard let filter = CIFilter(name: "CIQRCodeGenerator") else { return nil }
         filter.setValue(Data(string.utf8), forKey: "inputMessage")
         filter.setValue("M", forKey: "inputCorrectionLevel")
         guard let output = filter.outputImage else { return nil }
         let scaled = output.transformed(by: CGAffineTransform(scaleX: 8, y: 8))
-        let ctx = CIContext()
-        guard let cg = ctx.createCGImage(scaled, from: scaled.extent) else { return nil }
+        guard let cg = sharedCIContext.createCGImage(scaled, from: scaled.extent) else { return nil }
         return UIImage(cgImage: cg)
     }
 }

@@ -83,7 +83,7 @@ struct PureReadKnowledgeHubView: View {
     var body: some View {
         VStack(spacing: 0) {
             topSearchBar
-            fullBleedMetricsStrip
+            metricsStrip
 
             Picker("视图", selection: $activeTab) {
                 ForEach(HubTab.allCases) { tab in
@@ -216,14 +216,14 @@ struct PureReadKnowledgeHubView: View {
             }
         }
         .padding(.horizontal, 12)
-        .frame(height: 38)
-        .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .frame(minHeight: 44)
+        .background(ReadingTheme.accentSoft, in: RoundedRectangle(cornerRadius: 12))
         .padding(.horizontal, 20)
         .padding(.top, 8)
         .padding(.bottom, 10)
     }
 
-    private var fullBleedMetricsStrip: some View {
+    private var metricsStrip: some View {
         let noteCount = highlights.filter(\.hasNote).count
         return HStack(spacing: 0) {
             metricCell(value: "\(highlights.count)", label: "摘录")
@@ -235,9 +235,8 @@ struct PureReadKnowledgeHubView: View {
             metricCell(value: "\(distinctBooks.count)", label: "书籍")
         }
         .padding(.vertical, 10)
-        .background(ReadingTheme.flatCard.opacity(0.85))
-        .overlay(alignment: .top) { Rectangle().fill(ReadingTheme.separator.opacity(0.6)).frame(height: 0.5) }
-        .overlay(alignment: .bottom) { Rectangle().fill(ReadingTheme.separator.opacity(0.6)).frame(height: 0.5) }
+        .background(ReadingTheme.surface, in: RoundedRectangle(cornerRadius: 14))
+        .padding(.horizontal, 20)
     }
 
     private func metricCell(value: String, label: String) -> some View {
@@ -661,17 +660,17 @@ struct PureReadKnowledgeHubView: View {
                             let dx = val.translation.width
                             let predicted = val.predictedEndTranslation.width
                             if dx < -55 || predicted < -120 {
-                                withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                                withAnimation(PRMotion.snappy) {
                                     reviewIndex = (reviewIndex + 1) % highlights.count
                                     reviewDragOffset = 0
                                 }
                             } else if dx > 55 || predicted > 120 {
-                                withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                                withAnimation(PRMotion.snappy) {
                                     reviewIndex = (reviewIndex - 1 + highlights.count) % highlights.count
                                     reviewDragOffset = 0
                                 }
                             } else {
-                                withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                                withAnimation(PRMotion.snappy) {
                                     reviewDragOffset = 0
                                 }
                             }
@@ -680,7 +679,7 @@ struct PureReadKnowledgeHubView: View {
 
                 HStack(spacing: 14) {
                     Button("上一条") {
-                        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                        withAnimation(PRMotion.snappy) {
                             reviewIndex = (reviewIndex - 1 + highlights.count) % highlights.count
                         }
                     }
@@ -692,7 +691,7 @@ struct PureReadKnowledgeHubView: View {
                     .readingProminentButtonStyle()
 
                     Button("下一条") {
-                        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                        withAnimation(PRMotion.snappy) {
                             reviewIndex = (reviewIndex + 1) % highlights.count
                         }
                     }

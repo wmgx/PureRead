@@ -1,6 +1,7 @@
 import CoreGraphics
 import CryptoKit
 import Foundation
+import ImageIO
 import SwiftUI
 #if canImport(UIKit)
 import UIKit
@@ -37,6 +38,14 @@ enum ReadingTheme {
     static let ink = Color.primary
     static let secondaryInk = Color.secondary
     static let tertiaryInk = Color(uiColor: .tertiaryLabel)
+    static let companionPaper = adaptive(0xFAF7F0, dark: 0x171719, oledDark: 0x000000)
+    static let companionBlue = adaptive(0x3B5B8C, dark: 0xA8BFE7)
+    static let companionBlueFill = adaptive(0x3B5B8C, dark: 0x4A6FA5)
+    static let companionBlueSoft = adaptive(0xDFE7F2, dark: 0x26344A)
+    static let companionChip = adaptive(0xF0EADD, dark: 0x29282B)
+    static let companionBorder = adaptive(0xECE4D4, dark: 0x373439)
+    static let companionMuted = adaptive(0x786E5F, dark: 0xAEA69A)
+    static let companionWarning = adaptive(0xF4EAD6, dark: 0x392F20)
     /// 低饱和纸墨语义状态色（深色/OLED/羊皮纸均柔和不刺眼）
     static let statusHealthy = adaptive(0x2D7A4F, dark: 0x67B884, oledDark: 0x72C48F)
     static let statusWarning = adaptive(0xB3681D, dark: 0xDCA05A, oledDark: 0xE5AA64)
@@ -97,26 +106,59 @@ enum ReadingTheme {
     #endif
 }
 
-/// 统一顶部页头（大字标题 + 右侧圆形工具按钮）。
+/// 适合书封、工具栏和整行导航的即时按压反馈。
+struct PureReadPressStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isEnabled) private var isEnabled
+    var scale: CGFloat = 1
+    var preparesHaptics = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .opacity(isEnabled ? (configuration.isPressed ? 0.72 : 1) : 0.45)
+            .scaleEffect(configuration.isPressed && !reduceMotion ? scale : 1)
+            .animation(configuration.isPressed || reduceMotion ? nil : PRMotion.snappy,
+                       value: configuration.isPressed)
+            .onChange(of: configuration.isPressed) { pressed in
+                if pressed && preparesHaptics { PRHaptics.prepare() }
+            }
+    }
+}
+
+extension View {
+    func readingChromeSurface(separator edge: Alignment) -> some View {
+        background(.regularMaterial)
+            .overlay(alignment: edge) {
+                Rectangle()
+                    .fill(ReadingTheme.separator)
+                    .frame(height: 0.5)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+    }
+}
+
+/// 统一顶部页头。
 struct PureReadPageHeader<Actions: View>: View {
     let title: String
     @ViewBuilder var actions: Actions
 
     var body: some View {
-        HStack(spacing: 16) {
+        HStack(spacing: PRSpacing.md) {
             Text(title)
-                .font(.title2.weight(.semibold))
+                .font(.system(.largeTitle, design: .serif).weight(.semibold))
                 .foregroundStyle(ReadingTheme.ink)
+                .layoutPriority(1)
                 .accessibilityAddTraits(.isHeader)
             Spacer(minLength: 0)
-            HStack(spacing: 10) {
+            HStack(spacing: PRSpacing.xs) {
                 actions
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 20)
-        .padding(.top, 12)
-        .padding(.bottom, 16)
+        .padding(.horizontal, PRSpacing.page)
+        .padding(.top, PRSpacing.md)
+        .padding(.bottom, PRSpacing.lg)
     }
 }
 
@@ -135,27 +177,31 @@ struct PureReadToolbarIcon: View {
     }
 }
 
-/// 卡片式设置分组容器（18pt 圆角白卡，通透悬浮轻阴影，标题与卡片左缘齐平）。
+/// 设置和发现页面的分组。
 struct PureReadSettingsSection<Content: View>: View {
     let title: String
     @ViewBuilder var content: () -> Content
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: PRSpacing.sm) {
             Text(title)
-                .font(.system(size: 16, weight: .regular))
+                .font(.footnote.weight(.semibold))
                 .foregroundStyle(ReadingTheme.secondaryInk)
                 .accessibilityAddTraits(.isHeader)
             VStack(spacing: 0) {
                 content()
             }
-            .background(ReadingTheme.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-            .shadow(color: .black.opacity(0.028), radius: 18, x: 0, y: 6)
+            .background(ReadingTheme.surface, in: RoundedRectangle(cornerRadius: PRRadius.card, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: PRRadius.card, style: .continuous)
+                    .strokeBorder(ReadingTheme.separator, lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
         }
     }
 }
 
-/// 卡片式设置标准行（19pt 层次图标 + 54pt 舒展行高 + 左侧 62pt 缩进发丝分割线）。
+/// 设置和发现共用的图标列。分隔线与文字共用起点。
 struct PureReadSettingsRow: View {
     let title: String
     let icon: String
@@ -163,57 +209,68 @@ struct PureReadSettingsRow: View {
     var value: String? = nil
     var showsChevron: Bool = true
     var showsSeparator: Bool = true
+    var toggle: Binding<Bool>? = nil
 
-    @ScaledMetric(relativeTo: .body) private var rowHeight: CGFloat = 54
+    @Environment(\.dynamicTypeSize) private var typeSize
+    private let iconWidth: CGFloat = 24
 
     var body: some View {
-        HStack(spacing: 18) {
+        HStack(spacing: PRSpacing.sm) {
             Image(systemName: icon)
-                .symbolRenderingMode(.hierarchical)
-                .font(.system(size: 19, weight: .regular))
-                .foregroundStyle(ReadingTheme.accent)
-                .frame(width: 26, height: 24)
+                .font(.body)
+                .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                .foregroundStyle(ReadingTheme.secondaryInk)
+                .frame(width: iconWidth)
                 .accessibilityHidden(true)
 
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 8) {
-                    Text(title)
-                        .font(.body)
-                        .foregroundStyle(ReadingTheme.ink)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 0)
-                    if let value, !value.isEmpty {
-                        Text(value)
-                            .font(.subheadline)
-                            .foregroundStyle(ReadingTheme.secondaryInk)
-                            .lineLimit(1)
-                    }
-                    if showsChevron {
-                        Image(systemName: "chevron.right")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(ReadingTheme.secondaryInk.opacity(0.55))
-                            .accessibilityHidden(true)
-                    }
+            VStack(alignment: .leading, spacing: PRSpacing.xxs) {
+                Text(title)
+                    .font(.body)
+                    .foregroundStyle(ReadingTheme.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityHidden(toggle != nil)
+                if typeSize.isAccessibilitySize, let value, !value.isEmpty {
+                    Text(value)
+                        .font(.subheadline.monospacedDigit())
+                        .foregroundStyle(ReadingTheme.secondaryInk)
                 }
                 if let subtitle, !subtitle.isEmpty {
                     Text(subtitle)
                         .font(.caption)
                         .foregroundStyle(ReadingTheme.secondaryInk)
-                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
+            .layoutPriority(1)
+            Spacer(minLength: 0)
+            if !typeSize.isAccessibilitySize, let value, !value.isEmpty {
+                Text(value)
+                    .font(.subheadline.monospacedDigit())
+                    .foregroundStyle(ReadingTheme.secondaryInk)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            if let toggle {
+                Toggle(title, isOn: toggle)
+                    .labelsHidden()
+            } else if showsChevron {
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(ReadingTheme.tertiaryInk)
+                    .accessibilityHidden(true)
+            }
         }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 12)
-        .frame(minHeight: rowHeight)
+        .padding(.horizontal, PRSpacing.md)
+        .padding(.vertical, PRSpacing.sm)
+        .frame(minHeight: 52)
         .contentShape(Rectangle())
         .overlay(alignment: .bottom) {
             if showsSeparator {
                 Rectangle()
                     .fill(ReadingTheme.separator)
                     .frame(height: 0.5)
-                    .padding(.leading, 62)
-                    .padding(.trailing, 18)
+                    .padding(.leading, PRSpacing.md + iconWidth + PRSpacing.sm)
+                    .padding(.trailing, PRSpacing.md)
                     .accessibilityHidden(true)
             }
         }
@@ -380,7 +437,9 @@ final class PureReadEdgeBackBubbleView: UIView {
     }
 
     func hideAnimated() {
-        UIView.animate(withDuration: 0.20, delay: 0, usingSpringWithDamping: 0.86, initialSpringVelocity: 0.2, options: [.beginFromCurrentState]) {
+        UIView.animate(withDuration: PRMotion.standardDuration, delay: 0,
+                       usingSpringWithDamping: PRMotion.standardDamping, initialSpringVelocity: 0,
+                       options: [.beginFromCurrentState]) {
             self.alpha = 0
             self.arrowView.alpha = 0
         }
@@ -438,7 +497,6 @@ private struct PureReadInteractivePopEnabler: UIViewControllerRepresentable {
         var onRootEdgeBack: (@MainActor () -> Void)?
         private var activeIsRightEdge = false
         private var wasArmed = false
-        private let haptic = UIImpactFeedbackGenerator(style: .light)
         private let triggerThreshold: CGFloat = 58
         private let edgeZoneWidth: CGFloat = 18
 
@@ -483,7 +541,7 @@ private struct PureReadInteractivePopEnabler: UIViewControllerRepresentable {
             let dampedEnabled = PureReadEdgeBackSettings.isEnabled
             let suppressed = isSuppressed(for: nav)
             if gestureRecognizer === nav.interactivePopGestureRecognizer {
-                return nav.viewControllers.count > 1 && !dampedEnabled && !suppressed
+                return nav.viewControllers.count > 1 && nav.transitionCoordinator == nil && !suppressed
             }
             if let pan = gestureRecognizer as? UIPanGestureRecognizer, pan === edgePanGesture {
                 guard dampedEnabled && !suppressed else { return false }
@@ -491,7 +549,7 @@ private struct PureReadInteractivePopEnabler: UIViewControllerRepresentable {
                 let startX = loc.x - pan.translation(in: hostView).x
                 let vel = pan.velocity(in: hostView)
                 guard abs(vel.x) > abs(vel.y) * 1.15 else { return false }
-                if startX <= edgeZoneWidth && vel.x > 0 {
+                if nav.viewControllers.count == 1 && startX <= edgeZoneWidth && vel.x > 0 {
                     activeIsRightEdge = false
                     return true
                 }
@@ -523,7 +581,7 @@ private struct PureReadInteractivePopEnabler: UIViewControllerRepresentable {
             guard pan.numberOfTouches > 0 else { return false }
             let loc = pan.location(in: hostView)
             let startX = loc.x - pan.translation(in: hostView).x
-            let onLeft = startX <= edgeZoneWidth
+            let onLeft = nav.viewControllers.count == 1 && startX <= edgeZoneWidth
             let onRight = PureReadEdgeBackSettings.allowBothSides && startX >= hostView.bounds.width - edgeZoneWidth
             return onLeft || onRight
         }
@@ -542,7 +600,7 @@ private struct PureReadInteractivePopEnabler: UIViewControllerRepresentable {
             switch gesture.state {
             case .began:
                 wasArmed = false
-                haptic.prepare()
+                PRHaptics.prepare()
                 if let bubble = bubbleView {
                     hostView.bringSubviewToFront(bubble)
                     bubble.update(anchorY: location.y, rawPull: max(0, rawPull), armed: armed, isRightEdge: isRight, containerSize: hostView.bounds.size)
@@ -550,7 +608,7 @@ private struct PureReadInteractivePopEnabler: UIViewControllerRepresentable {
             case .changed:
                 if armed != wasArmed {
                     wasArmed = armed
-                    haptic.impactOccurred(intensity: armed ? 0.85 : 0.45)
+                    if armed { PRHaptics.tap(intensity: 0.65) }
                 }
                 if let bubble = bubbleView {
                     hostView.bringSubviewToFront(bubble)
@@ -621,7 +679,6 @@ struct PureReadDampedEdgeBackOverlay: UIViewRepresentable {
         weak var edgePanGesture: UIPanGestureRecognizer?
         private var activeIsRightEdge = false
         private var wasArmed = false
-        private let haptic = UIImpactFeedbackGenerator(style: .light)
         private let triggerThreshold: CGFloat = 62
         private let edgeZoneWidth: CGFloat = 18
 
@@ -663,12 +720,12 @@ struct PureReadDampedEdgeBackOverlay: UIViewRepresentable {
             switch gesture.state {
             case .began:
                 wasArmed = false
-                haptic.prepare()
+                PRHaptics.prepare()
                 bubbleView?.update(anchorY: loc.y, rawPull: max(0, rawPull), armed: armed, isRightEdge: isRight, containerSize: host.bounds.size)
             case .changed:
                 if armed != wasArmed {
                     wasArmed = armed
-                    haptic.impactOccurred(intensity: armed ? 0.85 : 0.45)
+                    PRHaptics.tap(intensity: armed ? 0.85 : 0.45)
                 }
                 bubbleView?.update(anchorY: loc.y, rawPull: max(0, rawPull), armed: armed, isRightEdge: isRight, containerSize: host.bounds.size)
                 onProgress?(max(0, min(1, rawPull / 140)))
@@ -734,11 +791,80 @@ struct PureReadDampedEdgeBackOverlay: UIViewRepresentable {
         context.coordinator.onTriggerBack = onTriggerBack
     }
 }
+
+/// 查找当前窗口中正在进行的 `UINavigationController` 转场协调器。
+@MainActor
+func pureReadActiveNavigationTransitionCoordinator() -> UIViewControllerTransitionCoordinator? {
+    func findActiveCoordinator(in vc: UIViewController?) -> UIViewControllerTransitionCoordinator? {
+        guard let vc else { return nil }
+        if let nav = vc as? UINavigationController, let tc = nav.transitionCoordinator {
+            return tc
+        }
+        if let presented = vc.presentedViewController,
+           let found = findActiveCoordinator(in: presented) {
+            return found
+        }
+        for child in vc.children {
+            if let found = findActiveCoordinator(in: child) {
+                return found
+            }
+        }
+        return nil
+    }
+    let windows = UIApplication.shared.connectedScenes
+        .compactMap { $0 as? UIWindowScene }
+        .flatMap(\.windows)
+    let root = (windows.first(where: \.isKeyWindow) ?? windows.first)?.rootViewController
+    return findActiveCoordinator(in: root)
+}
+
+/// 若导航推入/弹出转场正在进行，则等待转场完全收尾后再执行（避免底层书架在转场未结束前重绘闪现）。
+@MainActor
+func pureReadAfterNavigationTransition(_ action: @escaping @MainActor () -> Void) {
+    guard let coordinator = pureReadActiveNavigationTransitionCoordinator() else {
+        action()
+        return
+    }
+    coordinator.animate(alongsideTransition: nil) { _ in
+        Task { @MainActor in
+            action()
+        }
+    }
+}
+
+/// 异步等待当前导航转场结束（带兜底超时），用于延迟非首屏必需的主线程预排版。
+@MainActor
+func pureReadWaitForNavigationTransition(timeoutSeconds: Double = 0.75) async {
+    guard let coordinator = pureReadActiveNavigationTransitionCoordinator() else { return }
+    await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+        var resumed = false
+        let finish: @MainActor () -> Void = {
+            guard !resumed else { return }
+            resumed = true
+            continuation.resume()
+        }
+        coordinator.animate(alongsideTransition: nil) { _ in
+            Task { @MainActor in finish() }
+        }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: UInt64(max(0.05, timeoutSeconds) * 1_000_000_000))
+            finish()
+        }
+    }
+}
 #else
 private struct PureReadInteractivePopEnabler: View {
     var onRootEdgeBack: (@MainActor () -> Void)? = nil
     var body: some View { EmptyView() }
 }
+
+@MainActor
+func pureReadAfterNavigationTransition(_ action: @escaping @MainActor () -> Void) {
+    action()
+}
+
+@MainActor
+func pureReadWaitForNavigationTransition(timeoutSeconds: Double = 0.75) async {}
 #endif
 
 extension View {
@@ -861,13 +987,18 @@ extension View {
 final class PureReadCoverImageCache {
     static let shared = PureReadCoverImageCache()
 
+    /// 书架/详情封面最大像素边（420px 覆盖 3x Retina 下 140pt 封面且比原图节省约 10 倍内存与 GPU 带宽）。
+    private nonisolated static let coverMaxPixelSize: Int = 420
+    private nonisolated static let maxDiskCacheFiles: Int = 320
+
     private let memory = NSCache<NSString, UIImage>()
     private let diskDirectory: URL
     private var inFlight: [URL: Task<UIImage?, Never>] = [:]
+    private var diskWritesSincePrune: Int = 0
 
     private init() {
         memory.countLimit = 240
-        memory.totalCostLimit = 64 * 1024 * 1024
+        memory.totalCostLimit = 48 * 1024 * 1024
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         let dir = caches.appendingPathComponent("PureReadCoverCache", isDirectory: true)
@@ -881,21 +1012,12 @@ final class PureReadCoverImageCache {
         return diskDirectory.appendingPathComponent(hex).appendingPathExtension("img")
     }
 
-    /// 同步读取 L1 内存缓存（及本地 file:// 文件），首帧即直出零闪烁。
+    /// 仅同步读取 L1 内存缓存（严禁在 SwiftUI `body` 主线程做 `file://` 同步读盘与整图解码）。
     func memoryImage(for url: URL) -> UIImage? {
-        let key = url.absoluteString as NSString
-        if let hit = memory.object(forKey: key) {
-            return hit
-        }
-        if url.isFileURL, let data = try? Data(contentsOf: url), let img = UIImage(data: data) {
-            let cost = Int(img.size.width * img.size.height * img.scale * img.scale * 4)
-            memory.setObject(img, forKey: key, cost: cost)
-            return img
-        }
-        return nil
+        memory.object(forKey: url.absoluteString as NSString)
     }
 
-    /// 异步加载：先命中 L2 磁盘，再走去重网络拉取并回写双层缓存。
+    /// 异步加载：后台线程 ImageIO 降采样解码（本地 file://、L2 磁盘、网络下载全部在后台完成），并维护磁盘缓存上限。
     func loadImage(for url: URL) async -> UIImage? {
         if let mem = memoryImage(for: url) {
             return mem
@@ -904,19 +1026,25 @@ final class PureReadCoverImageCache {
             return await existing.value
         }
         let targetDiskURL = diskURL(for: url)
+        let maxPx = Self.coverMaxPixelSize
+        let diskDir = diskDirectory
+        let shouldPrune = diskWritesSincePrune >= 24
+        if shouldPrune { diskWritesSincePrune = 0 }
+
         let task = Task<UIImage?, Never> {
-            // L2 磁盘读取（后台线程解码）
+            // 本地 file:// 封面直接后台 ImageIO 降采样解码
+            if url.isFileURL {
+                return await Task.detached(priority: .userInitiated) {
+                    Self.downsampleImage(fromURL: url, maxPixelSize: maxPx)
+                }.value
+            }
+            // L2 磁盘读取（后台线程 ImageIO 降采样）
             let diskImg: UIImage? = await Task.detached(priority: .userInitiated) {
-                guard let data = try? Data(contentsOf: targetDiskURL),
-                      let img = UIImage(data: data) else {
-                    return nil
-                }
-                return img
+                Self.downsampleImage(fromURL: targetDiskURL, maxPixelSize: maxPx)
             }.value
             if let diskImg {
                 return diskImg
             }
-            guard !url.isFileURL else { return nil }
             var req = URLRequest(url: url)
             req.cachePolicy = .returnCacheDataElseLoad
             req.timeoutInterval = 15
@@ -925,9 +1053,16 @@ final class PureReadCoverImageCache {
                 if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
                     return nil
                 }
-                guard let img = UIImage(data: data) else { return nil }
-                try? data.write(to: targetDiskURL, options: .atomic)
-                return img
+                return await Task.detached(priority: .userInitiated) {
+                    guard let img = Self.downsampleImage(fromData: data, maxPixelSize: maxPx) else {
+                        return nil
+                    }
+                    try? data.write(to: targetDiskURL, options: .atomic)
+                    if shouldPrune {
+                        Self.pruneDiskCacheIfNeeded(in: diskDir, maxFiles: Self.maxDiskCacheFiles)
+                    }
+                    return img
+                }.value
             } catch {
                 return nil
             }
@@ -936,10 +1071,57 @@ final class PureReadCoverImageCache {
         let loaded = await task.value
         inFlight.removeValue(forKey: url)
         if let loaded {
+            if !url.isFileURL { diskWritesSincePrune += 1 }
             let cost = Int(loaded.size.width * loaded.size.height * loaded.scale * loaded.scale * 4)
-            memory.setObject(loaded, forKey: url.absoluteString as NSString, cost: cost)
+            memory.setObject(loaded, forKey: url.absoluteString as NSString, cost: max(1, cost))
         }
         return loaded
+    }
+
+    private nonisolated static func downsampleImage(fromURL url: URL, maxPixelSize: Int) -> UIImage? {
+        let sourceOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOpts as CFDictionary) else {
+            return nil
+        }
+        return makeThumbnail(from: source, maxPixelSize: maxPixelSize)
+    }
+
+    private nonisolated static func downsampleImage(fromData data: Data, maxPixelSize: Int) -> UIImage? {
+        let sourceOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let source = CGImageSourceCreateWithData(data as CFData, sourceOpts as CFDictionary) else {
+            return nil
+        }
+        return makeThumbnail(from: source, maxPixelSize: maxPixelSize)
+    }
+
+    private nonisolated static func makeThumbnail(from source: CGImageSource, maxPixelSize: Int) -> UIImage? {
+        let thumbOpts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(128, maxPixelSize)
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOpts as CFDictionary) else {
+            return nil
+        }
+        return UIImage(cgImage: cg)
+    }
+
+    private nonisolated static func pruneDiskCacheIfNeeded(in directory: URL, maxFiles: Int) {
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ), urls.count > maxFiles else { return }
+        let sorted = urls.sorted { lhs, rhs in
+            let lDate = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            let rDate = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            return lDate < rDate
+        }
+        for stale in sorted.prefix(urls.count - maxFiles) {
+            try? fm.removeItem(at: stale)
+        }
     }
 }
 #endif
@@ -955,7 +1137,7 @@ struct PureReadBookCoverView: View {
     var showsTitleOverlay: Bool = true
 
     #if canImport(UIKit)
-    @State private var loadedImage: UIImage? = nil
+    @State private var load: (url: URL, image: UIImage?)?
     #endif
 
     private static let editorialGradients: [(top: Color, bottom: Color)] = [
@@ -968,8 +1150,9 @@ struct PureReadBookCoverView: View {
     ]
 
     private var gradientPair: (top: Color, bottom: Color) {
-        let hash = abs(title.unicodeScalars.reduce(0) { $0 * 31 + Int($1.value) })
-        return Self.editorialGradients[hash % Self.editorialGradients.count]
+        // 溢出安全的乘加（长标题用普通 * + 会溢出崩溃）。
+        let hash = title.unicodeScalars.reduce(UInt64(0)) { $0 &* 31 &+ UInt64($1.value) }
+        return Self.editorialGradients[Int(hash % UInt64(Self.editorialGradients.count))]
     }
 
     private var resolvedURL: URL? {
@@ -984,20 +1167,32 @@ struct PureReadBookCoverView: View {
     }
 
     var body: some View {
-        ZStack {
+        LinearGradient(
+            colors: [gradientPair.top, gradientPair.bottom],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+        .overlay(alignment: .topLeading) {
+            editorialTitleOverlay
+        }
+        .accessibilityHidden(true)
+        .overlay {
             #if canImport(UIKit)
-            if let url = resolvedURL, let img = loadedImage ?? PureReadCoverImageCache.shared.memoryImage(for: url) {
-                Image(uiImage: img)
-                    .resizable()
-                    .scaledToFill()
-            } else {
-                editorialGradientCover
+            if let url = resolvedURL, let image = image(for: url) {
+                GeometryReader { geo in
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: geo.size.width, height: geo.size.height)
+                        .clipped()
+                }
+                .allowsHitTesting(false)
+                .transition(.asymmetric(insertion: .opacity, removal: .identity))
             }
-            #else
-            editorialGradientCover
             #endif
         }
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         .overlay {
             ZStack(alignment: .leading) {
                 LinearGradient(
@@ -1007,7 +1202,10 @@ struct PureReadBookCoverView: View {
                 )
                 .frame(width: 4)
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(Color.black.opacity(colorScheme == .dark ? 0.32 : 0.08), lineWidth: 0.5)
+                    .strokeBorder(
+                        colorScheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.08),
+                        lineWidth: 0.5
+                    )
             }
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
             .allowsHitTesting(false)
@@ -1015,52 +1213,53 @@ struct PureReadBookCoverView: View {
         #if canImport(UIKit)
         .task(id: resolvedURL) {
             guard let url = resolvedURL else {
-                loadedImage = nil
+                load = nil
                 return
             }
-            if let mem = PureReadCoverImageCache.shared.memoryImage(for: url) {
-                if loadedImage !== mem { loadedImage = mem }
-                return
-            }
-            let fetched = await PureReadCoverImageCache.shared.loadImage(for: url)
-            if !Task.isCancelled {
-                loadedImage = fetched
+            let cached = PureReadCoverImageCache.shared.memoryImage(for: url)
+            load = (url, cached)
+            if cached != nil { return }
+
+            guard let fetched = await PureReadCoverImageCache.shared.loadImage(for: url),
+                  !Task.isCancelled else { return }
+            withAnimation(url.isFileURL ? nil : PRMotion.fade) {
+                load = (url, fetched)
             }
         }
         #endif
     }
 
-    private var editorialGradientCover: some View {
-        ZStack(alignment: .topLeading) {
-            LinearGradient(
-                colors: [gradientPair.top, gradientPair.bottom],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
+    #if canImport(UIKit)
+    private func image(for url: URL) -> UIImage? {
+        if let load, load.url == url { return load.image }
+        return PureReadCoverImageCache.shared.memoryImage(for: url)
+    }
+    #endif
 
-            if showsTitleOverlay {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(title.isEmpty ? "无题" : title)
-                        .font(.system(size: 12.5, weight: .semibold, design: .serif))
-                        .foregroundStyle(.white.opacity(0.92))
-                        .lineLimit(3)
-                        .multilineTextAlignment(.leading)
-                    Spacer(minLength: 0)
-                    if !author.isEmpty {
-                        Text(author)
-                            .font(.system(size: 9.5))
-                            .foregroundStyle(.white.opacity(0.66))
-                            .lineLimit(1)
-                    }
-                }
-                .padding(.horizontal, 9)
-                .padding(.vertical, 10)
-            } else {
-                Text(String(title.prefix(1)).isEmpty ? "书" : String(title.prefix(1)))
-                    .font(.system(size: 16, weight: .semibold, design: .serif))
+    @ViewBuilder
+    private var editorialTitleOverlay: some View {
+        if showsTitleOverlay {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title.isEmpty ? "无题" : title)
+                    .font(.system(size: 12.5, weight: .semibold, design: .serif))
                     .foregroundStyle(.white.opacity(0.92))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .lineLimit(3)
+                    .multilineTextAlignment(.leading)
+                Spacer(minLength: 0)
+                if !author.isEmpty {
+                    Text(author)
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.white.opacity(0.66))
+                        .lineLimit(1)
+                }
             }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 10)
+        } else {
+            Text(String(title.prefix(1)).isEmpty ? "书" : String(title.prefix(1)))
+                .font(.system(size: 16, weight: .semibold, design: .serif))
+                .foregroundStyle(.white.opacity(0.92))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 }

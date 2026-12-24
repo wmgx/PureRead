@@ -15,6 +15,8 @@ struct PureReadPDFReaderView: View {
     }
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     @EnvironmentObject private var container: PureReadAppContainer
 
     let book: PureReadBook
@@ -35,6 +37,9 @@ struct PureReadPDFReaderView: View {
     @State private var pdfPassword = ""
     @State private var showChrome = true
     @State private var jumpToken = UUID()
+    @State private var scrubbingPageIndex: Double? = nil
+    @State private var progressSaveTask: Task<Void, Never>? = nil
+    @State private var pdfSearchTask: Task<Void, Never>? = nil
 
     private func jumpToPage(_ target: Int) {
         let clamped = min(max(0, target), max(0, pageCount - 1))
@@ -50,16 +55,20 @@ struct PureReadPDFReaderView: View {
                     pageIndex: $currentPageIndex,
                     jumpToken: jumpToken,
                     onToggleChrome: {
-                        withAnimation(.easeInOut(duration: 0.18)) { showChrome.toggle() }
+                        showChrome.toggle()
                     }
                 )
                     .colorInvertIf(appearance == .inverted || appearance == .dark)
-                    .opacity(appearance == .dark ? 0.88 : 1.0)
                     .ignoresSafeArea()
                     .overlay {
                         if appearance == .eyeCare {
                             Color(red: 0.98, green: 0.86, blue: 0.62)
                                 .opacity(0.24)
+                                .ignoresSafeArea()
+                                .allowsHitTesting(false)
+                        } else if appearance == .dark {
+                            Color.black
+                                .opacity(0.12)
                                 .ignoresSafeArea()
                                 .allowsHitTesting(false)
                         }
@@ -76,14 +85,21 @@ struct PureReadPDFReaderView: View {
                 }
             }
 
-            if showChrome {
+            GeometryReader { geo in
                 VStack {
+                    if showChrome {
                     HStack(spacing: 12) {
                         Button { dismiss() } label: {
-                            Image(systemName: "chevron.left").font(.title3.weight(.semibold))
+                            Image(systemName: "chevron.backward")
+                                .font(.title3.weight(.semibold))
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
                         }
+                        .accessibilityLabel("返回")
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(book.name).font(.headline).lineLimit(1)
+                            Text(book.name)
+                                .font(.system(.headline, design: .serif).weight(.semibold))
+                                .lineLimit(1)
                             Text("第 \(currentPageIndex + 1) / \(max(1, pageCount)) 页")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
@@ -93,12 +109,18 @@ struct PureReadPDFReaderView: View {
 
                         Button { showOutlineSheet = true } label: {
                             Image(systemName: "list.bullet")
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
                         }
+                        .accessibilityLabel("目录")
                         .disabled(document == nil)
 
                         Button { showSearchSheet = true } label: {
                             Image(systemName: "magnifyingglass")
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
                         }
+                        .accessibilityLabel("搜索")
                         .disabled(document == nil)
 
                         Menu {
@@ -118,32 +140,50 @@ struct PureReadPDFReaderView: View {
                             } label: {
                                 Label(isOCRRunning ? "OCR 识别中…" : "当前页 Vision OCR", systemImage: "text.viewfinder")
                             }
+                            .disabled(isOCRRunning)
                         } label: {
                             Image(systemName: "ellipsis.circle")
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
                         }
+                        .accessibilityLabel("PDF 选项")
                         .disabled(document == nil)
                     }
-                    .padding()
-                    .background(.ultraThinMaterial)
+                    .buttonStyle(PureReadPressStyle())
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .readingChromeSurface(separator: .bottom)
+                    .transition(PRMotion.chromeTransition(.top, safeAreaInset: geo.safeAreaInsets.top, reduceMotion: reduceMotion))
+                }
 
-                    Spacer()
+                Spacer(minLength: 0)
 
+                if showChrome {
                     VStack(spacing: 8) {
-                        Slider(
-                            value: Binding(
-                                get: { Double(currentPageIndex) },
-                                set: { jumpToPage(Int($0.rounded())) }
-                            ),
-                            in: 0...Double(max(0, pageCount - 1)),
-                            step: 1
-                        )
+                        let displayedPage = scrubbingPageIndex.map { Int($0.rounded()) } ?? currentPageIndex
+                        if pageCount > 1 {
+                            Slider(
+                                value: Binding(
+                                    get: { scrubbingPageIndex ?? Double(currentPageIndex) },
+                                    set: { scrubbingPageIndex = $0 }
+                                ),
+                                in: 0...Double(pageCount - 1),
+                                step: 1,
+                                onEditingChanged: { editing in
+                                    if !editing, let pending = scrubbingPageIndex {
+                                        scrubbingPageIndex = nil
+                                        jumpToPage(Int(pending.rounded()))
+                                    }
+                                }
+                            )
+                        }
                         HStack {
                             Button("上一页") {
                                 jumpToPage(currentPageIndex - 1)
                             }
                             .disabled(currentPageIndex <= 0)
                             Spacer()
-                            Text("\(currentPageIndex + 1) / \(max(1, pageCount))")
+                            Text("\(displayedPage + 1) / \(max(1, pageCount))")
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
                             Spacer()
@@ -154,10 +194,16 @@ struct PureReadPDFReaderView: View {
                         }
                         .font(.footnote.weight(.medium))
                     }
-                    .padding()
-                    .background(.ultraThinMaterial)
+                    .buttonStyle(PureReadPressStyle())
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .readingChromeSurface(separator: .top)
+                    .transition(PRMotion.chromeTransition(.bottom, safeAreaInset: geo.safeAreaInsets.bottom, reduceMotion: reduceMotion))
                 }
+                }
+                .frame(width: geo.size.width, height: geo.size.height)
             }
+            .animation(PRMotion.adaptive(PRMotion.standard, reduceMotion: reduceMotion), value: showChrome)
 
             PureReadDampedEdgeBackOverlay(enabled: true, allowRightEdge: true) {
                 dismiss()
@@ -173,6 +219,19 @@ struct PureReadPDFReaderView: View {
             PureReadDiagnostics.shared.record(.info, category: "reader", message: "打开 PDF：《\(book.name)》")
         }
         .onDisappear {
+            progressSaveTask?.cancel()
+            pdfSearchTask?.cancel()
+            let finalIdx = currentPageIndex
+            let bookUrl = book.bookUrl
+            let store = container.libraryStore
+            Task {
+                try? await store.updateReadingProgress(
+                    bookUrl: bookUrl,
+                    chapterIndex: finalIdx,
+                    chapterPosition: 0,
+                    chapterTitle: "第 \(finalIdx + 1) 页"
+                )
+            }
             container.isReaderPresented = false
             PureReadCrashReporter.shared.setBreadcrumb("bookshelf")
         }
@@ -204,7 +263,10 @@ struct PureReadPDFReaderView: View {
             Button("取消", role: .cancel) {}
         }
         .onChange(of: currentPageIndex) { newIdx in
-            Task {
+            progressSaveTask?.cancel()
+            progressSaveTask = Task {
+                try? await Task.sleep(nanoseconds: 400_000_000)
+                guard !Task.isCancelled else { return }
                 try? await container.libraryStore.updateReadingProgress(
                     bookUrl: book.bookUrl,
                     chapterIndex: newIdx,
@@ -341,29 +403,43 @@ struct PureReadPDFReaderView: View {
     }
 
     private func runPDFSearch() {
+        pdfSearchTask?.cancel()
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let doc = document, !q.isEmpty else { searchHits = []; return }
-        let selections = doc.findString(q, withOptions: .caseInsensitive)
-        searchHits = selections.prefix(80).compactMap { sel in
-            guard let page = sel.pages.first else { return nil }
-            let idx = doc.index(for: page)
-            guard idx != NSNotFound else { return nil }
-            return (idx, sel.string ?? q)
+        let docBox = UncheckedPDFDocumentBox(doc)
+        pdfSearchTask = Task {
+            let hits: [(pageIndex: Int, snippet: String)] = await Task.detached(priority: .userInitiated) {
+                let d = docBox.document
+                let selections = d.findString(q, withOptions: .caseInsensitive)
+                return selections.prefix(80).compactMap { sel in
+                    guard let page = sel.pages.first else { return nil }
+                    let idx = d.index(for: page)
+                    guard idx != NSNotFound else { return nil }
+                    return (idx, sel.string ?? q)
+                }
+            }.value
+            guard !Task.isCancelled else { return }
+            searchHits = hits
         }
     }
 
     private func runOCRForCurrentPage() async {
-        guard let page = document?.page(at: currentPageIndex),
-              let cgImage = PDFVisionOCRService.renderPageToCGImage(page: page, maxDimension: 1800) else { return }
+        guard !isOCRRunning, let page = document?.page(at: currentPageIndex) else { return }
         isOCRRunning = true
         defer { isOCRRunning = false }
-        if let result = await PDFVisionOCRService.shared.recognize(cgImage: cgImage, bookURL: book.bookUrl, pageIndex: currentPageIndex) {
+        let pageBox = PDFVisionOCRService.UncheckedPDFPageBox(page)
+        if let result = await PDFVisionOCRService.shared.recognize(pageBox: pageBox, bookURL: book.bookUrl, pageIndex: currentPageIndex) {
             ocrText = result.text.isEmpty ? "（当前页未检测到可读文字）" : result.text
             showOCRSheet = true
         } else {
             Toast.show("OCR 识别失败，请稍后重试", kind: .warning)
         }
     }
+}
+
+private final class UncheckedPDFDocumentBox: @unchecked Sendable {
+    let document: PDFDocument
+    init(_ document: PDFDocument) { self.document = document }
 }
 
 private extension View {
@@ -435,7 +511,6 @@ private struct PureReadPDFKitRepresentable: UIViewRepresentable {
         view.displayDirection = .vertical
         view.document = document
         context.coordinator.pdfView = view
-        context.coordinator.lastJumpToken = jumpToken
 
         let singleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleSingleTap(_:)))
         singleTap.numberOfTapsRequired = 1

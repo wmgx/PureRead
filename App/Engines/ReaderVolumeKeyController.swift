@@ -1,5 +1,6 @@
 @preconcurrency import AVFoundation
 import MediaPlayer
+import PureReadFoundation
 import SwiftUI
 import UIKit
 
@@ -31,7 +32,7 @@ final class ReaderVolumeKeyController: ObservableObject {
     private let notificationBag = NotificationTokenBag()
 
     private weak var preferredWindow: UIWindow?
-    private var sceneIsActive = true
+    private var sceneIsActive = UIApplication.shared.applicationState == .active
     private var baselineVolume: Float = 0.5
     private var savedOriginalVolume: Float?
     private var didActivateAudioSession = false
@@ -54,13 +55,15 @@ final class ReaderVolumeKeyController: ObservableObject {
         enabled: Bool,
         suspended: Bool,
         invertDirection: Bool,
-        sceneIsActive: Bool = true,
+        sceneIsActive: Bool? = nil,
         window: UIWindow? = nil
     ) {
         isEnabled = enabled
         isSuspended = suspended
         self.invertDirection = invertDirection
-        self.sceneIsActive = sceneIsActive
+        if let sceneIsActive {
+            self.sceneIsActive = sceneIsActive
+        }
         if let window { preferredWindow = window }
         reconcileActivation(restoreVolumeOnDeactivate: !suspended)
     }
@@ -70,12 +73,19 @@ final class ReaderVolumeKeyController: ObservableObject {
         lifecycleGeneration &+= 1
 
         let session = AVAudioSession.sharedInstance()
-        do {
-            try session.setCategory(.ambient, options: [.mixWithOthers])
-            try session.setActive(true)
-            didActivateAudioSession = true
-        } catch {
+        // 若朗读引擎或氛围白噪音已将音频会话配置为 .playback，绝不降级为 .ambient，
+        // 否则在实体静音键开启时会瞬间导致朗读无声，同时破坏锁屏后台播放。
+        if session.category == .playback {
             didActivateAudioSession = false
+        } else {
+            do {
+                try session.setCategory(.ambient, options: [.mixWithOthers])
+                try session.setActive(true)
+                PureReadAudioSessionCoordinator.shared.acquire(owner: "volumeKey")
+                didActivateAudioSession = true
+            } catch {
+                didActivateAudioSession = false
+            }
         }
 
         volumeViewHost.attachIfNeeded(in: preferredWindow)
@@ -126,9 +136,8 @@ final class ReaderVolumeKeyController: ObservableObject {
             didActivateAudioSession = false
             let session = AVAudioSession.sharedInstance()
             // Never tear down an audio session that TTS or another playback owner has taken over.
-            if session.category == .ambient {
-                try? session.setActive(false, options: .notifyOthersOnDeactivation)
-            }
+            let canDeactivate = session.category == .ambient
+            PureReadAudioSessionCoordinator.shared.release(owner: "volumeKey", deactivateIfIdle: canDeactivate)
         }
     }
 

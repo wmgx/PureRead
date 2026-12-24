@@ -1171,7 +1171,8 @@ final class WiFiTransferServer: @unchecked Sendable {
     ['dragleave','drop'].forEach(ev=>dropzone.addEventListener(ev,e=>{e.preventDefault();dropzone.classList.remove('drag');}));
     dropzone.addEventListener('drop',e=>{enqueueFiles(e.dataTransfer.files);});
     refreshStatus();
-    setInterval(refreshStatus, 4000);
+    setInterval(()=>{if(!document.hidden){refreshStatus();}}, 8000);
+    document.addEventListener('visibilitychange',()=>{if(!document.hidden){refreshStatus();}});
     </script>
     </body>
     </html>

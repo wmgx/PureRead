@@ -35,6 +35,9 @@ struct PureReadBookshelfView: View {
 
     @EnvironmentObject private var container: PureReadAppContainer
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var groupSelection
+    @Namespace private var filterSelection
     @Environment(\.pureReadRootEdgeBack) private var parentRootEdgeBack
     @AppStorage("pureread.bookshelfGrid") private var isGrid = true
     @AppStorage("pureread.bookshelfLayout") private var layoutRaw = LayoutStyle.grid3.rawValue
@@ -132,7 +135,7 @@ struct PureReadBookshelfView: View {
             isSelecting = false
             selectedURLs.removeAll()
         } else if showSearchBar {
-            withAnimation(.easeInOut(duration: 0.18)) {
+            withAnimation(PRMotion.snappy) {
                 showSearchBar = false
                 query = ""
                 shelfSearchFocused = false
@@ -154,9 +157,9 @@ struct PureReadBookshelfView: View {
         }
     }
 
-    private var bookshelfHeaderMenu: AnyView {
-        AnyView(
-            Menu {
+    @ViewBuilder
+    private var bookshelfHeaderMenu: some View {
+        Menu {
                 Section {
                     Button {
                         showImporter = true
@@ -230,12 +233,11 @@ struct PureReadBookshelfView: View {
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("bookshelf.moreMenuButton")
-        )
     }
 
-    private var bookshelfMainContent: AnyView {
-        AnyView(
-            VStack(spacing: 0) {
+    @ViewBuilder
+    private var bookshelfMainContent: some View {
+        VStack(spacing: 0) {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 0) {
                         bookshelfHeaderAndFiltersSection
@@ -267,12 +269,11 @@ struct PureReadBookshelfView: View {
                     isGrid = style.isGrid
                 }
             }
-        )
     }
 
-    private var bookshelfHeaderAndFiltersSection: AnyView {
-        AnyView(
-            VStack(alignment: .leading, spacing: 0) {
+    @ViewBuilder
+    private var bookshelfHeaderAndFiltersSection: some View {
+        VStack(alignment: .leading, spacing: 0) {
                 PureReadPageHeader(title: isSelecting ? "已选 \(selectedURLs.count) 本" : "书架") {
                     if isSelecting {
                         Button("完成") {
@@ -299,7 +300,7 @@ struct PureReadBookshelfView: View {
                         }
 
                         Button {
-                            withAnimation(.easeInOut(duration: 0.18)) {
+                            withAnimation(PRMotion.snappy) {
                                 showSearchBar.toggle()
                                 if showSearchBar {
                                     shelfSearchFocused = true
@@ -323,46 +324,46 @@ struct PureReadBookshelfView: View {
                 }
 
                 if !container.books.isEmpty {
+                    if activeGroupID == nil && filter == .all && query.isEmpty && !isSelecting,
+                       let recent = filteredBooks.lazy.filter({ $0.lastReadAt != nil }).max(by: {
+                           ($0.lastReadAt ?? .distantPast) < ($1.lastReadAt ?? .distantPast)
+                       }) {
+                        continueReadingHeroCard(recent)
+                    }
                     if !container.bookGroups.isEmpty {
                         customGroupTabsBar
                     }
                     filterChipsBar
-                    if activeGroupID == nil && filter == .all && query.isEmpty && !isSelecting && filteredBooks.count >= 4,
-                       let heroBook = filteredBooks.first {
-                        continueReadingHeroCard(heroBook)
-                    }
                     sectionSummaryRow
                 }
             }
-        )
     }
 
-    private var bookshelfBodySection: AnyView {
+    @ViewBuilder
+    private var bookshelfBodySection: some View {
         if container.books.isEmpty {
-            return AnyView(emptyState.padding(.top, 56))
+            emptyState.padding(.top, 56)
         } else if filteredBooks.isEmpty {
-            return AnyView(
-                VStack(spacing: 10) {
-                    Image(systemName: "books.vertical")
-                        .font(.title2)
-                        .foregroundStyle(ReadingTheme.secondaryInk)
-                    Text("当前筛选下暂无书籍")
-                        .font(.subheadline)
-                        .foregroundStyle(ReadingTheme.secondaryInk)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 80)
-            )
+            VStack(spacing: 10) {
+                Image(systemName: "books.vertical")
+                    .font(.title2)
+                    .foregroundStyle(ReadingTheme.secondaryInk)
+                Text("当前筛选下暂无书籍")
+                    .font(.subheadline)
+                    .foregroundStyle(ReadingTheme.secondaryInk)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 80)
         } else if layoutStyle.isGrid {
-            return AnyView(gridContent)
+            gridContent
         } else {
-            return AnyView(listContent)
+            listContent
         }
     }
 
-    private func attachBookshelfDialogs(to base: AnyView) -> AnyView {
-        AnyView(
-            base
+    @ViewBuilder
+    private func attachBookshelfDialogs<Content: View>(to base: Content) -> some View {
+        base
                 .confirmationDialog("移出书架", isPresented: Binding(
                     get: { pendingDeleteBook != nil },
                     set: { if !$0 { pendingDeleteBook = nil } }
@@ -392,12 +393,11 @@ struct PureReadBookshelfView: View {
                 } message: {
                     Text("将从书架移除所选书籍及其本地缓存记录，删除后不可恢复。")
                 }
-        )
     }
 
-    private func attachBookshelfPrimarySheets(to base: AnyView) -> AnyView {
-        AnyView(
-            base
+    @ViewBuilder
+    private func attachBookshelfPrimarySheets<Content: View>(to base: Content) -> some View {
+        base
                 .sheet(isPresented: $showImporter) {
                     PureReadDocumentPicker(
                         contentTypes: PureReadDocumentPicker.allImportableTypes,
@@ -434,12 +434,11 @@ struct PureReadBookshelfView: View {
                     PureReadBookGroupManagerSheet()
                         .environmentObject(container)
                 }
-        )
     }
 
-    private func attachBookshelfSecondarySheetsAndNavigation(to base: AnyView) -> AnyView {
-        AnyView(
-            base
+    @ViewBuilder
+    private func attachBookshelfSecondarySheetsAndNavigation<Content: View>(to base: Content) -> some View {
+        base
                 .sheet(isPresented: $showPrivateShelf, onDismiss: {
                     if let next = pendingReaderBook {
                         pendingReaderBook = nil
@@ -491,7 +490,6 @@ struct PureReadBookshelfView: View {
                 } message: {
                     Text(container.statusBanner ?? "")
                 }
-        )
     }
 
     private var searchBar: some View {
@@ -521,15 +519,20 @@ struct PureReadBookshelfView: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 24) {
                 groupTabButton(title: "全部", isSelected: activeGroupID == nil) {
-                    withAnimation(.easeInOut(duration: 0.16)) { activeGroupID = nil }
+                    guard activeGroupID != nil else { return }
+                    PRHaptics.selection()
+                    activeGroupID = nil
                 }
                 ForEach(container.bookGroups) { group in
                     groupTabButton(title: group.name, isSelected: activeGroupID == group.id) {
-                        withAnimation(.easeInOut(duration: 0.16)) { activeGroupID = group.id }
+                        guard activeGroupID != group.id else { return }
+                        PRHaptics.selection()
+                        activeGroupID = group.id
                     }
                 }
             }
             .padding(.horizontal, 20)
+            .animation(PRMotion.adaptive(PRMotion.snappy, reduceMotion: reduceMotion), value: activeGroupID)
         }
         .padding(.bottom, 12)
     }
@@ -540,14 +543,23 @@ struct PureReadBookshelfView: View {
                 Text(title)
                     .font(.subheadline.weight(isSelected ? .semibold : .regular))
                     .foregroundStyle(isSelected ? ReadingTheme.ink : ReadingTheme.secondaryInk)
-                Rectangle()
-                    .fill(isSelected ? ReadingTheme.accent : Color.clear)
-                    .frame(height: 2)
-                    .clipShape(Capsule())
+                Color.clear.frame(height: 2)
+                    .overlay {
+                        if isSelected {
+                            if reduceMotion {
+                                Capsule().fill(ReadingTheme.accent)
+                            } else {
+                                Capsule().fill(ReadingTheme.accent)
+                                    .matchedGeometryEffect(id: "underline", in: groupSelection)
+                                    .transition(.identity)
+                            }
+                        }
+                    }
             }
             .frame(minHeight: 36)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PureReadPressStyle(preparesHaptics: true))
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
     private var filterChipsBar: some View {
@@ -558,10 +570,10 @@ struct PureReadBookshelfView: View {
                     let num = count(for: item)
                     if item == .all || item == .reading || item == .local || item == .finished || num > 0 {
                         Button {
-                            withAnimation(.easeInOut(duration: 0.16)) {
-                                activeGroupID = nil
-                                filter = item
-                            }
+                            guard !selected else { return }
+                            PRHaptics.selection()
+                            activeGroupID = nil
+                            filter = item
                         } label: {
                             HStack(spacing: 4) {
                                 Text(item.rawValue)
@@ -572,17 +584,35 @@ struct PureReadBookshelfView: View {
                                 }
                             }
                             .font(.caption.weight(selected ? .semibold : .medium))
-                            .foregroundStyle(selected ? ReadingTheme.canvas : ReadingTheme.ink)
+                            .foregroundStyle(selected ? ReadingTheme.onAccent : ReadingTheme.ink)
                             .padding(.horizontal, 12)
                             .frame(minHeight: 32)
-                            .background(selected ? ReadingTheme.ink : ReadingTheme.flatCard, in: Capsule())
+                            .background {
+                                Capsule().fill(ReadingTheme.flatCard)
+                                if selected {
+                                    if reduceMotion {
+                                        Capsule().fill(ReadingTheme.accentFill)
+                                    } else {
+                                        Capsule().fill(ReadingTheme.accentFill)
+                                            .matchedGeometryEffect(id: "capsule", in: filterSelection)
+                                            .transition(.identity)
+                                    }
+                                }
+                            }
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(PureReadPressStyle(preparesHaptics: true))
+                        .accessibilityLabel(item.rawValue)
+                        .accessibilityValue("\(num) 本")
+                        .accessibilityAddTraits(selected ? .isSelected : [])
                     }
                 }
             }
             .padding(.horizontal, 20)
-            .padding(.bottom, 16)
+            .padding(.bottom, 6)
+            .animation(PRMotion.adaptive(PRMotion.snappy, reduceMotion: reduceMotion), value: filter)
+            .animation(PRMotion.adaptive(PRMotion.snappy, reduceMotion: reduceMotion), value: activeGroupID == nil)
         }
     }
 
@@ -590,62 +620,63 @@ struct PureReadBookshelfView: View {
         Button {
             handleTap(book)
         } label: {
-            HStack(spacing: 16) {
+            HStack(spacing: 18) {
                 PureReadBookCoverView(
                     title: book.name,
                     author: book.author,
                     coverURL: book.customCoverUrl ?? book.coverUrl,
-                    cornerRadius: 4
+                    cornerRadius: 5
                 )
-                .frame(width: 72, height: 102)
+                .frame(width: 78, height: 111)
+                .shadow(color: .black.opacity(0.22), radius: 10, x: 1, y: 5)
+                .accessibilityHidden(true)
 
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("最近阅读")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(ReadingTheme.secondaryInk)
+                VStack(alignment: .leading, spacing: 7) {
+                    Label("继续阅读", systemImage: "bookmark")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(ReadingTheme.accent)
                     Text(book.name)
-                        .font(.headline)
+                        .font(.system(.title2, design: .serif).weight(.semibold))
                         .foregroundStyle(ReadingTheme.ink)
-                        .lineLimit(1)
-                    Text(book.currentChapterTitle ?? (book.author.isEmpty ? "开始阅读" : book.author))
-                        .font(.caption)
-                        .foregroundStyle(ReadingTheme.secondaryInk)
-                        .lineLimit(1)
-                    progressBar(for: book)
-                        .padding(.top, 2)
-                    HStack {
-                        Text(percentageProgressLabel(for: book))
-                            .font(.caption2.monospacedDigit())
+                        .lineLimit(2)
+                    if let subtitle = book.currentChapterTitle ?? (book.author.isEmpty ? nil : book.author) {
+                        Text(subtitle)
+                            .font(.footnote)
                             .foregroundStyle(ReadingTheme.secondaryInk)
-                        Spacer()
-                        let isFreshUnread = book.lastReadAt == nil && book.currentChapterIndex == 0 && book.status != .finished
-                        Text(isFreshUnread ? "开始阅读" : "继续阅读")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(ReadingTheme.canvas)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 5)
-                            .background(ReadingTheme.ink, in: Capsule())
+                            .lineLimit(1)
                     }
-                    .padding(.top, 2)
+                    HStack(spacing: 10) {
+                        progressBar(for: book)
+                            .accessibilityHidden(true)
+                        Text(progressPositionLabel(for: book))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(ReadingTheme.secondaryInk)
+                    }
+                    .padding(.top, 3)
                 }
+                Image(systemName: "arrow.right")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(ReadingTheme.accent)
+                    .accessibilityHidden(true)
             }
             .padding(16)
-            .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-            .padding(.horizontal, 20)
-            .padding(.bottom, 24)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(ReadingTheme.accentSoft, in: RoundedRectangle(cornerRadius: 20))
+            .multilineTextAlignment(.leading)
         }
-        .buttonStyle(.plain)
-        .contextMenu {
-            if !isSelecting { bookContextMenu(for: book) }
-        }
+        .buttonStyle(PureReadPressStyle(scale: 0.988))
+        .contextMenu { bookContextMenu(for: book) }
+        .padding(.horizontal, 20)
+        .padding(.bottom, 22)
     }
 
     private var sectionSummaryRow: some View {
         HStack(alignment: .center, spacing: 8) {
             VStack(alignment: .leading, spacing: 4) {
                 Text(activeSectionTitle)
-                    .font(.title3.weight(.semibold))
+                    .font(.system(.title3, design: .serif).weight(.semibold))
                     .foregroundStyle(ReadingTheme.ink)
+                    .accessibilityAddTraits(.isHeader)
                 Text("\(filteredBooks.count) 本 · \(sortMode.rawValue)")
                     .font(.caption)
                     .foregroundStyle(ReadingTheme.secondaryInk)
@@ -653,7 +684,7 @@ struct PureReadBookshelfView: View {
             Spacer()
             HStack(spacing: 4) {
                 Button {
-                    withAnimation(.easeInOut(duration: 0.18)) {
+                    withAnimation(PRMotion.snappy) {
                         layoutRaw = layoutStyle == .grid3 ? LayoutStyle.grid4.rawValue : LayoutStyle.grid3.rawValue
                         isGrid = true
                     }
@@ -668,7 +699,7 @@ struct PureReadBookshelfView: View {
                 .accessibilityLabel("网格布局")
 
                 Button {
-                    withAnimation(.easeInOut(duration: 0.18)) {
+                    withAnimation(PRMotion.snappy) {
                         layoutRaw = layoutStyle == .list ? LayoutStyle.compactList.rawValue : LayoutStyle.list.rawValue
                         isGrid = false
                     }
@@ -698,10 +729,10 @@ struct PureReadBookshelfView: View {
                     RoundedRectangle(cornerRadius: 18, style: .continuous)
                         .strokeBorder(ReadingTheme.separator, lineWidth: 0.8)
                 }
-            Text("纯阅书架空空如也")
-                .font(.title3.weight(.semibold))
+            Text("书架还没有书")
+                .font(.system(.title2, design: .serif).weight(.semibold))
                 .foregroundStyle(ReadingTheme.ink)
-            Text("支持导入 TXT / EPUB / PDF / DOCX / MOBI / 漫画或 ZIP 书籍与备份包，也可导入书源后在线找书阅读。")
+            Text("导入一本书开始阅读，或添加书源在线找书。")
                 .font(.subheadline)
                 .foregroundStyle(ReadingTheme.secondaryInk)
                 .multilineTextAlignment(.center)
@@ -741,9 +772,7 @@ struct PureReadBookshelfView: View {
                 } label: {
                     HStack(spacing: compact ? 12 : 14) {
                         if isSelecting {
-                            Image(systemName: selectedURLs.contains(book.bookUrl) ? "checkmark.circle.fill" : "circle")
-                                .font(.title3)
-                                .foregroundStyle(ReadingTheme.accent)
+                            selectionMark(for: book)
                         }
                         PureReadBookCoverView(
                             title: book.name,
@@ -753,6 +782,7 @@ struct PureReadBookshelfView: View {
                             showsTitleOverlay: !compact
                         )
                         .frame(width: compact ? 40 : 52, height: compact ? 56 : 74)
+                        .accessibilityHidden(true)
 
                         VStack(alignment: .leading, spacing: compact ? 3 : 5) {
                             HStack(spacing: 6) {
@@ -797,7 +827,8 @@ struct PureReadBookshelfView: View {
                     .padding(.vertical, compact ? 10 : 12)
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(PureReadPressStyle(scale: 0.986, preparesHaptics: isSelecting))
+                .accessibilityAddTraits(isSelecting && selectedURLs.contains(book.bookUrl) ? .isSelected : [])
                 .contextMenu {
                     if !isSelecting { bookContextMenu(for: book) }
                 }
@@ -837,12 +868,13 @@ struct PureReadBookshelfView: View {
                                 coverURL: book.customCoverUrl ?? book.coverUrl,
                                 cornerRadius: 4
                             )
-                            .aspectRatio(0.70, contentMode: .fit)
+                            .aspectRatio(0.74, contentMode: .fit)
+                            .frame(maxWidth: .infinity)
+                            .prCoverDepth()
+                            .accessibilityHidden(true)
 
                             if isSelecting {
-                                Image(systemName: selectedURLs.contains(book.bookUrl) ? "checkmark.circle.fill" : "circle")
-                                    .font(.title3)
-                                    .foregroundStyle(ReadingTheme.accent)
+                                selectionMark(for: book)
                                     .background(Circle().fill(ReadingTheme.surface))
                                     .padding(6)
                             } else if book.unreadUpdateCount > 0 {
@@ -865,11 +897,7 @@ struct PureReadBookshelfView: View {
 
                         Spacer().frame(height: isCompact4 ? 7 : 9)
 
-                        Text(book.name)
-                            .font(.system(size: isCompact4 ? 11.5 : 13, weight: .semibold))
-                            .foregroundStyle(ReadingTheme.ink)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.leading)
+                        gridBookTitle(book.name, isCompact4: isCompact4)
 
                         Spacer().frame(height: 2)
 
@@ -884,13 +912,15 @@ struct PureReadBookshelfView: View {
 
                         Spacer().frame(height: 6)
 
-                        Text(percentageProgressLabel(for: book))
+                        Text(progressPositionLabel(for: book))
                             .font(.system(size: isCompact4 ? 10 : 10.5).monospacedDigit())
                             .foregroundStyle(ReadingTheme.secondaryInk)
                             .lineLimit(1)
                     }
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(PureReadPressStyle(scale: 0.986, preparesHaptics: isSelecting))
+                .accessibilityAddTraits(isSelecting && selectedURLs.contains(book.bookUrl) ? .isSelected : [])
                 .contextMenu {
                     if !isSelecting { bookContextMenu(for: book) }
                 }
@@ -899,12 +929,48 @@ struct PureReadBookshelfView: View {
         .padding(.horizontal, 20)
     }
 
+    @ViewBuilder
+    private func gridBookTitle(_ title: String, isCompact4: Bool) -> some View {
+        let styled = Text(title)
+            .font(.system(size: isCompact4 ? 11.5 : 13, weight: .semibold))
+            .foregroundStyle(ReadingTheme.ink)
+            .multilineTextAlignment(.leading)
+        if #available(iOS 16.0, *) {
+            styled
+                .lineLimit(2, reservesSpace: true)
+                .frame(maxWidth: .infinity, alignment: .topLeading)
+        } else {
+            styled
+                .lineLimit(2)
+                .frame(maxWidth: .infinity, minHeight: isCompact4 ? 28 : 32, alignment: .topLeading)
+        }
+    }
+
+    private func selectionMark(for book: PureReadBook) -> some View {
+        let selected = selectedURLs.contains(book.bookUrl)
+        return ZStack {
+            Image(systemName: "circle").opacity(selected ? 0 : 1)
+            if selected {
+                Image(systemName: "checkmark.circle.fill")
+                    .transition(reduceMotion ? .opacity : .scale(scale: 0.72).combined(with: .opacity))
+            }
+        }
+        .font(.title3)
+        .foregroundStyle(ReadingTheme.accent)
+        .animation(PRMotion.adaptive(PRMotion.expressive, reduceMotion: reduceMotion), value: selected)
+        .accessibilityHidden(true)
+    }
+
     private var batchActionBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 14) {
                 Button("全选") {
-                    selectedURLs = Set(filteredBooks.map(\.bookUrl))
+                    let visibleURLs = Set(filteredBooks.map(\.bookUrl))
+                    guard selectedURLs != visibleURLs else { return }
+                    PRHaptics.selection()
+                    selectedURLs = visibleURLs
                 }
+                .buttonStyle(PureReadPressStyle(preparesHaptics: true))
                 .font(.subheadline)
 
                 Button {
@@ -1020,6 +1086,7 @@ struct PureReadBookshelfView: View {
 
     private func handleTap(_ book: PureReadBook) {
         if isSelecting {
+            PRHaptics.selection()
             if selectedURLs.contains(book.bookUrl) {
                 selectedURLs.remove(book.bookUrl)
             } else {
@@ -1120,17 +1187,13 @@ struct PureReadBookshelfView: View {
         .frame(height: 3)
     }
 
-    private func percentageProgressLabel(for book: PureReadBook) -> String {
+    private func progressPositionLabel(for book: PureReadBook) -> String {
         if book.status == .finished { return "已读完" }
-        if book.lastReadAt == nil && book.currentChapterIndex == 0 {
-            return "尚未阅读"
-        }
-        if book.totalChapters > 0 {
-            let pct = Int((Double(book.currentChapterIndex + 1) / Double(book.totalChapters) * 100).rounded())
-            return "已读 \(min(100, max(1, pct)))%"
-        }
-        if book.lastReadAt != nil { return "在读" }
-        return "尚未阅读"
+        if book.lastReadAt == nil && book.currentChapterIndex == 0 { return "尚未阅读" }
+        if book.totalChapters <= 0 { return "在读" }
+        let index = min(book.totalChapters, max(1, book.currentChapterIndex + 1))
+        let unit = book.kind == .localPDF || book.kind == .localComic ? "页" : "章"
+        return "第 \(index) / \(book.totalChapters) \(unit)"
     }
 
     private func chapterProgressLabel(for book: PureReadBook) -> String {
@@ -1256,6 +1319,7 @@ struct PureReadPrivateBookshelfSheet: View {
                                         cornerRadius: 4
                                     )
                                     .frame(width: 40, height: 56)
+                                    .accessibilityHidden(true)
                                     VStack(alignment: .leading, spacing: 4) {
                                         Text(book.name).font(.subheadline.weight(.semibold))
                                         Text(book.author.isEmpty ? "未知作者" : book.author)

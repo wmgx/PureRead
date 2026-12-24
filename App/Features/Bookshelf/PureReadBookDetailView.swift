@@ -1,6 +1,8 @@
+import PureReadAI
 import PureReadFoundation
 import PureReadLocalBook
 import PureReadModels
+import PureReadStorage
 import SwiftUI
 
 /// 书籍详情页（书架与找书共用）：真封面、可点作者查同作者作品、换源、听书、下载选项面板、编辑书籍元信息、私密书架、划线书签足迹、AI 档案入口与完整可搜索目录。
@@ -25,18 +27,23 @@ struct PureReadBookDetailView: View {
     @State private var showFullTOCSheet = false
     @State private var showEditInfoSheet = false
     @State private var showAuthorWorksSheet = false
-    @State private var showAICompanionSheet = false
+    @State private var bookGenre: PureReadBookGenre?
     @State private var showAudioSheet = false
     @State private var showFootprintSheet = false
     @State private var audioChapterBody = ""
     @State private var currentBookOverride: PureReadBook? = nil
     @State private var pendingReaderChapterIndex: Int? = nil
+    @State private var pendingReaderCorpusAnchor: CorpusAnchor? = nil
+    @State private var activeReaderInitialAnchor: CorpusAnchor? = nil
     @State private var pendingReaderBookTarget: PureReadBook? = nil
     @State private var pendingOpenFullTOC = false
     @State private var isExportingBook = false
     @State private var exportedShareURL: URL? = nil
     @State private var pendingExportFormat: PureReadBookExportFormat? = nil
     @State private var downloadedChapterIndices: Set<Int> = []
+    private var canonicalHighlightCount: Int {
+        highlights.count
+    }
 
     private var savedBook: PureReadBook? {
         container.books.first { $0.bookUrl == (currentBookOverride?.bookUrl ?? book.bookUrl) }
@@ -150,6 +157,7 @@ struct PureReadBookDetailView: View {
         .task {
             await loadTOCPreview()
             await loadFootprints()
+            await loadGenre()
             await refreshDownloadedIndices()
         }
         .readingPushDestination(item: $activeReaderBook) { target in
@@ -159,7 +167,18 @@ struct PureReadBookDetailView: View {
             case .localComic:
                 PureReadComicReaderView(book: target).environmentObject(container)
             default:
-                PureReadReaderView(book: target, usesNavigationPush: true).environmentObject(container)
+                PureReadReaderView(
+                    book: target,
+                    usesNavigationPush: true,
+                    initialCorpusAnchor: activeReaderInitialAnchor
+                )
+                .environmentObject(container)
+            }
+        }
+        .onChange(of: activeReaderBook) { nextBook in
+            if nextBook == nil {
+                activeReaderInitialAnchor = nil
+                Task { await loadFootprints() }
             }
         }
         .sheet(isPresented: $showChangeSourceSheet) {
@@ -173,7 +192,10 @@ struct PureReadBookDetailView: View {
                     updated.currentChapterIndex = targetIndex
                     currentBookOverride = updated
                     chapters = newChapters
-                    Task { await refreshDownloadedIndices() }
+                    Task {
+                        await refreshDownloadedIndices()
+                        await loadFootprints()
+                    }
                     Toast.show("已切换至「\(newBook.originName)」")
                 }
             )
@@ -196,6 +218,7 @@ struct PureReadBookDetailView: View {
                 chapters: chapters,
                 currentChapterIndex: displayBook.currentChapterIndex
             ) { idx in
+                pendingReaderCorpusAnchor = nil
                 pendingReaderChapterIndex = idx
                 showFullTOCSheet = false
             }
@@ -216,21 +239,6 @@ struct PureReadBookDetailView: View {
             }
             .environmentObject(container)
         }
-        .sheet(isPresented: $showAICompanionSheet, onDismiss: flushPendingModalNavigation) {
-            PureReadAICompanionSheet(
-                book: displayBook,
-                chapters: chapters,
-                chapterTitle: chapters.indices.contains(displayBook.currentChapterIndex) ? chapters[displayBook.currentChapterIndex].title : displayBook.name,
-                chapterIndex: displayBook.currentChapterIndex,
-                chapterBody: "",
-                initialExcerpt: nil,
-                onJumpToChapter: { idx in
-                    pendingReaderChapterIndex = idx
-                    showAICompanionSheet = false
-                }
-            )
-            .environmentObject(container)
-        }
         .sheet(isPresented: $showFootprintSheet, onDismiss: flushPendingModalNavigation) {
             footprintListSheet
         }
@@ -240,7 +248,7 @@ struct PureReadBookDetailView: View {
                 book: displayBook,
                 chapterTitle: chapters.indices.contains(displayBook.currentChapterIndex) ? chapters[displayBook.currentChapterIndex].title : displayBook.name,
                 chapterBody: audioChapterBody,
-                onRequestNextChapter: nil,
+                onRequestNextChapter: container.listeningChapterLoader(book: displayBook, chapters: chapters),
                 onOpenTOC: {
                     pendingOpenFullTOC = true
                     showAudioSheet = false
@@ -271,10 +279,13 @@ struct PureReadBookDetailView: View {
                 cornerRadius: 10
             )
             .frame(width: 96, height: 132)
+            .shadow(color: .black.opacity(0.18), radius: 10, x: 1, y: 4)
+            .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 8) {
                 Text(displayBook.name)
-                    .font(.title3.weight(.semibold))
+                    .font(.system(.title, design: .serif).weight(.semibold))
+                    .accessibilityAddTraits(.isHeader)
                     .foregroundStyle(ReadingTheme.ink)
                     .lineLimit(2)
 
@@ -471,7 +482,7 @@ struct PureReadBookDetailView: View {
                     .lineLimit(introExpanded ? nil : 4)
                 if introText.count > 90 {
                     Button(introExpanded ? "收起" : "展开全部") {
-                        withAnimation(.easeInOut(duration: 0.18)) { introExpanded.toggle() }
+                        withAnimation(PRMotion.snappy) { introExpanded.toggle() }
                     }
                     .font(.caption.weight(.medium))
                     .foregroundStyle(ReadingTheme.secondaryInk)
@@ -488,40 +499,71 @@ struct PureReadBookDetailView: View {
     }
 
     private var footprintAndAICards: some View {
-        HStack(spacing: 10) {
+        VStack(alignment: .leading, spacing: 12) {
+            // 紧凑划线与书签足迹条
             Button {
                 showFootprintSheet = true
             } label: {
-                VStack(alignment: .leading, spacing: 4) {
-                    Label("划线与书签", systemImage: "bookmark")
-                        .font(.caption.weight(.semibold))
+                HStack(spacing: 10) {
+                    Image(systemName: "bookmark")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(ReadingTheme.accent)
+                    Text("划线与书签")
+                        .font(.subheadline.weight(.semibold))
                         .foregroundStyle(ReadingTheme.ink)
-                    Text("\(highlights.count) 条划线 · \(bookmarks.count) 书签")
-                        .font(.caption2.monospacedDigit())
+                    Spacer()
+                    Text("\(canonicalHighlightCount) 条划线 · \(bookmarks.count) 书签")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(ReadingTheme.secondaryInk)
+                    Image(systemName: "chevron.right")
+                        .font(.caption2)
                         .foregroundStyle(ReadingTheme.secondaryInk)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(12)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 11)
                 .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             }
             .buttonStyle(.plain)
 
-            Button {
-                showAICompanionSheet = true
-            } label: {
-                VStack(alignment: .leading, spacing: 4) {
-                    Label("AI 人物与前情", systemImage: "sparkles")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(ReadingTheme.ink)
-                    Text("人物小传与问答")
-                        .font(.caption2)
-                        .foregroundStyle(ReadingTheme.secondaryInk)
+            genreRow
+        }
+    }
+
+    /// 书籍类型：影响 AI 回顾/问答的防剧透与现实知识策略，可手动修正。
+    private var genreRow: some View {
+        Menu {
+            ForEach(PureReadBookGenre.allCases) { genre in
+                Button {
+                    bookGenre = genre
+                    let key = PureReadAppContainer.companionBookKey(for: displayBook)
+                    Task { await container.companionEngine.setGenreManually(genre, bookKey: key) }
+                } label: {
+                    if genre == bookGenre {
+                        Label(genre.displayName, systemImage: "checkmark")
+                    } else {
+                        Text(genre.displayName)
+                    }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(12)
-                .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             }
-            .buttonStyle(.plain)
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: "tag")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(ReadingTheme.accent)
+                Text("书籍类型")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(ReadingTheme.ink)
+                Spacer()
+                Text(bookGenre?.displayName ?? "未识别")
+                    .font(.caption)
+                    .foregroundStyle(ReadingTheme.secondaryInk)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.caption2)
+                    .foregroundStyle(ReadingTheme.secondaryInk)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 11)
+            .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
     }
 
@@ -715,6 +757,7 @@ struct PureReadBookDetailView: View {
                     } else {
                         ForEach(bookmarks) { bm in
                             Button {
+                                pendingReaderCorpusAnchor = nil
                                 pendingReaderChapterIndex = bm.chapterIndex
                                 showFootprintSheet = false
                             } label: {
@@ -728,20 +771,43 @@ struct PureReadBookDetailView: View {
                         }
                     }
                 }
-                Section("划线与想法（\(highlights.count)）") {
+                Section("划线与想法（\(canonicalHighlightCount)）") {
                     if highlights.isEmpty {
                         Text("暂无划线").font(.caption).foregroundStyle(ReadingTheme.secondaryInk)
                     } else {
                         ForEach(highlights) { hl in
                             Button {
+                                pendingReaderCorpusAnchor = nil
                                 pendingReaderChapterIndex = hl.chapterIndex
                                 showFootprintSheet = false
                             } label: {
-                                VStack(alignment: .leading, spacing: 4) {
+                                VStack(alignment: .leading, spacing: 5) {
                                     Text(hl.chapterTitle).font(.caption2).foregroundStyle(ReadingTheme.secondaryInk)
-                                    Text(hl.quote).font(.subheadline).lineLimit(3)
-                                    if !hl.note.isEmpty {
-                                        Text("想法：\(hl.note)").font(.caption).foregroundStyle(ReadingTheme.coral)
+                                    Text(hl.quote).font(.subheadline).lineLimit(3).foregroundStyle(ReadingTheme.ink)
+                                    if !hl.note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text("想法")
+                                                .font(.caption2.weight(.semibold))
+                                                .foregroundStyle(ReadingTheme.coral)
+                                            PureReadMarkdownText(
+                                                hl.note,
+                                                font: .caption,
+                                                lineSpacing: 3.5,
+                                                foregroundColor: ReadingTheme.coral
+                                            )
+                                        }
+                                    }
+                                    let cleanTags = hl.tags.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                                    if !cleanTags.isEmpty {
+                                        PureReadTagChipsStrip(items: cleanTags, id: \.self, spacing: 5) { tag in
+                                            Text("#\(tag)")
+                                                .font(.system(size: 10.5, weight: .medium))
+                                                .foregroundStyle(ReadingTheme.accent)
+                                                .padding(.horizontal, 7)
+                                                .padding(.vertical, 2.5)
+                                                .background(ReadingTheme.accentSoft, in: Capsule())
+                                        }
+                                        .padding(.top, 2)
                                     }
                                 }
                             }
@@ -788,6 +854,7 @@ struct PureReadBookDetailView: View {
     }
 
     private func openForReading() {
+        activeReaderInitialAnchor = nil
         Task {
             if !isOnShelf {
                 await container.upsertBook(displayBook)
@@ -818,12 +885,15 @@ struct PureReadBookDetailView: View {
         showAudioSheet = true
     }
 
-    private func openAtChapter(_ index: Int) {
+    private func openAtChapter(_ index: Int, preservingAnchor: Bool = false) {
+        if !preservingAnchor {
+            activeReaderInitialAnchor = nil
+        }
         Task {
             var target = displayBook
             target.currentChapterIndex = index
             await container.upsertBook(target)
-            if let onOpenReader {
+            if !preservingAnchor, let onOpenReader {
                 onOpenReader(target)
             } else {
                 activeReaderBook = target
@@ -833,17 +903,26 @@ struct PureReadBookDetailView: View {
 
     private func flushPendingModalNavigation() {
         if let idx = pendingReaderChapterIndex {
+            let anchor = pendingReaderCorpusAnchor
             pendingReaderChapterIndex = nil
-            openAtChapter(idx)
+            pendingReaderCorpusAnchor = nil
+            activeReaderInitialAnchor = anchor
+            openAtChapter(idx, preservingAnchor: anchor != nil)
         } else if let target = pendingReaderBookTarget {
             pendingReaderBookTarget = nil
+            pendingReaderCorpusAnchor = nil
+            activeReaderInitialAnchor = nil
             openAtBook(target)
         } else if pendingOpenFullTOC {
             pendingOpenFullTOC = false
+            pendingReaderCorpusAnchor = nil
             showFullTOCSheet = true
         } else if let format = pendingExportFormat {
             pendingExportFormat = nil
+            pendingReaderCorpusAnchor = nil
             Task { await exportBook(format: format) }
+        } else {
+            pendingReaderCorpusAnchor = nil
         }
     }
 
@@ -877,6 +956,7 @@ struct PureReadBookDetailView: View {
     }
 
     private func openAtBook(_ target: PureReadBook) {
+        activeReaderInitialAnchor = nil
         Task {
             if !container.books.contains(where: { $0.bookUrl == target.bookUrl }) {
                 await container.upsertBook(target)
@@ -889,9 +969,28 @@ struct PureReadBookDetailView: View {
         }
     }
 
+    private func loadGenre() async {
+        let key = PureReadAppContainer.companionBookKey(for: displayBook)
+        bookGenre = await container.companionEngine.store.genre(bookKey: key)
+    }
+
     private func loadFootprints() async {
         let allH = (try? await container.highlightStore.allHighlights()) ?? []
-        highlights = allH.filter { $0.bookUrl == displayBook.bookUrl }
+        let canonicalKey = PureReadAIService.canonicalBookKey(
+            bookName: displayBook.name,
+            author: displayBook.author,
+            fallbackBookUrl: displayBook.bookUrl
+        )
+        highlights = allH.filter { hl in
+            if hl.matches(book: displayBook) {
+                return true
+            }
+            return PureReadAIService.canonicalBookKey(
+                bookName: hl.bookName,
+                author: hl.bookAuthor,
+                fallbackBookUrl: hl.bookUrl
+            ) == canonicalKey
+        }
         bookmarks = (try? await container.libraryStore.loadBookmarks(bookUrl: displayBook.bookUrl)) ?? []
     }
 
@@ -931,6 +1030,7 @@ struct PureReadBookDetailView: View {
             tocError = "目录拉取失败：\(error.localizedDescription)"
         }
     }
+
 }
 
 // MARK: - 完整可搜索目录弹窗

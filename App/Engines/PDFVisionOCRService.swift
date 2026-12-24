@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import PureReadFoundation
 #if canImport(PDFKit)
 import PDFKit
 #endif
@@ -106,34 +107,67 @@ actor PDFVisionOCRService {
     }
 
     #if canImport(PDFKit) && canImport(UIKit) && canImport(Vision)
+    private var inFlightOCR: [String: Task<PDFOCRPageResult?, Never>] = [:]
+
     func recognize(cgImage: CGImage, bookURL: String, pageIndex: Int) async -> PDFOCRPageResult? {
         if let cached = cachedResult(bookURL: bookURL, pageIndex: pageIndex) {
             return cached
         }
-        let result = await Task.detached(priority: .userInitiated) {
-            Self.runVisionOCR(on: cgImage, pageIndex: pageIndex)
-        }.value
+        let key = "\(bookURL)#\(pageIndex)"
+        if let running = inFlightOCR[key] {
+            return await running.value
+        }
+        let task = Task<PDFOCRPageResult?, Never> {
+            await Task.detached(priority: .userInitiated) {
+                Self.runVisionOCR(on: cgImage, pageIndex: pageIndex)
+            }.value
+        }
+        inFlightOCR[key] = task
+        let result = await task.value
+        inFlightOCR.removeValue(forKey: key)
         if let result {
             saveResult(result, bookURL: bookURL)
         }
         return result
     }
 
-    func recognize(page: PDFPage, bookURL: String, pageIndex: Int) async -> PDFOCRPageResult? {
+    final class UncheckedPDFPageBox: @unchecked Sendable {
+        let page: PDFPage
+        init(_ page: PDFPage) { self.page = page }
+    }
+
+    func recognize(pageBox: UncheckedPDFPageBox, bookURL: String, pageIndex: Int) async -> PDFOCRPageResult? {
         if let cached = cachedResult(bookURL: bookURL, pageIndex: pageIndex) {
             return cached
         }
-        guard let cgImage = Self.renderPageToCGImage(page: page, maxDimension: 1800) else {
-            return nil
+        let key = "\(bookURL)#\(pageIndex)"
+        if let running = inFlightOCR[key] {
+            return await running.value
         }
-        return await recognize(cgImage: cgImage, bookURL: bookURL, pageIndex: pageIndex)
+        let maxDim: CGFloat = PureReadPowerPolicy.shouldThrottleHeavyWork ? 1400 : 1800
+        let task = Task<PDFOCRPageResult?, Never> {
+            await Task.detached(priority: .userInitiated) {
+                guard let cgImage = Self.renderPageToCGImage(page: pageBox.page, maxDimension: maxDim) else {
+                    return nil
+                }
+                return Self.runVisionOCR(on: cgImage, pageIndex: pageIndex)
+            }.value
+        }
+        inFlightOCR[key] = task
+        let result = await task.value
+        inFlightOCR.removeValue(forKey: key)
+        if let result {
+            saveResult(result, bookURL: bookURL)
+        }
+        return result
     }
 
     nonisolated static func renderPageToCGImage(page: PDFPage, maxDimension: CGFloat) -> CGImage? {
         let bounds = page.bounds(for: .cropBox)
         guard bounds.width > 1, bounds.height > 1 else { return nil }
         let longest = max(bounds.width, bounds.height)
-        let scale = min(max(maxDimension / longest, 1.0), 3.0)
+        // 允许对超大扫描页真正降采样，避免 >1800pt 页面按 1.0 原尺寸光栅化撑爆内存与 ANE/GPU 功耗。
+        let scale = min(maxDimension / longest, 3.0)
         let pixelW = max(Int((bounds.width * scale).rounded()), 64)
         let pixelH = max(Int((bounds.height * scale).rounded()), 64)
 
