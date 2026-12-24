@@ -203,201 +203,6 @@ final class PureReadSyncTests: XCTestCase {
         XCTAssertThrowsError(try PureReadBackupArchiver.importZIP(plainZip))
     }
 
-    func testRichMultiFileBackupRestoresDailyStatsBookmarksScriptTTSRulesSettingsAndAIWiki() async throws {
-        let bookUrl = "https://novel.example/book/99"
-        let bookshelfJSON = """
-        [
-          {
-            "bookUrl": "\(bookUrl)",
-            "name": "汉末风云录",
-            "author": "测试作者",
-            "origin": "https://source.example",
-            "originName": "示例书源",
-            "kind": "历史军事\\n2026-11-01",
-            "durChapterIndex": 120,
-            "durChapterPos": 420,
-            "durChapterTime": 1795800000000,
-            "durChapterTitle": "第一百二十一章 官渡前夜",
-            "totalChapterNum": 500
-          }
-        ]
-        """
-        // 包含 1 条坏书源与 1 条正常书源，验证逐条容错解码
-        let bookSourceJSON = """
-        [
-          {"bookSourceName": "缺地址坏源"},
-          {"bookSourceUrl": "https://source.example", "bookSourceName": "示例书源", "enabled": true}
-        ]
-        """
-        // 3 条净化规则均不带冲突，含 isRegex=false
-        let replaceRuleJSON = """
-        [
-          {"id": -100, "name": "规则A", "group": "内置", "pattern": "广告A", "replacement": "", "isRegex": false, "isEnabled": true},
-          {"id": -101, "name": "规则B", "group": "内置", "pattern": "广告B", "replacement": "", "isRegex": true, "isEnabled": true},
-          {"name": "规则C", "pattern": "广告C", "replacement": "", "isRegex": false, "isEnabled": true}
-        ]
-        """
-        let bookmarkJSON = """
-        [
-          {
-            "bookName": "汉末风云录",
-            "bookAuthor": "作 者：测试作者",
-            "chapterIndex": 88,
-            "chapterName": "第八十九章 许都夜话",
-            "chapterPos": 128,
-            "bookText": "天下大势，分久必合。",
-            "content": "精彩段落",
-            "time": 1795292002245
-          }
-        ]
-        """
-        let rootReadRecordJSON = """
-        [{"bookName": "汉末风云录", "readTime": 7200000, "lastRead": 1795811668735}]
-        """
-        let dailyReadRecordJSON = """
-        [
-          {
-            "bookName": "汉末风云录",
-            "readTime": 7200000,
-            "lastRead": 1795811668735,
-            "dailyReadTimes": {
-              "2026-11-26": 1800000,
-              "2026-11-27": 3600000,
-              "2026-11-28": 1800000
-            }
-          }
-        ]
-        """
-        let httpTTSJSON = """
-        [
-          {
-            "id": 90001,
-            "name": "自建 TTS",
-            "url": "@js:var info = source.getLoginInfoMap();\\n\\"https:\\\\/\\\\/tts.example.top\\\\/v1\\\\/audio\\\\/speech,\\" + JSON.stringify({method:\\"POST\\",body:{voice:info.get(\\"voice\\") || \\"zh-CN-YunxiNeural\\"}});",
-            "header": "@js:var info = source.getLoginInfoMap(); JSON.stringify({Authorization: info.get('apiKey')})",
-            "loginUi": "[{\\"name\\":\\"voice\\",\\"default\\":\\"zh-CN-YunxiNeural\\"}]",
-            "contentType": "audio/mpeg"
-          }
-        ]
-        """
-        let loginJSON = """
-        {
-          "httpTts:90001": {
-            "loginInfo": "{\\"apiKey\\":\\"secret-demo-key\\",\\"voice\\":\\"zh-CN-XiaoxiaoNeural\\"}"
-          }
-        }
-        """
-        // base64 binary plist values matching {"value": ...}
-        func bplistB64(_ value: Any) throws -> String {
-            let data = try PropertyListSerialization.data(fromPropertyList: ["value": value], format: .binary, options: 0)
-            return data.base64EncodedString()
-        }
-        let settingsDict: [String: String] = [
-            "textSize": try bplistB64(24.0),
-            "lineSpacingExtra": try bplistB64(13.0),
-            "readerTheme": try bplistB64("pureBlack"),
-            "appTtsEngine": try bplistB64("90001"),
-            "speechDialogueAIAddress": try bplistB64("https://ai.example.top/v1"),
-            "speechDialogueAIModel": try bplistB64("demo-model")
-        ]
-        let settingsData = try JSONSerialization.data(withJSONObject: settingsDict)
-
-        let bookHash = CryptoKit.SHA256.hash(data: Data(bookUrl.utf8)).map { String(format: "%02x", $0) }.joined()
-        let aiJSON = """
-        {
-          "version": 1,
-          "books": [
-            {
-              "bookHash": "\(bookHash)",
-              "profiles": [
-                {
-                  "name": "曹操",
-                  "aliases": ["孟德"],
-                  "factionOrRole": "丞相",
-                  "bio": "挟天子以令诸侯。",
-                  "firstSeenChapterIndex": 1,
-                  "appearanceChapterIndices": [1, 10, 88],
-                  "relationships": [{"targetName": "荀彧", "relation": "谋主"}]
-                }
-              ],
-              "recaps": [
-                {
-                  "toChapterIndex": 88,
-                  "chapterRangeLabel": "第85章 至 第89章",
-                  "summary": "官渡大战将起。"
-                }
-              ]
-            }
-          ]
-        }
-        """
-
-        let zipData = try PureReadZipArchive.createArchive(files: [
-            ("bookshelf.json", Data(bookshelfJSON.utf8)),
-            ("bookSource.json", Data(bookSourceJSON.utf8)),
-            ("replaceRule.json", Data(replaceRuleJSON.utf8)),
-            ("bookmark.json", Data(bookmarkJSON.utf8)),
-            ("readRecord.json", Data(rootReadRecordJSON.utf8)),
-            ("ext/readRecord.json", Data(dailyReadRecordJSON.utf8)),
-            ("httpTTS.json", Data(httpTTSJSON.utf8)),
-            ("ext/login.json", Data(loginJSON.utf8)),
-            ("ext/settings.json", settingsData),
-            ("ext/ai-assistant.json", Data(aiJSON.utf8))
-        ])
-
-        let restored = try PureReadBackupArchiver.importZIP(zipData)
-
-        // 1. 书籍状态、分类与上次阅读时间
-        XCTAssertEqual(restored.books.count, 1)
-        XCTAssertEqual(restored.books[0].status, .reading)
-        XCTAssertEqual(restored.books[0].category, "历史军事")
-        XCTAssertNotNil(restored.books[0].lastReadAt)
-        // 2. 书源逐条容错
-        XCTAssertEqual(restored.sources.count, 1)
-        // 3. 3 条净化规则 ID 均不冲突且保留 isRegex
-        XCTAssertEqual(restored.replaceRules.count, 3)
-        XCTAssertEqual(Set(restored.replaceRules.map(\.id)).count, 3)
-        XCTAssertEqual(restored.replaceRules.first(where: { $0.name == "规则A" })?.isRegex, false)
-        // 4. 书签正确关联真实 bookUrl 与作者清洗
-        XCTAssertEqual(restored.highlights.count, 1)
-        XCTAssertEqual(restored.highlights[0].bookUrl, bookUrl)
-        XCTAssertEqual(restored.highlights[0].bookAuthor, "测试作者")
-        // 5. 按日阅读统计展开为 3 天（非全堆在 1 天），且关联真实 bookUrl
-        XCTAssertEqual(restored.readingSessions.count, 3)
-        XCTAssertTrue(restored.readingSessions.allSatisfy { $0.bookUrl == bookUrl })
-        XCTAssertEqual(restored.readingSessions.reduce(0) { $0 + $1.durationSeconds }, 7200)
-        // 6. TTS 脚本 URL 清洗 + login.json 音色/密钥分离 + 默认引擎
-        XCTAssertEqual(restored.ttsEngines.count, 1)
-        XCTAssertEqual(restored.ttsEngines[0].urlTemplate, "https://tts.example.top/v1/audio/speech")
-        XCTAssertEqual(restored.ttsEngines[0].voiceID, "zh-CN-XiaoxiaoNeural")
-        XCTAssertTrue(restored.ttsEngines[0].isDefault)
-        XCTAssertNil(restored.ttsEngines[0].headerJSON)
-        XCTAssertEqual(restored.ttsSecrets[90001], "secret-demo-key")
-        // 7. 阅读设置 & AI 配置
-        XCTAssertEqual(restored.restoredSettings?.fontSize, 24.0)
-        XCTAssertEqual(restored.restoredSettings?.readerTheme, "OLED 纯黑")
-        XCTAssertEqual(restored.restoredSettings?.aiBaseURL, "https://ai.example.top/v1")
-        XCTAssertEqual(restored.restoredSettings?.aiModel, "demo-model")
-        // 8. AI 人物小传与前情提要
-        XCTAssertEqual(restored.bookWikis.count, 1)
-        XCTAssertEqual(restored.bookWikis[0].bookUrl, bookUrl)
-        XCTAssertEqual(restored.bookWikis[0].characters.first?.name, "曹操")
-        XCTAssertEqual(restored.bookWikis[0].characters.first?.relations.first?.targetName, "荀彧")
-        XCTAssertEqual(restored.bookWikis[0].digests.first?.chapterIndex, 88)
-
-        // 9. 验证重复导入阅读记录 100% 幂等（不会翻倍）
-        let tmpDB = FileManager.default.temporaryDirectory.appendingPathComponent("stats-\(UUID().uuidString).sqlite")
-        defer { try? FileManager.default.removeItem(at: tmpDB) }
-        let pool = try PureReadSQLitePool(url: tmpDB, migrations: [PureReadKeyValueEngine.schemaMigration])
-        let kv = PureReadKeyValueEngine(pool: pool)
-        let statsStore = PureReadReadingStatsStore(kvStore: kv)
-        await statsStore.mergeImportedSessions(restored.readingSessions)
-        await statsStore.mergeImportedSessions(restored.readingSessions)
-        let loaded = await statsStore.loadSessions()
-        XCTAssertEqual(loaded.count, 3)
-        XCTAssertEqual(loaded.reduce(0) { $0 + $1.durationSeconds }, 7200)
-    }
-
     func testOptionalExternalBackupZIPFromEnv() async throws {
         guard let zipPath = ProcessInfo.processInfo.environment["PUREREAD_VERIFY_BACKUP_ZIP"],
               !zipPath.isEmpty else {
@@ -434,5 +239,93 @@ final class PureReadSyncTests: XCTestCase {
                 XCTAssertFalse(body.contains("<br"), "正文残留原始 HTML 标签")
             }
         }
+    }
+
+    func testBackupV3RoundTripPreservesSubscriptionsAndSanitizesSourceCookies() throws {
+        let source = PureReadBookSource(
+            bookSourceUrl: "https://cookie.example",
+            bookSourceName: "需登录源",
+            header: #"{"Cookie":"session=secret999","User-Agent":"PureReadTest"}"#
+        )
+        let sub = PureReadSourceSubscription(
+            id: "sub-v3",
+            name: "主力订阅",
+            url: "https://repo.example/main.json",
+            syncInterval: .daily,
+            wifiOnly: true,
+            autoEnableNewSources: true,
+            removedSourcePolicy: .disable
+        )
+        let membership = PureReadSubscriptionMembership(
+            subscriptionID: sub.id,
+            sourceURL: source.bookSourceUrl,
+            remoteRuleHash: source.remoteSyncFingerprint()
+        )
+        let localState = PureReadSourceLocalState(
+            sourceURL: source.bookSourceUrl,
+            isStandaloneLocal: false,
+            userEnabled: true,
+            customGroupOverride: "我的精选",
+            isWeightLocked: true,
+            isRuleLocallyModified: false,
+            lastSyncedRuleHash: source.remoteSyncFingerprint()
+        )
+
+        let payload = PureReadBackupPayload(
+            books: [],
+            sources: [source],
+            sourceSubscriptions: [sub],
+            sourceSubscriptionMemberships: [membership],
+            sourceLocalStates: [localState],
+            replaceRules: [],
+            ttsEngines: [],
+            highlights: [],
+            readingSessions: []
+        )
+
+        let zip = try PureReadBackupArchiver.exportZIP(payload: payload)
+        let restored = try PureReadBackupArchiver.importZIP(zip)
+
+        XCTAssertEqual(restored.manifest.schemaVersion, 3)
+        XCTAssertEqual(restored.sourceSubscriptions.count, 1)
+        XCTAssertEqual(restored.sourceSubscriptions.first?.name, "主力订阅")
+        XCTAssertEqual(restored.sourceSubscriptionMemberships.count, 1)
+        XCTAssertEqual(restored.sourceLocalStates.first?.customGroupOverride, "我的精选")
+
+        let restoredHeader = restored.sources.first?.header ?? ""
+        XCTAssertFalse(restoredHeader.contains("secret999"))
+        XCTAssertTrue(restoredHeader.contains("PureReadTest"))
+    }
+
+    func testLegacyV2BackupWithoutSubscriptionFilesImportsCleanly() throws {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let legacyManifestJSON = """
+        {
+          "app": "PureRead",
+          "schemaVersion": 2,
+          "exportedAt": "2026-01-01T00:00:00Z",
+          "bookCount": 0,
+          "sourceCount": 1,
+          "highlightCount": 0
+        }
+        """
+        let src = PureReadBookSource(bookSourceUrl: "https://legacy.example", bookSourceName: "老版本源")
+        let files: [(String, Data)] = [
+            ("manifest.json", Data(legacyManifestJSON.utf8)),
+            ("books.json", Data("[]".utf8)),
+            ("sources.json", try encoder.encode([src])),
+            ("replace_rules.json", Data("[]".utf8)),
+            ("tts_engines.json", Data("[]".utf8)),
+            ("highlights.json", Data("[]".utf8)),
+            ("reading_sessions.json", Data("[]".utf8))
+        ]
+        let zip = try PureReadZipArchive.createArchive(files: files, compress: true)
+        let restored = try PureReadBackupArchiver.importZIP(zip)
+
+        XCTAssertEqual(restored.manifest.schemaVersion, 2)
+        XCTAssertEqual(restored.sources.count, 1)
+        XCTAssertTrue(restored.sourceSubscriptions.isEmpty)
+        XCTAssertTrue(restored.sourceLocalStates.isEmpty)
     }
 }

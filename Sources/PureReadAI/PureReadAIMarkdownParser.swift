@@ -37,6 +37,9 @@ public enum PureReadAIMarkdownBlock: Equatable, Sendable {
     case divider
 }
 
+/// 向后兼容简称别名，便于调用 `PureReadMarkdownParser.plainPreviewText(_:)`。
+public typealias PureReadMarkdownParser = PureReadAIMarkdownParser
+
 /// 专为中文大语言模型输出定制的高容错 Markdown 解析器：
 /// 正确处理中文标点紧贴 `**加粗**`（如 `**《庆余年》**的`）、`###无空格标题`、`1.紧接中文` / `1、列表`、
 /// GFM 管道表格、多行引用块、围栏代码块、任务清单、HTML `<br>`/`<strong>` 与外层 ` ```markdown ` 包装。
@@ -55,7 +58,34 @@ public enum PureReadAIMarkdownParser {
         }
     }()
 
+    private final class ParsedBlocksBox: NSObject {
+        let blocks: [PureReadAIMarkdownBlock]
+        init(_ blocks: [PureReadAIMarkdownBlock]) { self.blocks = blocks }
+    }
+
+    private nonisolated(unsafe) static let parseCache: NSCache<NSString, ParsedBlocksBox> = {
+        let cache = NSCache<NSString, ParsedBlocksBox>()
+        cache.countLimit = 128
+        cache.totalCostLimit = 2_000_000
+        return cache
+    }()
+
+    private nonisolated(unsafe) static let plainPreviewCache: NSCache<NSString, NSString> = {
+        let cache = NSCache<NSString, NSString>()
+        cache.countLimit = 256
+        cache.totalCostLimit = 512_000
+        return cache
+    }()
+
+    private static let residualLinkRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"\[([^\]]+)\]\((?:pureread|https?)://[^)\s]+\)"#
+    )
+
     public static func parse(_ raw: String) -> [PureReadAIMarkdownBlock] {
+        let cacheKey = raw as NSString
+        if let cached = parseCache.object(forKey: cacheKey) {
+            return cached.blocks
+        }
         let normalized = unwrapOuterMarkdownFenceIfNeeded(
             raw
                 .replacingOccurrences(of: "\r\n", with: "\n")
@@ -203,7 +233,86 @@ public enum PureReadAIMarkdownParser {
         }
 
         flushParagraph()
+        parseCache.setObject(ParsedBlocksBox(blocks), forKey: cacheKey, cost: max(1, raw.utf8.count))
         return blocks
+    }
+
+    /// 剥离 `#`、`**`、`*`、`~~`、`` ` ``、`[文本](pureread://...)`、引用符及围栏等 Markdown 符号，
+    /// 输出干净的单段纯文本，专供 2~3 行折叠摘要卡片使用。
+    public static func plainPreviewText(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let cacheKey = trimmed as NSString
+        if let cached = plainPreviewCache.object(forKey: cacheKey) {
+            return cached as String
+        }
+
+        let blocks = parse(trimmed)
+        var segments: [String] = []
+        segments.reserveCapacity(blocks.count)
+
+        func flattenRuns(_ runs: [PureReadAIMarkdownInlineRun]) -> String {
+            runs.map(\.text).joined()
+        }
+
+        for block in blocks {
+            switch block {
+            case .heading(_, let runs):
+                let s = flattenRuns(runs).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !s.isEmpty { segments.append(s) }
+            case .paragraph(let runs):
+                let s = flattenRuns(runs).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !s.isEmpty { segments.append(s) }
+            case .listItem(_, _, let checked, let runs):
+                let body = flattenRuns(runs).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !body.isEmpty {
+                    if let checked {
+                        segments.append((checked ? "☑ " : "☐ ") + body)
+                    } else {
+                        segments.append(body)
+                    }
+                }
+            case .blockquote(let paragraphs):
+                let joined = paragraphs.map(flattenRuns)
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                    .joined(separator: " ")
+                if !joined.isEmpty { segments.append(joined) }
+            case .codeBlock(_, let code):
+                let collapsed = code.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !collapsed.isEmpty { segments.append(collapsed) }
+            case .table(let headers, let rows):
+                let headerLine = headers.map(flattenRuns).filter { !$0.isEmpty }.joined(separator: " · ")
+                if !headerLine.isEmpty { segments.append(headerLine) }
+                for row in rows.prefix(2) {
+                    let rowLine = row.map(flattenRuns).filter { !$0.isEmpty }.joined(separator: " · ")
+                    if !rowLine.isEmpty { segments.append(rowLine) }
+                }
+            case .divider:
+                continue
+            }
+        }
+
+        var result = segments.joined(separator: " ")
+        // 兜底清除流式半截或未闭合的残留 Markdown 标记（如残余 **、[文字](pureread://...)、行首 #）
+        if result.contains("]("), let linkRegex = residualLinkRegex {
+            let range = NSRange(result.startIndex..<result.endIndex, in: result)
+            result = linkRegex.stringByReplacingMatches(in: result, options: [], range: range, withTemplate: "$1")
+        }
+        result = result
+            .replacingOccurrences(of: "**", with: "")
+            .replacingOccurrences(of: "__", with: "")
+            .replacingOccurrences(of: "~~", with: "")
+            .replacingOccurrences(of: "`", with: "")
+
+        // 折叠连续换行与多余空白
+        let compact = result
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        plainPreviewCache.setObject(compact as NSString, forKey: cacheKey, cost: max(1, compact.utf8.count))
+        return compact
     }
 
     // MARK: - 行内解析（中文标点安全）
@@ -363,6 +472,7 @@ public enum PureReadAIMarkdownParser {
     }
 
     private static func replaceHTMLBreaksOutsideCodeFences(_ text: String) -> String {
+        guard text.contains("<") else { return text }
         let lines = text.components(separatedBy: "\n")
         var inFence = false
         var fenceMarker: Character = "`"

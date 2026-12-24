@@ -8,19 +8,23 @@ import PureReadModels
 
 /// 纯阅完整备份清单。
 public struct PureReadBackupManifest: Codable, Hashable, Sendable {
+    public static let currentSchemaVersion = 3
+
     public let app: String
     public let schemaVersion: Int
     public let exportedAt: Date
     public let bookCount: Int
     public let sourceCount: Int
+    public let subscriptionCount: Int
     public let highlightCount: Int
 
     public init(
         app: String = "PureRead",
-        schemaVersion: Int = 1,
+        schemaVersion: Int = PureReadBackupManifest.currentSchemaVersion,
         exportedAt: Date = Date(),
         bookCount: Int,
         sourceCount: Int,
+        subscriptionCount: Int = 0,
         highlightCount: Int
     ) {
         self.app = app
@@ -28,7 +32,23 @@ public struct PureReadBackupManifest: Codable, Hashable, Sendable {
         self.exportedAt = exportedAt
         self.bookCount = bookCount
         self.sourceCount = sourceCount
+        self.subscriptionCount = subscriptionCount
         self.highlightCount = highlightCount
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case app, schemaVersion, exportedAt, bookCount, sourceCount, subscriptionCount, highlightCount
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        app = (try? c.decode(String.self, forKey: .app)) ?? "PureRead"
+        schemaVersion = (try? c.decode(Int.self, forKey: .schemaVersion)) ?? 2
+        exportedAt = (try? c.decode(Date.self, forKey: .exportedAt)) ?? Date()
+        bookCount = (try? c.decode(Int.self, forKey: .bookCount)) ?? 0
+        sourceCount = (try? c.decode(Int.self, forKey: .sourceCount)) ?? 0
+        subscriptionCount = (try? c.decodeIfPresent(Int.self, forKey: .subscriptionCount)) ?? 0
+        highlightCount = (try? c.decode(Int.self, forKey: .highlightCount)) ?? 0
     }
 }
 
@@ -85,50 +105,61 @@ public struct PureReadRestoredSettings: Codable, Hashable, Sendable {
     }
 }
 
-/// 纯阅完整备份快照（书架、书源、净化规则、TTS 配置、划线书签、按日阅读统计、AI 档案与偏好设置）。
+/// 纯阅完整备份快照（书架、书源、书源订阅与本地状态、净化规则、TTS 配置、划线书签、按日阅读统计与偏好设置）。
 public struct PureReadBackupPayload: Codable, Sendable {
     public let manifest: PureReadBackupManifest
     public let books: [PureReadBook]
     public let sources: [PureReadBookSource]
+    public let sourceSubscriptions: [PureReadSourceSubscription]
+    public let sourceSubscriptionMemberships: [PureReadSubscriptionMembership]
+    public let sourceLocalStates: [PureReadSourceLocalState]
     public let replaceRules: [PureReadReplaceRule]
     public let ttsEngines: [PureReadTTSEngineConfig]
     public let highlights: [ReadingHighlight]
     public let readingSessions: [PureReadReadingSession]
-    public let bookWikis: [PureReadBookWiki]
     public let restoredSettings: PureReadRestoredSettings?
 
     /// 仅用于导入阶段将备份包内 TTS 访问密钥直接写入本机 Keychain；导出时永不序列化。
     public var ttsSecrets: [Int64: String]
 
     private enum CodingKeys: String, CodingKey {
-        case manifest, books, sources, replaceRules, ttsEngines, highlights, readingSessions, bookWikis, restoredSettings
+        case manifest, books, sources
+        case sourceSubscriptions, sourceSubscriptionMemberships, sourceLocalStates
+        case replaceRules, ttsEngines, highlights, readingSessions, restoredSettings
     }
 
     public init(
         books: [PureReadBook],
         sources: [PureReadBookSource],
+        sourceSubscriptions: [PureReadSourceSubscription] = [],
+        sourceSubscriptionMemberships: [PureReadSubscriptionMembership] = [],
+        sourceLocalStates: [PureReadSourceLocalState] = [],
         replaceRules: [PureReadReplaceRule],
         ttsEngines: [PureReadTTSEngineConfig],
         highlights: [ReadingHighlight],
         readingSessions: [PureReadReadingSession],
-        bookWikis: [PureReadBookWiki] = [],
         restoredSettings: PureReadRestoredSettings? = nil,
         ttsSecrets: [Int64: String] = [:],
+        schemaVersion: Int = PureReadBackupManifest.currentSchemaVersion,
         exportedAt: Date = Date()
     ) {
         self.manifest = PureReadBackupManifest(
+            schemaVersion: schemaVersion,
             exportedAt: exportedAt,
             bookCount: books.count,
             sourceCount: sources.count,
+            subscriptionCount: sourceSubscriptions.count,
             highlightCount: highlights.count
         )
         self.books = books
         self.sources = sources
+        self.sourceSubscriptions = sourceSubscriptions
+        self.sourceSubscriptionMemberships = sourceSubscriptionMemberships
+        self.sourceLocalStates = sourceLocalStates
         self.replaceRules = replaceRules
         self.ttsEngines = ttsEngines
         self.highlights = highlights
         self.readingSessions = readingSessions
-        self.bookWikis = bookWikis
         self.restoredSettings = restoredSettings
         self.ttsSecrets = ttsSecrets
     }
@@ -138,11 +169,13 @@ public struct PureReadBackupPayload: Codable, Sendable {
         manifest = try c.decode(PureReadBackupManifest.self, forKey: .manifest)
         books = try c.decode([PureReadBook].self, forKey: .books)
         sources = try c.decode([PureReadBookSource].self, forKey: .sources)
+        sourceSubscriptions = (try? c.decodeIfPresent([PureReadSourceSubscription].self, forKey: .sourceSubscriptions)) ?? []
+        sourceSubscriptionMemberships = (try? c.decodeIfPresent([PureReadSubscriptionMembership].self, forKey: .sourceSubscriptionMemberships)) ?? []
+        sourceLocalStates = (try? c.decodeIfPresent([PureReadSourceLocalState].self, forKey: .sourceLocalStates)) ?? []
         replaceRules = try c.decode([PureReadReplaceRule].self, forKey: .replaceRules)
         ttsEngines = try c.decode([PureReadTTSEngineConfig].self, forKey: .ttsEngines)
         highlights = try c.decode([ReadingHighlight].self, forKey: .highlights)
         readingSessions = try c.decode([PureReadReadingSession].self, forKey: .readingSessions)
-        bookWikis = (try? c.decodeIfPresent([PureReadBookWiki].self, forKey: .bookWikis)) ?? []
         restoredSettings = try? c.decodeIfPresent(PureReadRestoredSettings.self, forKey: .restoredSettings)
         ttsSecrets = [:]
     }
@@ -176,23 +209,47 @@ public enum PureReadBackupArchiver {
         }
     }
 
+    public static func sanitizeBookSources(_ sources: [PureReadBookSource]) -> [PureReadBookSource] {
+        sources.map { src in
+            src.preparedForExport(customGroupOverride: nil, stripSensitiveHeaders: true)
+        }
+    }
+
+    public static func sanitizeSourceLocalStates(_ states: [PureReadSourceLocalState]) -> [PureReadSourceLocalState] {
+        states.map { state in
+            var copy = state
+            if let pending = copy.pendingRemoteSource {
+                copy.pendingRemoteSource = pending.preparedForExport(customGroupOverride: nil, stripSensitiveHeaders: true)
+            }
+            return copy
+        }
+    }
+
     public static func exportZIP(payload: PureReadBackupPayload) throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
 
         let sanitizedTTS = sanitizeTTSEngines(payload.ttsEngines)
+        let sanitizedSources = sanitizeBookSources(payload.sources)
         var files: [(String, Data)] = [
             ("manifest.json", try encoder.encode(payload.manifest)),
             ("books.json", try encoder.encode(payload.books)),
-            ("sources.json", try encoder.encode(payload.sources)),
+            ("sources.json", try encoder.encode(sanitizedSources)),
             ("replace_rules.json", try encoder.encode(payload.replaceRules)),
             ("tts_engines.json", try encoder.encode(sanitizedTTS)),
             ("highlights.json", try encoder.encode(payload.highlights)),
             ("reading_sessions.json", try encoder.encode(payload.readingSessions))
         ]
-        if !payload.bookWikis.isEmpty {
-            files.append(("book_wikis.json", try encoder.encode(payload.bookWikis)))
+        if !payload.sourceSubscriptions.isEmpty {
+            files.append(("source_subscriptions.json", try encoder.encode(payload.sourceSubscriptions)))
+        }
+        if !payload.sourceSubscriptionMemberships.isEmpty {
+            files.append(("source_subscription_memberships.json", try encoder.encode(payload.sourceSubscriptionMemberships)))
+        }
+        if !payload.sourceLocalStates.isEmpty {
+            let sanitizedStates = sanitizeSourceLocalStates(payload.sourceLocalStates)
+            files.append(("source_local_states.json", try encoder.encode(sanitizedStates)))
         }
         return try PureReadZipArchive.createArchive(files: files, compress: true)
     }
@@ -212,10 +269,14 @@ public enum PureReadBackupArchiver {
         "manifest.json",
         "books.json",
         "sources.json",
+        "source_subscriptions.json",
+        "source_subscription_memberships.json",
+        "source_local_states.json",
         "replace_rules.json",
         "tts_engines.json",
         "highlights.json",
         "reading_sessions.json",
+        "ai_user_knowledge.jsonl",
         "bookshelf.json",
         "bookSource.json",
         "replaceRule.json",
@@ -262,6 +323,23 @@ public enum PureReadBackupArchiver {
             sources = decodeBookSourcesTolerantly(from: raw)
         } else if let raw = try? archive.data(forPath: "bookSource.json") {
             sources = decodeBookSourcesTolerantly(from: raw)
+        }
+
+        // 2.1 书源订阅、成员关系与本地覆盖状态（Schema v3 新增，旧版 v2 备份自动降级为空数组）
+        var sourceSubscriptions: [PureReadSourceSubscription] = []
+        if let raw = try? archive.data(forPath: "source_subscriptions.json"),
+           let decoded = try? decoder.decode([PureReadSourceSubscription].self, from: raw) {
+            sourceSubscriptions = decoded
+        }
+        var sourceMemberships: [PureReadSubscriptionMembership] = []
+        if let raw = try? archive.data(forPath: "source_subscription_memberships.json"),
+           let decoded = try? decoder.decode([PureReadSubscriptionMembership].self, from: raw) {
+            sourceMemberships = decoded
+        }
+        var sourceLocalStates: [PureReadSourceLocalState] = []
+        if let raw = try? archive.data(forPath: "source_local_states.json"),
+           let decoded = try? decoder.decode([PureReadSourceLocalState].self, from: raw) {
+            sourceLocalStates = decoded
         }
 
         // 3. 正文净化规则（保留原始/确定性唯一 ID、isRegex、分组与作用范围，避免重复导入覆盖）
@@ -313,25 +391,29 @@ public enum PureReadBackupArchiver {
             sessions = decodeGenericReadRecords(from: archive, bookByName: bookByName)
         }
 
-        // 7. AI 随读人物档案与前情提要（原生 book_wikis.json 或通用 ai-assistant.json）
-        var bookWikis: [PureReadBookWiki] = []
-        if let raw = try? archive.data(forPath: "book_wikis.json"),
-           let decoded = try? decoder.decode([PureReadBookWiki].self, from: raw) {
-            bookWikis = decoded
-        } else {
-            bookWikis = decodeGenericAIWikis(from: archive, books: books)
-        }
+        // 9. 读取原生 manifest.json（若存在则保留原始导出时间与 schemaVersion）
+        let decodedManifest: PureReadBackupManifest? = {
+            guard let raw = try? archive.data(forPath: "manifest.json") else { return nil }
+            return try? decoder.decode(PureReadBackupManifest.self, from: raw)
+        }()
+        let resolvedSchemaVersion = decodedManifest?.schemaVersion
+            ?? 1
+        let resolvedExportedAt = decodedManifest?.exportedAt ?? Date()
 
         return PureReadBackupPayload(
             books: books,
             sources: sources,
+            sourceSubscriptions: sourceSubscriptions,
+            sourceSubscriptionMemberships: sourceMemberships,
+            sourceLocalStates: sourceLocalStates,
             replaceRules: rules,
             ttsEngines: ttsEngines,
             highlights: highlights,
             readingSessions: sessions,
-            bookWikis: bookWikis,
             restoredSettings: restoredSettings,
-            ttsSecrets: ttsSecrets
+            ttsSecrets: ttsSecrets,
+            schemaVersion: resolvedSchemaVersion,
+            exportedAt: resolvedExportedAt
         )
     }
 
@@ -846,154 +928,6 @@ public enum PureReadBackupArchiver {
             return inner
         }
         return plist
-    }
-
-    // MARK: - AI 随读人物与前情提要解码（ai-assistant.json）
-
-    private static func decodeGenericAIWikis(
-        from archive: PureReadZipArchive,
-        books: [PureReadBook]
-    ) -> [PureReadBookWiki] {
-        let entries = archive.entries(named: "ai-assistant.json")
-        guard !entries.isEmpty else { return [] }
-
-        var bookByHash: [String: PureReadBook] = [:]
-        for book in books {
-            bookByHash[sha256Hex(book.bookUrl)] = book
-            bookByHash[sha256Hex(book.bookUrl.lowercased())] = book
-        }
-
-        struct RawWikiBundle {
-            let bookHash: String
-            let profiles: [PureReadCharacterProfile]
-            let digests: [PureReadChapterDigest]
-        }
-
-        var rawBundles: [RawWikiBundle] = []
-        for entry in entries {
-            guard let raw = try? archive.extract(entry),
-                  let root = try? JSONSerialization.jsonObject(with: raw) as? [String: Any],
-                  let bookItems = root["books"] as? [[String: Any]] else {
-                continue
-            }
-            for item in bookItems {
-                let hash = ((item["bookHash"] as? String) ?? "").lowercased()
-                let rawProfiles = (item["profiles"] as? [[String: Any]]) ?? []
-                let profiles: [PureReadCharacterProfile] = rawProfiles.compactMap { p in
-                    let name = ((p["name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !name.isEmpty else { return nil }
-                    let aliases = (p["aliases"] as? [String]) ?? []
-                    let roleTitle = (p["factionOrRole"] as? String) ?? (p["roleTitle"] as? String) ?? ""
-                    let summary = (p["bio"] as? String) ?? (p["summary"] as? String) ?? ""
-                    let appearances = (p["appearanceChapterIndices"] as? [Int]) ?? []
-                    let firstSeen = parseInt(p["firstSeenChapterIndex"]) ?? appearances.min() ?? 0
-                    let rawRels = (p["relationships"] as? [[String: Any]]) ?? []
-                    let rels: [PureReadCharacterRelation] = rawRels.compactMap { r in
-                        guard let target = nonEmpty(r["targetName"] as? String),
-                              let label = nonEmpty((r["relation"] as? String) ?? (r["label"] as? String)) else {
-                            return nil
-                        }
-                        return PureReadCharacterRelation(targetName: target, label: label)
-                    }
-                    return PureReadCharacterProfile(
-                        name: name,
-                        aliases: aliases,
-                        roleTitle: roleTitle,
-                        faction: roleTitle,
-                        summary: summary,
-                        firstSeenChapterIndex: firstSeen,
-                        appearanceChapterIndices: appearances,
-                        relations: rels
-                    )
-                }
-
-                let rawRecaps = (item["recaps"] as? [[String: Any]]) ?? []
-                let digests: [PureReadChapterDigest] = rawRecaps.compactMap { r in
-                    let summary = ((r["summary"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !summary.isEmpty else { return nil }
-                    let idx = parseInt(r["toChapterIndex"]) ?? parseInt(r["anchorChapterIndex"]) ?? 0
-                    let title = nonEmpty(r["chapterRangeLabel"] as? String) ?? "第 \(idx + 1) 章前情提要"
-                    return PureReadChapterDigest(chapterIndex: idx, chapterTitle: title, summary: summary)
-                }
-
-                if !profiles.isEmpty || !digests.isEmpty {
-                    rawBundles.append(RawWikiBundle(bookHash: hash, profiles: profiles, digests: digests))
-                }
-            }
-        }
-
-        var mergedByBookURL: [String: PureReadBookWiki] = [:]
-        var unmatched: [RawWikiBundle] = []
-
-        for bundle in rawBundles {
-            if let book = bookByHash[bundle.bookHash] {
-                mergeBundle(bundle.profiles, bundle.digests, into: &mergedByBookURL, bookUrl: book.bookUrl)
-            } else {
-                unmatched.append(bundle)
-            }
-        }
-
-        // 若因换源导致旧 bookHash 未直接命中，但角色集合与已匹配书籍高度重合（>= 3 个同名角色），则自动合并到该书档案中
-        for bundle in unmatched {
-            let bundleNames = Set(bundle.profiles.map(\.name))
-            var bestURL: String?
-            var bestOverlap = 0
-            for (url, existing) in mergedByBookURL {
-                let overlap = bundleNames.intersection(Set(existing.characters.map(\.name))).count
-                if overlap > bestOverlap {
-                    bestOverlap = overlap
-                    bestURL = url
-                }
-            }
-            if let bestURL, bestOverlap >= 3 {
-                mergeBundle(bundle.profiles, bundle.digests, into: &mergedByBookURL, bookUrl: bestURL)
-            }
-        }
-
-        return Array(mergedByBookURL.values)
-    }
-
-    private static func mergeBundle(
-        _ profiles: [PureReadCharacterProfile],
-        _ digests: [PureReadChapterDigest],
-        into map: inout [String: PureReadBookWiki],
-        bookUrl: String
-    ) {
-        var wiki = map[bookUrl] ?? PureReadBookWiki(bookUrl: bookUrl)
-        var charByName = Dictionary(wiki.characters.map { ($0.name, $0) }, uniquingKeysWith: { a, _ in a })
-        for p in profiles {
-            if var existing = charByName[p.name] {
-                existing.aliases = Array(Set(existing.aliases + p.aliases)).sorted()
-                if p.summary.count > existing.summary.count { existing.summary = p.summary }
-                if existing.roleTitle.isEmpty { existing.roleTitle = p.roleTitle }
-                existing.appearanceChapterIndices = Array(Set(existing.appearanceChapterIndices + p.appearanceChapterIndices)).sorted()
-                existing.firstSeenChapterIndex = min(existing.firstSeenChapterIndex, p.firstSeenChapterIndex)
-                var relSet = Set(existing.relations)
-                for r in p.relations { relSet.insert(r) }
-                existing.relations = Array(relSet).sorted { $0.targetName < $1.targetName }
-                charByName[p.name] = existing
-            } else {
-                charByName[p.name] = p
-            }
-        }
-        wiki.characters = charByName.values.sorted {
-            if $0.appearanceChapterIndices.count != $1.appearanceChapterIndices.count {
-                return $0.appearanceChapterIndices.count > $1.appearanceChapterIndices.count
-            }
-            return $0.name < $1.name
-        }
-
-        var digestByIdx = Dictionary(wiki.digests.map { ($0.chapterIndex, $0) }, uniquingKeysWith: { a, _ in a })
-        for d in digests {
-            if digestByIdx[d.chapterIndex] == nil {
-                digestByIdx[d.chapterIndex] = d
-            }
-        }
-        wiki.digests = digestByIdx.values.sorted { $0.chapterIndex < $1.chapterIndex }
-        wiki.analyzedChapterIndices = Array(
-            Set(wiki.characters.flatMap(\.appearanceChapterIndices) + wiki.digests.map(\.chapterIndex))
-        ).sorted()
-        map[bookUrl] = wiki
     }
 
     // MARK: - 通用解析与确定性 ID 工具

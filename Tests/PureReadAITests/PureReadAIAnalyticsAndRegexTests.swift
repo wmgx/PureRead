@@ -1,6 +1,7 @@
 import Foundation
 import XCTest
 @testable import PureReadAI
+@testable import PureReadFoundation
 @testable import PureReadStorage
 
 final class PureReadAIAnalyticsAndRegexTests: XCTestCase {
@@ -10,6 +11,88 @@ final class PureReadAIAnalyticsAndRegexTests: XCTestCase {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let stack = try PureReadStorageStack(url: dir.appendingPathComponent("ai.sqlite"))
         return (dir, stack)
+    }
+
+    func testCompanionToolCallsReplayParallelBatchThenStreamWithoutTools() async throws {
+        let (dir, stack) = try makeTempStack(prefix: "PureReadCompanionToolLoop")
+        let host = "mock-\(UUID().uuidString.lowercased()).pureread.local"
+        defer {
+            MockAIURLProtocol.removeHandler(forHost: host)
+            try? FileManager.default.removeItem(at: dir)
+        }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockAIURLProtocol.self]
+        let ai = PureReadAIService(
+            kvStore: stack.kv, session: URLSession(configuration: config),
+            keychainStore: PureReadKeychainStore(service: host, useMemoryOnly: true)
+        )
+        try await ai.saveConfig(.init(baseURL: "https://\(host)/v1"))
+        try await ai.saveAPIKey("sk-mock-key")
+        MockAIURLProtocol.setHandler(forHost: host) { request in
+            let data = try XCTUnwrap(request.httpBody ?? Self.readStreamBody(request.httpBodyStream))
+            let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            let messages = try XCTUnwrap(payload["messages"] as? [[String: Any]])
+            let replies = messages.filter { $0["role"] as? String == "tool" }
+            let isRecap = messages.first?["content"] as? String == "回顾"
+            for (index, reply) in replies.enumerated() {
+                XCTAssertEqual(reply["tool_call_id"] as? String, "c\(index)")
+                XCTAssertTrue((reply["content"] as? String)?.contains("已读原文") ?? false)
+            }
+            XCTAssertEqual(payload["stream"] as? Bool, true)
+            let body: String
+            if payload["tools"] == nil {
+                XCTAssertNil(payload["tool_choice"])
+                XCTAssertNil(payload["parallel_tool_calls"])
+                XCTAssertEqual(replies.count, isRecap ? 0 : 2)
+                body = """
+                data: {"choices":[{"delta":{"content":"流式答案[^^1][^2][^3]\\n【引"}}]}
+
+                data: {"choices":[{"delta":{"content":"用】\\n[^^1] 第一章｜已读原文\\n[^2] 第一章｜不存在\\n[^3] 第一章｜“首轮信息”"}}]}
+
+                data: [DONE]
+
+                """
+            } else {
+                XCTAssertTrue(replies.isEmpty)
+                XCTAssertEqual(payload["parallel_tool_calls"] as? Bool, true)
+                XCTAssertEqual((payload["tools"] as? [[String: Any]])?.count, 6)
+                body = #"""
+                data: {"choices":[{"delta":{"content":"查找中"}}]}
+
+                data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c0","function":{"name":"read_passage","arguments":"{\"chapter_index\":0,\"offset\":0}"}},{"index":1,"id":"c1","function":{"name":"search_text","arguments":"{\"query\":\"已读\"}"}}]},"finish_reason":"tool_calls"}]}
+
+                data: [DONE]
+
+                """#
+            }
+            let response = try XCTUnwrap(HTTPURLResponse(
+                url: try XCTUnwrap(request.url), statusCode: 200, httpVersion: nil,
+                headerFields: ["Content-Type": "text/event-stream"]
+            ))
+            return (response, Data(body.utf8))
+        }
+        let source = PureReadChapterSource(bookTitle: "测试", chapterTitles: ["第一章"]) { _ in "已读原文" }
+        let tools = PureReadCompanionTools(
+            source: source, anchor: .init(chapterIndex: 0, charOffset: 4),
+            currentChapterText: nil, insights: []
+        )
+        let stream = try await ai.streamCustomMessages(
+            system: "查书", user: "查第一章。首轮信息", taskKind: "测试", companionTools: tools,
+            initialEvidence: [.init(chapterIndex: 0, chapterTitle: "第一章", text: "首轮信息")]
+        )
+        var result = ""
+        for try await chunk in stream { result += chunk }
+        let answer = PureReadCitedAnswer.parse(result)
+        XCTAssertEqual(answer.body, "流式答案¹³")
+        XCTAssertEqual(answer.citations.map(\.quote), ["已读原文", "首轮信息"])
+
+        let recap = try await ai.streamCustomMessages(
+            system: "回顾", user: "首轮信息", taskKind: "回顾",
+            initialEvidence: [.init(chapterIndex: 0, chapterTitle: "第一章", text: "首轮信息")]
+        )
+        var recapResult = ""
+        for try await chunk in recap { recapResult += chunk }
+        XCTAssertEqual(PureReadCitedAnswer.parse(recapResult).citations.map(\.quote), ["首轮信息"])
     }
 
     // MARK: - 1. Empty State (0 Records)
@@ -224,21 +307,33 @@ final class PureReadAIAnalyticsAndRegexTests: XCTestCase {
 
         // End-to-end URLProtocol test for sendRawMessages + streamRequest
         let (dir, stack) = try makeTempStack(prefix: "PureReadAICacheCapture")
-        defer { try? FileManager.default.removeItem(at: dir) }
+        let mockHost = "mock-\(UUID().uuidString.lowercased()).pureread.local"
+        let mockSuite = "pureread.test.\(mockHost)"
+        let mockDefaults = UserDefaults(suiteName: mockSuite)
+        defer {
+            try? FileManager.default.removeItem(at: dir)
+            MockAIURLProtocol.removeHandler(forHost: mockHost)
+            mockDefaults?.removePersistentDomain(forName: mockSuite)
+        }
 
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [MockAIURLProtocol.self]
         let mockSession = URLSession(configuration: config)
-        let ai = PureReadAIService(kvStore: stack.kv, session: mockSession)
+        let ai = PureReadAIService(
+            kvStore: stack.kv,
+            session: mockSession,
+            keychainStore: PureReadKeychainStore(service: mockSuite, useMemoryOnly: true),
+            userDefaultsSuiteName: mockSuite
+        )
         try await ai.saveConfig(PureReadAIProviderConfig(
-            baseURL: "https://mock.pureread.local/v1",
+            baseURL: "https://\(mockHost)/v1",
             model: "deepseek-chat",
             fastModel: "deepseek-fast"
         ))
         try await ai.saveAPIKey("sk-mock-key")
 
         // 4a. Non-streaming OpenAI cached_tokens
-        MockAIURLProtocol.setHandler { req in
+        MockAIURLProtocol.setHandler(forHost: mockHost) { req in
             let body = """
             {
               "choices": [{"message": {"role": "assistant", "content": "结构化输出"}}],
@@ -263,7 +358,7 @@ final class PureReadAIAnalyticsAndRegexTests: XCTestCase {
         XCTAssertEqual(rawOut, "结构化输出")
 
         // 4b. Streaming DeepSeek prompt_cache_hit_tokens
-        MockAIURLProtocol.setHandler { req in
+        MockAIURLProtocol.setHandler(forHost: mockHost) { req in
             let sse = """
             data: {"choices":[{"delta":{"content":"流式"}}]}
 
@@ -278,13 +373,8 @@ final class PureReadAIAnalyticsAndRegexTests: XCTestCase {
             return (resp, Data(sse.utf8))
         }
 
-        let stream = try await ai.streamRequest(
-            bookTitle: "长安十二时辰",
-            chapterTitle: "巳正",
-            chapterIndex: 2,
-            chapterText: "靖安司内灯火通明。",
-            task: .summary,
-            bookUrl: "book://changan"
+        let stream = try await ai.streamCustomMessages(
+            system: "s", user: "u", taskKind: "本章摘要", bookUrl: "book://changan", bookTitle: "长安十二时辰"
         )
         var collected = ""
         for try await chunk in stream {
@@ -586,20 +676,32 @@ final class PureReadAIAnalyticsAndRegexTests: XCTestCase {
 
     func testSuggestPurificationRegexUsesFastModelLowTempAndValidatesOutput() async throws {
         let (dir, stack) = try makeTempStack(prefix: "PureReadAIRegexFlow")
-        defer { try? FileManager.default.removeItem(at: dir) }
+        let mockHost = "mock-\(UUID().uuidString.lowercased()).pureread.local"
+        let mockSuite = "pureread.test.\(mockHost)"
+        let mockDefaults = UserDefaults(suiteName: mockSuite)
+        defer {
+            try? FileManager.default.removeItem(at: dir)
+            MockAIURLProtocol.removeHandler(forHost: mockHost)
+            mockDefaults?.removePersistentDomain(forName: mockSuite)
+        }
 
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [MockAIURLProtocol.self]
-        let ai = PureReadAIService(kvStore: stack.kv, session: URLSession(configuration: config))
+        let ai = PureReadAIService(
+            kvStore: stack.kv,
+            session: URLSession(configuration: config),
+            keychainStore: PureReadKeychainStore(service: mockSuite, useMemoryOnly: true),
+            userDefaultsSuiteName: mockSuite
+        )
         try await ai.saveConfig(PureReadAIProviderConfig(
-            baseURL: "https://mock.pureread.local/v1",
+            baseURL: "https://\(mockHost)/v1",
             model: "gpt-4o",
             fastModel: "gpt-4o-mini"
         ))
         try await ai.saveAPIKey("sk-mock-regex")
 
         let capturedBox = CapturedRequestBox()
-        MockAIURLProtocol.setHandler { req in
+        MockAIURLProtocol.setHandler(forHost: mockHost) { req in
             let bodyData = req.httpBody ?? Self.readStreamBody(req.httpBodyStream)
             capturedBox.record(bodyData)
             let responseJSON = """
@@ -963,27 +1065,31 @@ private final class CapturedRequestBox: @unchecked Sendable {
     }
 }
 
-private final class MockAIURLProtocol: URLProtocol, @unchecked Sendable {
-    private static let lock = NSLock()
-    private nonisolated(unsafe) static var handler: (@Sendable (URLRequest) throws -> (HTTPURLResponse, Data))?
+private final class MockAIURLProtocol: URLProtocol {
+    typealias Handler = @Sendable (URLRequest) throws -> (HTTPURLResponse, Data)
 
-    static func setHandler(_ block: @escaping @Sendable (URLRequest) throws -> (HTTPURLResponse, Data)) {
-        lock.lock()
-        defer { lock.unlock() }
-        handler = block
+    private static let handlersByHost = LockedBox<[String: Handler]>([:])
+
+    static func setHandler(forHost host: String, _ block: @escaping Handler) {
+        let key = host.lowercased()
+        handlersByHost.withLock { $0[key] = block }
     }
 
-    private static func currentHandler() -> (@Sendable (URLRequest) throws -> (HTTPURLResponse, Data))? {
-        lock.lock()
-        defer { lock.unlock() }
-        return handler
+    static func removeHandler(forHost host: String) {
+        let key = host.lowercased()
+        _ = handlersByHost.withLock { $0.removeValue(forKey: key) }
+    }
+
+    private static func currentHandler(for request: URLRequest) -> Handler? {
+        guard let host = request.url?.host?.lowercased() else { return nil }
+        return handlersByHost.withLock { $0[host] }
     }
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
-        guard let block = Self.currentHandler() else {
+        guard let block = Self.currentHandler(for: request) else {
             client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
             return
         }

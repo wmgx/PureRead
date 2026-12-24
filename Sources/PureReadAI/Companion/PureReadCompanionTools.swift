@@ -1,0 +1,360 @@
+import Foundation
+
+public enum PureReadAnswerAttachment: Codable, Hashable, Sendable {
+    case relationGraph(RelationGraph)
+    case timeline(Timeline)
+
+    public struct RelationGraph: Codable, Hashable, Sendable {
+        public let center: String
+        public var nodes: [Node]
+        public var edges: [Edge]
+        public let asOfChapter: Int
+
+        public struct Node: Codable, Hashable, Sendable {
+            public let name: String
+            public let chapterIndex: Int?
+        }
+
+        public struct Edge: Codable, Hashable, Sendable {
+            public enum Kind: String, Codable, Sendable { case ally, family, hostile, other }
+            public let from: String
+            public let to: String
+            public let label: String
+            public let kind: Kind
+            public let chapterIndex: Int?
+        }
+    }
+
+    public struct Timeline: Codable, Hashable, Sendable {
+        public let title: String?
+        public var events: [Event]
+        public let asOfChapter: Int
+
+        public struct Event: Codable, Hashable, Sendable {
+            public let chapterIndex: Int
+            public let text: String
+        }
+    }
+}
+
+/// 只向模型暴露当前阅读锚点以内的正文和完整章笔记。所有偏移都按 Swift Character 计数。
+public struct PureReadCompanionTools: Sendable {
+    public typealias Attachments = @MainActor @Sendable ([PureReadAnswerAttachment]) -> Void
+    public typealias Progress = @MainActor @Sendable (String?) -> Void
+
+    let source: PureReadChapterSource
+    let anchor: PureReadReadingAnchor
+    let currentChapterText: String?
+    private let readNotes: [PureReadChapterInsight]
+
+    init(source: PureReadChapterSource, anchor: PureReadReadingAnchor,
+         currentChapterText: String?, insights: [PureReadChapterInsight]) {
+        self.source = source
+        self.anchor = anchor
+        self.currentChapterText = currentChapterText
+        readNotes = insights.filter {
+            source.isRead($0.chapterIndex, at: anchor) && $0.chapterIndex < anchor.chapterIndex
+        }.sorted { $0.chapterIndex < $1.chapterIndex }
+    }
+
+    static func schema(web: Bool) -> Data {
+        let search = web ? """
+          {"type":"function","function":{"name":"search_web","description":"查证书外现实知识，限一次。只传通用关键词，禁止搜索剧情、书名、选段。","parameters":{"type":"object","properties":{"query":{"type":"string","maxLength":48}},"required":["query"]}}},
+        """ : ""
+        return Data("""
+        [\(search)
+          {"type":"function","function":{"name":"search_text","description":"在本地已读正文内搜索一个精确短语，优先当前章及相关章节，返回章名、零基章节索引、匹配位置和句子。","parameters":{"type":"object","properties":{"query":{"type":"string"},"max":{"type":"integer","minimum":1,"maximum":8,"default":5}},"required":["query"]}}},
+          {"type":"function","function":{"name":"read_passage","description":"按 query 定位指定章节的原文，或用 offset 读取附近原文。章节索引从 0 起，offset 按字数计算。","parameters":{"type":"object","properties":{"chapter_index":{"type":"integer"},"query":{"type":"string"},"offset":{"type":"integer"},"radius":{"type":"integer","minimum":1,"maximum":600,"default":300}},"required":["chapter_index"]}}},
+          {"type":"function","function":{"name":"chapter_notes","description":"查已读章节摘要、事件与设定，最多返回最近 12 章。from、to 是包含两端的零基章节索引。笔记只作查书线索。","parameters":{"type":"object","properties":{"from":{"type":"integer"},"to":{"type":"integer"}},"required":["from","to"]}}},
+          {"type":"function","function":{"name":"character_trail","description":"查人物出场、动作记录，缺记录时查原文。记录只作查书线索。","parameters":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}},
+          {"type":"function","function":{"name":"render_relation_graph","description":"画已读人物关系图，asOfChapter 为零基章节索引。中心人物也放入 nodes，最多 8 人。","parameters":{"type":"object","properties":{"center":{"type":"string"},"nodes":{"type":"array","maxItems":8,"items":{"type":"object","properties":{"name":{"type":"string"},"chapterIndex":{"type":"integer"}},"required":["name"]}},"edges":{"type":"array","items":{"type":"object","properties":{"from":{"type":"string"},"to":{"type":"string"},"label":{"type":"string"},"kind":{"type":"string","enum":["ally","family","hostile","other"]},"chapterIndex":{"type":"integer"}},"required":["from","to","label","kind"]}},"asOfChapter":{"type":"integer"}},"required":["center","nodes","edges","asOfChapter"]}}},
+          {"type":"function","function":{"name":"render_timeline","description":"画已读事件时间线，chapterIndex 为零基章节索引，最多 8 件事。","parameters":{"type":"object","properties":{"title":{"type":"string"},"events":{"type":"array","maxItems":8,"items":{"type":"object","properties":{"chapterIndex":{"type":"integer"},"text":{"type":"string"}},"required":["chapterIndex","text"]}}},"required":["events"]}}}
+        ]
+        """.utf8)
+    }
+
+    func webQuery(for call: PureReadAPIToolCall) -> String? {
+        guard call.name == "search_web",
+              let args = try? JSONDecoder().decode(Arguments.self, from: Data(call.argumentsJSON.utf8)),
+              let query = args.query?.trimmingCharacters(in: .whitespacesAndNewlines),
+              (1...48).contains(query.count), !query.contains("\n"),
+              source.bookTitle.isEmpty || !query.contains(source.bookTitle) else { return nil }
+        return query
+    }
+
+    func attachment(for call: PureReadAPIToolCall) -> PureReadAnswerAttachment? {
+        let data = Data(call.argumentsJSON.utf8)
+        let decoder = JSONDecoder()
+        switch call.name {
+        case "render_relation_graph":
+            guard var graph = try? decoder.decode(PureReadAnswerAttachment.RelationGraph.self, from: data),
+                  isReadable(graph.asOfChapter), !graph.center.isEmpty else { return nil }
+            let allowed = graph.nodes.filter {
+                !$0.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    && ($0.chapterIndex.map { isReadable($0) && $0 <= graph.asOfChapter } ?? true)
+            }
+            guard let center = allowed.first(where: { $0.name == graph.center }) else { return nil }
+            var names: Set<String> = [center.name]
+            graph.nodes = [center] + allowed.filter { names.insert($0.name).inserted }.prefix(7)
+            let displayed = Set(graph.nodes.map(\.name))
+            let asOf = graph.asOfChapter
+            graph.edges = Array(graph.edges.lazy.filter {
+                displayed.contains($0.from) && displayed.contains($0.to) && $0.from != $0.to
+                    && ($0.chapterIndex.map { isReadable($0) && $0 <= asOf } ?? true)
+            }.prefix(16))
+            return graph.edges.isEmpty ? nil : .relationGraph(graph)
+        case "render_timeline":
+            guard let args = try? decoder.decode(TimelineArguments.self, from: data) else { return nil }
+            let events = args.events.filter {
+                isReadable($0.chapterIndex) && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }
+            let ordered = events.enumerated().sorted {
+                ($0.element.chapterIndex, $0.offset) < ($1.element.chapterIndex, $1.offset)
+            }.prefix(8).map(\.element)
+            return ordered.isEmpty ? nil : .timeline(.init(title: args.title, events: ordered, asOfChapter: anchor.chapterIndex))
+        default:
+            return nil
+        }
+    }
+
+    private struct TimelineArguments: Decodable {
+        let title: String?
+        let events: [PureReadAnswerAttachment.Timeline.Event]
+    }
+
+    func answer(_ call: PureReadAPIToolCall) async -> String {
+        if call.name == "render_relation_graph" || call.name == "render_timeline" {
+            guard let attachment = attachment(for: call) else { return "[]" }
+            // 将校验后的数据交还模型，解读以实际绘出的内容为准。
+            let data: Data?
+            switch attachment {
+            case .relationGraph(let graph): data = try? JSONEncoder().encode(graph)
+            case .timeline(let timeline): data = try? JSONEncoder().encode(timeline)
+            }
+            return data.map { String(decoding: $0, as: UTF8.self) } ?? "[]"
+        }
+        guard let args = try? JSONDecoder().decode(Arguments.self, from: Data(call.argumentsJSON.utf8)) else { return "[]" }
+        let result: Any
+        switch call.name {
+        case "search_text":
+            guard let query = args.query?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  (1...80).contains(query.count), (args.max ?? 5) > 0 else { return "[]" }
+            result = await search(query, limit: min(args.max ?? 5, 8))
+        case "read_passage":
+            guard let index = args.chapter_index, isReadable(index), (args.radius ?? 300) > 0 else { return "[]" }
+            let text = await readText(index)
+            let offset: Int
+            if let query = args.query, !query.isEmpty {
+                guard let match = text.range(of: query, options: .literal) else { return "[]" }
+                offset = text.distance(from: text.startIndex, to: match.lowerBound)
+            } else {
+                guard let position = args.offset, position >= 0 else { return "[]" }
+                offset = position
+            }
+            result = passage(text, index: index, offset: offset, radius: min(args.radius ?? 300, 600))
+        case "chapter_notes":
+            guard let from = args.from, let to = args.to, from >= 0, from <= to,
+                  to <= anchor.chapterIndex else { return "[]" }
+            result = readNotes.filter { (from...to).contains($0.chapterIndex) }.suffix(12).map { note in
+                ["chapter_index": note.chapterIndex, "chapter_title": note.chapterTitle,
+                 "summary": note.summary, "events": note.events,
+                 "terms": note.terms.prefix(8).map { "\($0.term)：\($0.explanation)" }] as [String: Any]
+            }
+        case "character_trail":
+            guard let name = args.name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else { return "[]" }
+            let records = trail(name)
+            result = records.isEmpty ? await search(name, limit: 5) : records
+        default:
+            return "[]"
+        }
+        guard let encoded = try? JSONSerialization.data(withJSONObject: result, options: [.sortedKeys, .withoutEscapingSlashes]) else {
+            return "[]"
+        }
+        return String(decoding: encoded, as: UTF8.self)
+    }
+
+    private struct Arguments: Decodable {
+        var query: String?
+        var max: Int?
+        var chapter_index: Int?
+        var offset: Int?
+        var radius: Int?
+        var from: Int?
+        var to: Int?
+        var name: String?
+    }
+
+    private func isReadable(_ index: Int) -> Bool {
+        source.isRead(index, at: anchor)
+    }
+
+    private func readText(_ index: Int) async -> String {
+        await source.readText(index, at: anchor, current: currentChapterText)
+    }
+
+    private func search(_ query: String, limit: Int) async -> [[String: Any]] {
+        let indices = await source.candidates(for: query, at: anchor, ranked: true)
+        var hits: [[String: Any]] = []
+        let boundaries: Set<Character> = ["。", "！", "？", "!", "?", "\n"]
+        for index in indices {
+            if Task.isCancelled { break }
+            let text = await readText(index)
+            var start = text.startIndex
+            while let match = text.range(of: query, options: .literal, range: start..<text.endIndex) {
+                var lower = match.lowerBound
+                let first = text.index(lower, offsetBy: -120, limitedBy: text.startIndex) ?? text.startIndex
+                while lower > first, !boundaries.contains(text[text.index(before: lower)]) {
+                    lower = text.index(before: lower)
+                }
+                var upper = match.upperBound
+                if !boundaries.contains(text[text.index(before: upper)]) {
+                    let last = text.index(upper, offsetBy: 120, limitedBy: text.endIndex) ?? text.endIndex
+                    while upper < last {
+                        let character = text[upper]
+                        upper = text.index(after: upper)
+                        if boundaries.contains(character) { break }
+                    }
+                }
+                hits.append([
+                    "chapter_title": source.title(index), "chapter_index": index,
+                    "offset": text.distance(from: text.startIndex, to: match.lowerBound),
+                    "sentence": String(text[lower..<upper]).trimmingCharacters(in: .whitespacesAndNewlines)
+                ])
+                if hits.count == limit { return hits }
+                start = upper
+            }
+        }
+        return hits
+    }
+
+    private func passage(_ text: String, index: Int, offset: Int, radius: Int) -> [[String: Any]] {
+        guard offset < text.count else { return [] }
+        let start = max(0, offset - radius)
+        let end = offset + min(radius, text.count - offset)
+        let lower = text.index(text.startIndex, offsetBy: start)
+        let upper = text.index(lower, offsetBy: end - start)
+        return [["chapter_title": source.title(index), "chapter_index": index,
+                 "start": start, "end": end, "text": String(text[lower..<upper])]]
+    }
+
+    private func trail(_ name: String) -> [[String: Any]] {
+        PureReadCharacterIndex(insights: readNotes).identities(matching: name).map { identity in
+            let chapters = readNotes.filter(identity.appears).suffix(12).map { note in
+                ["chapter_index": note.chapterIndex, "chapter_title": note.chapterTitle,
+                 "actions": note.characters.filter { identity.canonicalNames.contains($0.name) }.map(\.actions)]
+            }
+            return ["name": identity.name, "chapters": chapters]
+        }
+    }
+
+    func requestedChapterEvidence(for question: String) async -> [PureReadAnchoredContext.Segment] {
+        if question == PureReadQuickQuestion.bookReview {
+            let earlier = (0..<max(0, anchor.chapterIndex)).filter(isReadable)
+            guard let first = earlier.first else { return [] }
+            let samples = [first, earlier[earlier.count / 2]]
+            return await openingEvidence(in: samples.prefix(first == samples[1] ? 1 : 2), limit: 2_500)
+        }
+        let pattern = try? NSRegularExpression(pattern: #"第\s*([0-9]+)\s*章"#)
+        let matches = pattern?.matches(in: question, range: NSRange(question.startIndex..., in: question)) ?? []
+        let chapters = Set(matches.compactMap { match -> Int? in
+            guard let range = Range(match.range(at: 1), in: question),
+                  let number = Int(question[range]), number > 0 else { return nil }
+            return number - 1
+        })
+        // 当前章已经在最近原文中，后续章不会进入预取。
+        return await openingEvidence(in: chapters.filter { $0 < anchor.chapterIndex && isReadable($0) }.sorted().prefix(2), limit: 5_000)
+    }
+
+    private func openingEvidence(in indices: ArraySlice<Int>, limit: Int) async -> [PureReadAnchoredContext.Segment] {
+        await withTaskGroup(of: PureReadAnchoredContext.Segment.self) { group in
+            for index in indices {
+                group.addTask {
+                    let text = String(await readText(index).prefix(limit))
+                    return .init(chapterIndex: index, chapterTitle: source.title(index), text: text)
+                }
+            }
+            var segments: [PureReadAnchoredContext.Segment] = []
+            for await segment in group where !segment.text.isEmpty { segments.append(segment) }
+            return segments.sorted { $0.chapterIndex < $1.chapterIndex }
+        }
+    }
+
+    func progressLabel(for calls: [PureReadAPIToolCall]) -> String {
+        for call in calls where call.name == "read_passage" {
+            if let args = try? JSONDecoder().decode(Arguments.self, from: Data(call.argumentsJSON.utf8)),
+               let index = args.chapter_index, isReadable(index) {
+                return "正在翻第 \(index + 1) 章…"
+            }
+        }
+        return "正在查书…"
+    }
+
+    func replies(to calls: [PureReadAPIToolCall]) async -> [PureReadAPIMessage] {
+        await withTaskGroup(of: (Int, PureReadAPIMessage).self) { group in
+            for (index, call) in calls.enumerated() {
+                group.addTask {
+                    let result = await answer(call)
+                    return (index, .tool(toolCallID: call.id, name: call.name, content: result))
+                }
+            }
+            var replies: [(Int, PureReadAPIMessage)] = []
+            for await reply in group { replies.append(reply) }
+            return replies.sorted { $0.0 < $1.0 }.map(\.1)
+        }
+    }
+
+    /// 正文继续流式输出，引用区等完整回复到齐再校验。
+    struct CitationBuffer: Sendable {
+        var pending = ""
+        private var reachedCitations = false
+
+        mutating func bodyDelta(_ delta: String) -> String {
+            guard !reachedCitations else { return "" }
+            pending += delta
+            if let marker = pending.range(of: PureReadCitedAnswer.sectionMarker) {
+                let body = String(pending[..<marker.lowerBound])
+                reachedCitations = true
+                pending = ""
+                return body
+            }
+            let body = PureReadCitedAnswer.trimPartialMarker(pending)
+            pending.removeFirst(body.count)
+            return body
+        }
+    }
+
+    static func verifiedCitationSection(
+        in answer: String, messages: [PureReadAPIMessage], initialEvidence: [PureReadAnchoredContext.Segment]
+    ) -> String? {
+        let marker = PureReadCitedAnswer.sectionMarker
+        guard let start = answer.range(of: marker) else { return nil }
+        let evidence = initialEvidence + messages.flatMap { message -> [PureReadAnchoredContext.Segment] in
+            guard case let .tool(_, name, content) = message,
+                  ["search_text", "read_passage", "character_trail"].contains(name),
+                  let rows = try? JSONSerialization.jsonObject(with: Data(content.utf8)) as? [[String: Any]] else { return [] }
+            return rows.compactMap {
+                guard let index = $0["chapter_index"] as? Int, let title = $0["chapter_title"] as? String,
+                      let text = ($0["sentence"] ?? $0["text"]) as? String else { return nil }
+                return .init(chapterIndex: index, chapterTitle: title, text: text)
+            }
+        }
+        var seen: Set<Int> = []
+        var citations: [String] = []
+        for line in answer[start.upperBound...].components(separatedBy: .newlines) {
+            guard citations.count < 5, let cite = PureReadCitedAnswer.parseCitationLine(line),
+                  !seen.contains(cite.id), !cite.quote.isEmpty else { continue }
+            func priority(_ segment: PureReadAnchoredContext.Segment) -> Int {
+                if segment.chapterIndex == cite.chapterIndex { return 0 }
+                return segment.chapterTitle == cite.chapter ? 1 : 2
+            }
+            for item in evidence.sorted(by: { priority($0) < priority($1) }) {
+                guard let match = PureReadCitedAnswer.quoteRange(cite.quote, in: item.text) else { continue }
+                let original = item.text[match].components(separatedBy: .newlines).joined(separator: " ")
+                citations.append("[^\(cite.id)] [C\(item.chapterIndex)] \(item.chapterTitle)｜\(original)")
+                seen.insert(cite.id)
+                break
+            }
+        }
+        return (["", marker] + citations).joined(separator: "\n")
+    }
+}
