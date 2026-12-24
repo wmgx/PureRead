@@ -1,4 +1,5 @@
 import Foundation
+import PureReadFoundation
 import PureReadModels
 
 /// 单本下载范围选项。
@@ -178,7 +179,8 @@ public actor PureReadDownloadManager {
     ) -> PureReadDownloadTaskSnapshot {
         jobs[bookUrl]?.task?.cancel()
 
-        let concurrency = Self.clampConcurrency(maxConcurrency ?? configuredConcurrency)
+        let requestedConcurrency = Self.clampConcurrency(maxConcurrency ?? configuredConcurrency)
+        let concurrency = PureReadPowerPolicy.adjustedConcurrency(base: requestedConcurrency, minimum: 1)
         let gen = allocateGeneration()
         let targets = Self.selectTargetChapters(chapters: chapters, scope: scope)
         let pending = targets.map(\.index)

@@ -57,6 +57,7 @@ public actor PureReadChapterCacheStore {
     private let useUserDefaultsLimit: Bool
     private let kvStore: PureReadKeyValueEngine?
     private let fileManager: FileManager
+    private let recentlyTouched = NSCache<NSURL, NSNumber>()
     private var tempWriteCounter: Int = 0
     private var estimatedTempCacheBytes: Int64 = 0
     private var hasEstimatedTempCacheBytes: Bool = false
@@ -75,6 +76,7 @@ public actor PureReadChapterCacheStore {
         self.useUserDefaultsLimit = useUserDefaultsLimit
         self.kvStore = kvStore
         self.fileManager = fileManager
+        recentlyTouched.countLimit = 512
         try? fileManager.createDirectory(at: downloadsRoot, withIntermediateDirectories: true)
         try? fileManager.createDirectory(at: tempCacheRoot, withIntermediateDirectories: true)
     }
@@ -416,7 +418,13 @@ public actor PureReadChapterCacheStore {
     }
 
     private func touch(url: URL) {
-        try? fileManager.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
+        let key = url as NSURL
+        let now = ProcessInfo.processInfo.systemUptime
+        // shortcut: 同章按 60 秒合并 LRU 时间写入，需要秒级淘汰顺序时再缩短间隔。
+        if let previous = recentlyTouched.object(forKey: key), now - previous.doubleValue < 60 { return }
+        if (try? fileManager.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)) != nil {
+            recentlyTouched.setObject(NSNumber(value: now), forKey: key)
+        }
     }
 
     private func evictTempCacheIfNeeded() {

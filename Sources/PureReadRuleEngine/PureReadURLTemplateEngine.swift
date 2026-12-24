@@ -42,6 +42,7 @@ public enum PureReadURLTemplateEngine {
 
         var requestedCharset: String?
         var followRedirects = true
+        var timeoutOverride: TimeInterval?
 
         if let optionsJSON,
            case .object(let opts) = try? PureJSONValue.decode(string: optionsJSON) {
@@ -69,33 +70,50 @@ public enum PureReadURLTemplateEngine {
             if let follow = opts["followRedirects"]?.boolValue {
                 followRedirects = follow
             }
+            if let rawTimeout = opts["timeout"]?.doubleValue, rawTimeout > 0 {
+                let seconds = rawTimeout > 1000 ? rawTimeout / 1000.0 : rawTimeout
+                let clamped = min(max(1, seconds), 60)
+                timeoutOverride = clamped
+                urlRequest.timeoutInterval = clamped
+            }
         }
 
         return PureReadHTTPRequest(
             urlRequest: urlRequest,
             scopeID: scopeID ?? baseUrl,
             requestedCharset: requestedCharset,
-            followRedirects: followRedirects
+            followRedirects: followRedirects,
+            timeoutOverride: timeoutOverride
         )
     }
 
     public static func resolveURL(_ raw: String, relativeTo baseUrl: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
-        if let base = URL(string: baseUrl), let resolved = URL(string: trimmed, relativeTo: base)?.absoluteURL {
-            return resolved.absoluteString
+        let (rawPath, optionsJSON) = splitTemplateAndOptions(trimmed)
+        let resolvedPath: String
+        if let base = URL(string: baseUrl), let resolved = URL(string: rawPath, relativeTo: base)?.absoluteURL {
+            resolvedPath = resolved.absoluteString
+        } else {
+            resolvedPath = rawPath
         }
-        return trimmed
+        if let optionsJSON {
+            return "\(resolvedPath),\(optionsJSON)"
+        }
+        return resolvedPath
     }
 
     private static func splitTemplateAndOptions(_ template: String) -> (String, String?) {
-        guard let commaIndex = template.firstIndex(of: ",") else {
-            return (template, nil)
-        }
-        let after = String(template[template.index(after: commaIndex)...]).trimmingCharacters(in: .whitespacesAndNewlines)
-        if after.hasPrefix("{"), after.hasSuffix("}") {
-            let before = String(template[..<commaIndex]).trimmingCharacters(in: .whitespacesAndNewlines)
-            return (before, after)
+        var searchStart = template.startIndex
+        while searchStart < template.endIndex,
+              let commaIndex = template[searchStart...].firstIndex(of: ",") {
+            let after = String(template[template.index(after: commaIndex)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if after.hasPrefix("{"), after.hasSuffix("}"),
+               case .object = try? PureJSONValue.decode(string: after) {
+                let before = String(template[..<commaIndex]).trimmingCharacters(in: .whitespacesAndNewlines)
+                return (before, after)
+            }
+            searchStart = template.index(after: commaIndex)
         }
         return (template, nil)
     }

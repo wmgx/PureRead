@@ -5,12 +5,40 @@ import XCTest
 @testable import PureReadModels
 @testable import PureReadStorage
 
+private final class CountingTouchFileManager: FileManager, @unchecked Sendable {
+    let mtimeWrites = LockedBox(0)
+
+    override func setAttributes(_ attributes: [FileAttributeKey: Any], ofItemAtPath path: String) throws {
+        try super.setAttributes(attributes, ofItemAtPath: path)
+        if attributes[.modificationDate] != nil {
+            mtimeWrites.withLock { $0 += 1 }
+        }
+    }
+}
+
 final class PureReadLibraryTests: XCTestCase {
     private func makeTempDir() throws -> URL {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("PureReadLibTests-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
+    }
+
+    func testRepeatedTemporaryChapterReadsDoNotRewriteRecency() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let files = CountingTouchFileManager()
+        let cache = PureReadChapterCacheStore(
+            downloadsRoot: dir.appendingPathComponent("Downloads"),
+            tempCacheRoot: dir.appendingPathComponent("Cache"),
+            fileManager: files
+        )
+        try await cache.saveTemporaryCache(bookUrl: "book://demo", chapterIndex: 0, content: "章节正文")
+        for _ in 1...12 {
+            let body = await cache.readChapter(bookUrl: "book://demo", chapterIndex: 0)
+            XCTAssertEqual(body, "章节正文")
+        }
+        XCTAssertEqual(files.mtimeWrites.withLock { $0 }, 1)
     }
 
     func testPermanentDownloadsSurviveTempCacheClearAndPromoteWithoutRefetch() async throws {
@@ -124,18 +152,21 @@ final class PureReadLibraryTests: XCTestCase {
     }
 
     func testDiagnosticsToggleRespectsUserDefaultsAndAlwaysRecord() {
-        let sink = PureReadInMemoryDiagnosticSink()
-        let diag = PureReadDiagnostics(sink: sink)
-        defer { UserDefaults.standard.removeObject(forKey: "pureread.diagnosticsEnabled") }
+        let suiteName = "pureread.test.diag.toggle.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)
+        defer { defaults?.removePersistentDomain(forName: suiteName) }
 
-        UserDefaults.standard.set(false, forKey: "pureread.diagnosticsEnabled")
+        let sink = PureReadInMemoryDiagnosticSink()
+        let diag = PureReadDiagnostics(sink: sink, userDefaultsSuiteName: suiteName)
+
+        defaults?.set(false, forKey: "pureread.diagnosticsEnabled")
         diag.record(.info, category: "Test", message: "普通日志应被忽略")
         XCTAssertTrue(diag.recentEvents().isEmpty)
 
         diag.record(.error, category: "Test", message: "关键日志始终记录", alwaysRecord: true)
         XCTAssertEqual(diag.recentEvents().count, 1)
 
-        UserDefaults.standard.set(true, forKey: "pureread.diagnosticsEnabled")
+        defaults?.set(true, forKey: "pureread.diagnosticsEnabled")
         diag.record(.info, category: "Test", message: "开启后恢复记录")
         XCTAssertEqual(diag.recentEvents().count, 2)
     }

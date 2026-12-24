@@ -76,6 +76,78 @@ public final class PureReadLibraryStore: Sendable {
                 CREATE INDEX IF NOT EXISTS idx_pr_replace_rules_order
                     ON pr_replace_rules(sort_order ASC, id ASC);
                 """)
+        },
+        PureReadSQLiteMigration(version: 4, name: "create_pr_source_subscriptions") { conn in
+            try conn.execute("""
+                CREATE TABLE IF NOT EXISTS pr_source_subscriptions(
+                    id TEXT PRIMARY KEY NOT NULL,
+                    name TEXT NOT NULL,
+                    url TEXT NOT NULL UNIQUE,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    sync_interval TEXT NOT NULL DEFAULT 'daily',
+                    wifi_only INTEGER NOT NULL DEFAULT 1,
+                    auto_enable_new INTEGER NOT NULL DEFAULT 1,
+                    removed_policy TEXT NOT NULL DEFAULT 'disable',
+                    etag TEXT,
+                    last_modified TEXT,
+                    last_synced_at REAL,
+                    last_error TEXT,
+                    last_summary_json TEXT,
+                    sort_order INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL,
+                    payload BLOB NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_pr_sub_order
+                    ON pr_source_subscriptions(sort_order ASC, created_at ASC);
+
+                CREATE TABLE IF NOT EXISTS pr_source_subscription_items(
+                    subscription_id TEXT NOT NULL,
+                    source_url TEXT NOT NULL,
+                    remote_rule_hash TEXT NOT NULL,
+                    last_seen_at REAL NOT NULL,
+                    PRIMARY KEY (subscription_id, source_url)
+                );
+                CREATE INDEX IF NOT EXISTS idx_pr_sub_items_source
+                    ON pr_source_subscription_items(source_url);
+
+                CREATE TABLE IF NOT EXISTS pr_source_local_states(
+                    source_url TEXT PRIMARY KEY NOT NULL,
+                    is_standalone_local INTEGER NOT NULL DEFAULT 1,
+                    user_enabled INTEGER NOT NULL DEFAULT 1,
+                    custom_group_override TEXT,
+                    is_weight_locked INTEGER NOT NULL DEFAULT 0,
+                    is_rule_locally_modified INTEGER NOT NULL DEFAULT 0,
+                    last_synced_rule_hash TEXT,
+                    pending_remote_payload BLOB,
+                    pending_remote_subscription_id TEXT,
+                    updated_at REAL NOT NULL
+                );
+
+                INSERT OR IGNORE INTO pr_source_local_states(
+                    source_url,
+                    is_standalone_local,
+                    user_enabled,
+                    custom_group_override,
+                    is_weight_locked,
+                    is_rule_locally_modified,
+                    last_synced_rule_hash,
+                    pending_remote_payload,
+                    pending_remote_subscription_id,
+                    updated_at
+                )
+                SELECT
+                    source_url,
+                    1,
+                    enabled,
+                    NULL,
+                    0,
+                    0,
+                    NULL,
+                    NULL,
+                    NULL,
+                    CAST(strftime('%s', 'now') AS REAL)
+                FROM pr_book_sources;
+                """)
         }
     ]
 
@@ -285,6 +357,15 @@ public final class PureReadLibraryStore: Sendable {
                 .blob(data)
             ]
         }
+        let now = Date().timeIntervalSince1970
+        let localStateRows: [[PureReadSQLiteValue]] = sources.map { source in
+            [
+                .text(source.bookSourceUrl),
+                .bool(true),
+                .bool(source.enabled),
+                .double(now)
+            ]
+        }
         try await pool.writeTransaction { conn in
             try conn.runBatch(
                 """
@@ -300,6 +381,14 @@ public final class PureReadLibraryStore: Sendable {
                     payload = excluded.payload
                 """,
                 rows: rows
+            )
+            try conn.runBatch(
+                """
+                INSERT OR IGNORE INTO pr_source_local_states(
+                    source_url, is_standalone_local, user_enabled, updated_at
+                ) VALUES(?, ?, ?, ?)
+                """,
+                rows: localStateRows
             )
         }
     }

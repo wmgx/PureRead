@@ -204,6 +204,25 @@ public final class PureReadJSEvaluator: Sendable {
                 ],
                 forKeyedSubscript: "book" as NSString
             )
+            jsContext.setObject(book.bookUrl, forKeyedSubscript: "bookUrl" as NSString)
+        } else {
+            jsContext.setObject("", forKeyedSubscript: "bookUrl" as NSString)
+        }
+        if let chapter = context.chapter {
+            jsContext.setObject(
+                [
+                    "url": chapter.url,
+                    "title": chapter.title,
+                    "index": chapter.index
+                ],
+                forKeyedSubscript: "chapter" as NSString
+            )
+            jsContext.setObject(chapter.url, forKeyedSubscript: "chapterUrl" as NSString)
+        } else {
+            jsContext.setObject("", forKeyedSubscript: "chapterUrl" as NSString)
+        }
+        for (varKey, varVal) in context.variables where !varKey.isEmpty {
+            jsContext.setObject(varVal, forKeyedSubscript: varKey as NSString)
         }
 
         // 注入精简 `java` 宿主桥接对象

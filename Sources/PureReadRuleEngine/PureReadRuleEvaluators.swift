@@ -124,6 +124,10 @@ public final class PureReadRuleEngine: Sendable {
                 }
                 var next: [String] = []
                 for fragment in current {
+                    if let jsonValues = Self.evalBareJSONFieldIfApplicable(fragment: fragment, chain: cssRun) {
+                        next.append(contentsOf: jsonValues)
+                        continue
+                    }
                     let matched = try Self.evalCSSChain(html: fragment, chain: cssRun)
                     next.append(contentsOf: matched)
                 }
@@ -228,6 +232,39 @@ public final class PureReadRuleEngine: Sendable {
             return kids.isEmpty ? [body] : kids
         }
         return [doc]
+    }
+
+    /// 兼容 Legado JSON 书源裸字段名（如 `name`、`bookUrl`、`title`）：
+    /// 当输入本身为 JSON 对象且规则为单步裸键名时，直接按 JSON 字段/路径取值，避免误走 HTML CSS 选择器。
+    private static func evalBareJSONFieldIfApplicable(
+        fragment: String,
+        chain: [(selector: String, attribute: String?, indexFilter: PureReadIndexFilter?)]
+    ) -> [String]? {
+        guard chain.count == 1, chain[0].indexFilter == nil else { return nil }
+        let trimmed = fragment.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("{"), trimmed.hasSuffix("}") else { return nil }
+        guard case .object(let dict) = try? PureJSONValue.decode(string: trimmed) else { return nil }
+
+        let candidateKey: String
+        if chain[0].selector.isEmpty, let attr = chain[0].attribute, !attr.isEmpty {
+            candidateKey = attr
+        } else if chain[0].attribute == nil, !chain[0].selector.isEmpty {
+            candidateKey = chain[0].selector
+        } else {
+            return nil
+        }
+
+        if let direct = dict[candidateKey] {
+            let val = direct.stringValue
+            return val.isEmpty ? [] : [val]
+        }
+
+        let forbiddenChars = CharacterSet(charactersIn: " \t\n\r>+~[#:,()=*\"'")
+        guard candidateKey.rangeOfCharacter(from: forbiddenChars) == nil else { return nil }
+        if candidateKey.contains(".") {
+            return (try? evalJSONPath(jsonText: trimmed, path: "$." + candidateKey)) ?? []
+        }
+        return []
     }
 
     private static func evalCSSChain(

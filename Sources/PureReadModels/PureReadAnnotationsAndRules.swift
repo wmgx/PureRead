@@ -75,6 +75,52 @@ public struct PureReadReadingRecord: Identifiable, Codable, Hashable, Sendable {
     }
 }
 
+private final class PureReadReplaceRuleCache: @unchecked Sendable {
+    static let shared = PureReadReplaceRuleCache()
+
+    private final class RegexBox: NSObject {
+        let regex: NSRegularExpression?
+        init(_ regex: NSRegularExpression?) { self.regex = regex }
+    }
+
+    private final class MappingBox: NSObject {
+        let mapping: [String: String]?
+        init(_ mapping: [String: String]?) { self.mapping = mapping }
+    }
+
+    private let regexCache: NSCache<NSString, RegexBox> = {
+        let cache = NSCache<NSString, RegexBox>()
+        cache.countLimit = 512
+        return cache
+    }()
+
+    private let mappingCache: NSCache<NSString, MappingBox> = {
+        let cache = NSCache<NSString, MappingBox>()
+        cache.countLimit = 64
+        return cache
+    }()
+
+    func regex(for pattern: String) -> NSRegularExpression? {
+        let key = pattern as NSString
+        if let cached = regexCache.object(forKey: key) {
+            return cached.regex
+        }
+        let compiled = try? NSRegularExpression(pattern: pattern, options: [])
+        regexCache.setObject(RegexBox(compiled), forKey: key)
+        return compiled
+    }
+
+    func characterMapping(for script: String, parse: (String) -> [String: String]?) -> [String: String]? {
+        let key = script as NSString
+        if let cached = mappingCache.object(forKey: key) {
+            return cached.mapping
+        }
+        let parsed = parse(script)
+        mappingCache.setObject(MappingBox(parsed), forKey: key)
+        return parsed
+    }
+}
+
 /// 正文/标题净化替换规则（内置预编译正则安全执行器）。
 public struct PureReadReplaceRule: Identifiable, Codable, Hashable, Sendable {
     public var id: Int64
@@ -133,11 +179,57 @@ public struct PureReadReplaceRule: Identifiable, Codable, Hashable, Sendable {
         if !isRegex {
             return text.replacingOccurrences(of: pattern, with: replacement)
         }
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else {
+        guard let regex = PureReadReplaceRuleCache.shared.regex(for: pattern) else {
             return text
         }
         let fullRange = NSRange(text.startIndex..., in: text)
+        if let marker = replacement.range(of: "@js:", options: .caseInsensitive) {
+            let matches = regex.matches(in: text, range: fullRange)
+            guard !matches.isEmpty, replacement[..<marker.lowerBound].allSatisfy(\.isWhitespace),
+                  let mapping = PureReadReplaceRuleCache.shared.characterMapping(
+                      for: String(replacement[marker.upperBound...]),
+                      parse: Self.characterMapping
+                  ) else { return text }
+            let output = NSMutableString(string: text)
+            for match in matches.reversed() {
+                if let value = mapping[output.substring(with: match.range)] {
+                    output.replaceCharacters(in: match.range, with: value)
+                }
+            }
+            return output as String
+        }
         return regex.stringByReplacingMatches(in: text, options: [], range: fullRange, withTemplate: replacement)
+    }
+
+    // 导入的净化规则可能用 R=result; R=="０"?"0":…:R 表示字符映射。
+    // 仅解析完整的映射表，避免在阅读页和规则预览中执行任意脚本。
+    private static func characterMapping(_ script: String) -> [String: String]? {
+        let scanner = Scanner(string: script)
+        scanner.caseSensitive = true
+        guard let variable = scanner.scanCharacters(from: .letters),
+              scanner.scanString("=") != nil, scanner.scanString("result") != nil,
+              scanner.scanString(";") != nil else { return nil }
+
+        func literal() -> String? {
+            guard let quote = scanner.scanString("\"") ?? scanner.scanString("'") else { return nil }
+            scanner.charactersToBeSkipped = nil
+            defer { scanner.charactersToBeSkipped = .whitespacesAndNewlines }
+            let value = scanner.scanUpToString(quote) ?? ""
+            guard !value.contains("\\"), scanner.scanString(quote) != nil else { return nil }
+            return value
+        }
+
+        var mapping: [String: String] = [:]
+        while scanner.scanString(variable) != nil {
+            guard scanner.scanString("===") != nil || scanner.scanString("==") != nil else {
+                _ = scanner.scanString(";")
+                return scanner.isAtEnd ? mapping : nil
+            }
+            guard let key = literal(), scanner.scanString("?") != nil,
+                  let value = literal(), scanner.scanString(":") != nil else { return nil }
+            if mapping[key] == nil { mapping[key] = value }
+        }
+        return nil
     }
 }
 

@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 #if SWIFT_PACKAGE
 import PureReadFoundation
@@ -168,6 +169,7 @@ public struct PureReadBookSource: PureReadSourceIdentity, Identifiable, Codable,
     public var ruleBookInfo: PureReadBookInfoRule?
     public var ruleToc: PureReadTocRule?
     public var ruleContent: PureReadContentRule?
+    public var ruleParaComments: PureReadParaCommentRule?
     public var extraFields: [String: PureJSONValue]
 
     public init(
@@ -193,6 +195,7 @@ public struct PureReadBookSource: PureReadSourceIdentity, Identifiable, Codable,
         ruleBookInfo: PureReadBookInfoRule? = nil,
         ruleToc: PureReadTocRule? = nil,
         ruleContent: PureReadContentRule? = nil,
+        ruleParaComments: PureReadParaCommentRule? = nil,
         extraFields: [String: PureJSONValue] = [:]
     ) {
         self.bookSourceUrl = bookSourceUrl
@@ -217,6 +220,7 @@ public struct PureReadBookSource: PureReadSourceIdentity, Identifiable, Codable,
         self.ruleBookInfo = ruleBookInfo
         self.ruleToc = ruleToc
         self.ruleContent = ruleContent
+        self.ruleParaComments = ruleParaComments
         self.extraFields = extraFields
     }
 
@@ -246,7 +250,7 @@ public struct PureReadBookSource: PureReadSourceIdentity, Identifiable, Codable,
         case enabled, enabledExplore, customOrder, weight
         case header, concurrentRate, jsLib, loginUrl, loginCheckJs
         case searchUrl, exploreUrl, bookUrlPattern
-        case ruleSearch, ruleExplore, ruleBookInfo, ruleToc, ruleContent
+        case ruleSearch, ruleExplore, ruleBookInfo, ruleToc, ruleContent, ruleParaComments
     }
 
     public init(from decoder: Decoder) throws {
@@ -274,6 +278,7 @@ public struct PureReadBookSource: PureReadSourceIdentity, Identifiable, Codable,
         ruleBookInfo = try? c.decodeIfPresent(PureReadBookInfoRule.self, forKey: .ruleBookInfo)
         ruleToc = try? c.decodeIfPresent(PureReadTocRule.self, forKey: .ruleToc)
         ruleContent = try? c.decodeIfPresent(PureReadContentRule.self, forKey: .ruleContent)
+        ruleParaComments = try? c.decodeIfPresent(PureReadParaCommentRule.self, forKey: .ruleParaComments)
 
         let known = Set(CodingKeys.allCases.map(\.rawValue))
         if case .object(let dict) = try? PureJSONValue(from: decoder) {
@@ -307,7 +312,32 @@ public struct PureReadBookSource: PureReadSourceIdentity, Identifiable, Codable,
         return nil
     }
 
+    private struct DynamicCodingKey: CodingKey {
+        var stringValue: String
+        var intValue: Int?
+
+        init?(stringValue: String) {
+            self.stringValue = stringValue
+            self.intValue = nil
+        }
+
+        init?(intValue: Int) {
+            self.intValue = intValue
+            self.stringValue = String(intValue)
+        }
+    }
+
     public func encode(to encoder: Encoder) throws {
+        if !extraFields.isEmpty {
+            let known = Set(CodingKeys.allCases.map(\.rawValue))
+            var extraContainer = encoder.container(keyedBy: DynamicCodingKey.self)
+            for (key, value) in extraFields where !known.contains(key) {
+                if let codingKey = DynamicCodingKey(stringValue: key) {
+                    try extraContainer.encode(value, forKey: codingKey)
+                }
+            }
+        }
+
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(bookSourceUrl, forKey: .bookSourceUrl)
         try c.encode(bookSourceName, forKey: .bookSourceName)
@@ -331,5 +361,96 @@ public struct PureReadBookSource: PureReadSourceIdentity, Identifiable, Codable,
         try c.encodeIfPresent(ruleBookInfo, forKey: .ruleBookInfo)
         try c.encodeIfPresent(ruleToc, forKey: .ruleToc)
         try c.encodeIfPresent(ruleContent, forKey: .ruleContent)
+        try c.encodeIfPresent(ruleParaComments, forKey: .ruleParaComments)
+    }
+
+    private struct RuleOnlyCanonicalPayload: Encodable {
+        let bookSourceUrl: String
+        let bookSourceType: Int
+        let nonSensitiveHeader: String?
+        let concurrentRate: String?
+        let jsLib: String?
+        let loginUrl: String?
+        let loginCheckJs: String?
+        let searchUrl: String?
+        let exploreUrl: String?
+        let bookUrlPattern: String?
+        let ruleSearch: PureReadSearchRule?
+        let ruleExplore: PureReadSearchRule?
+        let ruleBookInfo: PureReadBookInfoRule?
+        let ruleToc: PureReadTocRule?
+        let ruleContent: PureReadContentRule?
+        let ruleParaComments: PureReadParaCommentRule?
+        let extraFields: [String: PureJSONValue]
+    }
+
+    private struct RemoteSyncCanonicalPayload: Encodable {
+        let ruleFingerprint: String
+        let bookSourceName: String
+        let bookSourceGroup: String?
+        let bookSourceComment: String?
+    }
+
+    /// 仅针对解析规则、网络模板与扩展字段计算稳定指纹（排除启停、权重、排序、分组和敏感 Cookie）。
+    /// 用于判定用户是否手动修改过规则本身。
+    public func ruleOnlyFingerprint() -> String {
+        let payload = RuleOnlyCanonicalPayload(
+            bookSourceUrl: bookSourceUrl,
+            bookSourceType: bookSourceType.rawValue,
+            nonSensitiveHeader: PureReadSourceHeaderSanitizer.removingSensitiveHeaders(from: header),
+            concurrentRate: concurrentRate,
+            jsLib: jsLib,
+            loginUrl: loginUrl,
+            loginCheckJs: loginCheckJs,
+            searchUrl: searchUrl,
+            exploreUrl: exploreUrl,
+            bookUrlPattern: bookUrlPattern,
+            ruleSearch: ruleSearch,
+            ruleExplore: ruleExplore,
+            ruleBookInfo: ruleBookInfo,
+            ruleToc: ruleToc,
+            ruleContent: ruleContent,
+            ruleParaComments: ruleParaComments,
+            extraFields: extraFields
+        )
+        return Self.sha256Hex(of: payload)
+    }
+
+    /// 针对全部远端托管字段计算稳定指纹（包含规则指纹 + 书源名/备注/原始分组，排除本地偏好与敏感鉴权头）。
+    /// 用于订阅同步三方合并判断远端是否发生变更。
+    public func remoteSyncFingerprint() -> String {
+        let payload = RemoteSyncCanonicalPayload(
+            ruleFingerprint: ruleOnlyFingerprint(),
+            bookSourceName: bookSourceName,
+            bookSourceGroup: bookSourceGroup,
+            bookSourceComment: bookSourceComment
+        )
+        return Self.sha256Hex(of: payload)
+    }
+
+    /// 导出或分享书源时的安全拷贝：按需应用用户自定义分组，并默认脱敏敏感请求头。
+    public func preparedForExport(
+        customGroupOverride: String? = nil,
+        stripSensitiveHeaders: Bool = true
+    ) -> PureReadBookSource {
+        var copy = self
+        if let customGroupOverride {
+            let trimmed = customGroupOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                copy.bookSourceGroup = trimmed
+            }
+        }
+        if stripSensitiveHeaders {
+            copy.header = PureReadSourceHeaderSanitizer.removingSensitiveHeaders(from: copy.header)
+        }
+        return copy
+    }
+
+    private static func sha256Hex<T: Encodable>(of value: T) -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let data = (try? encoder.encode(value)) ?? Data()
+        let digest = SHA256.hash(data: data)
+        return digest.map { String(format: "%02x", $0) }.joined()
     }
 }
