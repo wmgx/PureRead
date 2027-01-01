@@ -203,6 +203,39 @@ public actor PureReadHttpTTSService {
         throw lastError
     }
 
+    /// 严格用于 GET 查询参数值的字符集（RFC 3986 unreserved），确保 `&`、`=`、`+`、`#`、`%`、`?`、`/` 与非 ASCII 字符全部百分号编码。
+    private static let strictQueryValueAllowed: CharacterSet = {
+        var allowed = CharacterSet()
+        allowed.insert(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+        return allowed
+    }()
+
+    /// 对 GET 模板中的查询参数值（如 `{{speakText}}`、`{{voice}}`）执行严格百分号编码。
+    public nonisolated static func encodeQueryValue(_ value: String) -> String {
+        value.addingPercentEncoding(withAllowedCharacters: strictQueryValueAllowed) ?? value
+    }
+
+    /// 根据 GET 模板解析并构造合法请求 URL（对文本与音色均执行严格查询值编码）。
+    public nonisolated static func resolveGETURL(
+        template: String,
+        text: String,
+        speechRate: Double = 1.0,
+        voice: String
+    ) -> URL? {
+        let base = normalizeEndpoint(template)
+        guard !base.isEmpty, base.contains("{{speakText}}") || base.contains("{{text}}") else {
+            return nil
+        }
+        let encodedText = encodeQueryValue(text)
+        let encodedVoice = encodeQueryValue(voice)
+        let resolvedURLStr = base
+            .replacingOccurrences(of: "{{speakText}}", with: encodedText)
+            .replacingOccurrences(of: "{{text}}", with: encodedText)
+            .replacingOccurrences(of: "{{speakSpeed}}", with: String(Int((speechRate * 10).rounded())))
+            .replacingOccurrences(of: "{{voice}}", with: encodedVoice)
+        return URL(string: resolvedURLStr)
+    }
+
     /// 合成音频数据并完成有效性验证。
     public func synthesize(
         config: PureReadTTSEngineConfig,
@@ -217,13 +250,12 @@ public actor PureReadHttpTTSService {
         let activeVoice = voiceOverride ?? config.voiceID ?? "zh-CN-XiaoxiaoNeural"
         let request: URLRequest
         if base.contains("{{speakText}}") || base.contains("{{text}}") {
-            let encoded = text.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? text
-            let resolvedURLStr = base
-                .replacingOccurrences(of: "{{speakText}}", with: encoded)
-                .replacingOccurrences(of: "{{text}}", with: encoded)
-                .replacingOccurrences(of: "{{speakSpeed}}", with: String(Int((speechRate * 10).rounded())))
-                .replacingOccurrences(of: "{{voice}}", with: activeVoice)
-            guard let url = URL(string: resolvedURLStr) else {
+            guard let url = Self.resolveGETURL(
+                template: base,
+                text: text,
+                speechRate: speechRate,
+                voice: activeVoice
+            ) else {
                 throw PureReadTTSError.invalidEndpoint("请求模板无法生成合法 URL")
             }
             var req = URLRequest(url: url)

@@ -57,9 +57,54 @@ public struct PureReadSpokenAnchor: Equatable, Hashable, Sendable {
     }
 }
 
+/// 朗读片段结束后的逻辑边界类型（用于驱动自然停顿节奏，彻底消除段内误加长停顿与场景分隔漏停顿）。
+public enum PureReadSpeechBreakKind: String, Equatable, Hashable, Sendable {
+    /// 说话人引导语后紧接对白（如“刘盈笑道：”后接对白），音频本身已带冒号停顿，无需额外延时。
+    case dialogueLeadIn
+    /// 超长单句在逗号/顿号/空白处切分后的半句衔接，无需额外延时。
+    case clauseContinuation
+    /// 同自然段内两个完整句子之间的分片边界（轻微句间停顿）。
+    case sentenceBoundary
+    /// 自然段结尾（遵循用户“段间停顿”配置）。
+    case paragraphEnd
+    /// 场景切换分隔线（如 `***`、`———`、`===`）前的自然段结尾（明显加长停顿）。
+    case sceneBreak
+}
+
+/// 长段智能分片产出：保证 `text` 为原文精确子串（不破坏阅读器跟读定位），并携带精确段号与边界停顿语义。
+public struct PureReadSpeechChunk: Equatable, Hashable, Sendable {
+    public let text: String
+    public let isDialogue: Bool
+    public let inferredSpeaker: String?
+    public let paragraphIndex: Int
+    public let chapterFraction: Double
+    public let breakAfter: PureReadSpeechBreakKind
+
+    public var isParagraphEnd: Bool {
+        breakAfter == .paragraphEnd || breakAfter == .sceneBreak
+    }
+
+    public init(
+        text: String,
+        isDialogue: Bool,
+        inferredSpeaker: String? = nil,
+        paragraphIndex: Int,
+        chapterFraction: Double,
+        breakAfter: PureReadSpeechBreakKind
+    ) {
+        self.text = text
+        self.isDialogue = isDialogue
+        self.inferredSpeaker = inferredSpeaker
+        self.paragraphIndex = paragraphIndex
+        self.chapterFraction = chapterFraction
+        self.breakAfter = breakAfter
+    }
+}
+
 /// 零依赖中英文句子级切分与朗读时间轴估算器：
-/// - 优先按句末标点（`。！？；!?;…` 及非小数/域名的英文句号 `.`）切分，保留连用标点与紧随其后的闭合引号/括号；
-/// - 若单句超过 `maxSentenceChars`（如无句号的超长逗号连句），自动在子句标点（`，、：:` / 破折号）处二次细分；
+/// - 优先按句末标点（`。！？；!?;…` 及非小数/域名/英文缩写的英文句号 `.`）切分，保留连用标点与紧随其后的闭合引号/括号；
+/// - 自动保护句中嵌入引号（如 `听到“不可能？”，他愣住了。` 不在逗号前硬断）与短结巴省略号（如 `他……他死了！`）；
+/// - 若单句超过 `maxSentenceChars`（如无句号的超长逗号连句），按 `，：——` > `、` > 空白 > 词边界分层平衡细分；
 /// - 为每个句子计算“可读字符 + 停顿标点”加权时长占比，供在线 HTTP TTS（无字级时间戳）平滑同步句子高亮，
 ///   同时支持系统 `AVSpeechSynthesizer` 通过 `willSpeakRangeOfSpeechString` 精确映射当前句。
 public enum PureReadSentenceSplitter {
@@ -102,6 +147,29 @@ public enum PureReadSentenceSplitter {
         0x003E  // >
     ]
 
+    private static let closingQuoteScalars: Set<UInt32> = [
+        0x201D, // ”
+        0x2019, // ’
+        0x300D, // 」
+        0x300F, // 』
+        0x0022  // "
+    ]
+
+    private static let embeddedQuoteFollowScalars: Set<UInt32> = [
+        0xFF0C, // ，
+        0x002C, // ,
+        0x3001, // 、
+        0x7684, // 的
+        0x4E4B  // 之
+    ]
+
+    private static let englishAbbreviations: Set<String> = [
+        "mr", "mrs", "ms", "dr", "prof", "st", "jr", "sr", "vs", "no", "vol",
+        "ch", "fig", "inc", "ltd", "co", "gen", "col", "capt", "lt", "sgt",
+        "rev", "hon", "pres", "gov", "dept", "est", "approx", "eg", "ie",
+        "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec"
+    ]
+
     public static func split(
         segmentText: String,
         maxSentenceChars: Int = 64
@@ -123,40 +191,67 @@ public enum PureReadSentenceSplitter {
         utf16Offsets.append(cursorUTF16)
 
         var startScalarIdx = 0
-        var hasReadableInCurrent = false
+        var readableCountInCurrent = 0
         var i = 0
         while i < scalars.count {
             let s = scalars[i]
             if isReadable(s) {
-                hasReadableInCurrent = true
+                readableCountInCurrent += 1
             }
 
             let isEndPunct: Bool
+            let isEllipsisCandidate: Bool
             if strongEndScalars.contains(s.value) {
                 isEndPunct = true
+                isEllipsisCandidate = (s.value == 0x2026)
             } else if s.value == 0x002E { // '.'
+                let isDotEllipsis = (i + 1 < scalars.count && scalars[i + 1].value == 0x002E)
                 isEndPunct = isEnglishSentencePeriod(at: i, in: scalars)
+                isEllipsisCandidate = isDotEllipsis
             } else {
                 isEndPunct = false
+                isEllipsisCandidate = false
             }
 
-            if isEndPunct && hasReadableInCurrent {
+            if isEndPunct && readableCountInCurrent > 0 {
                 var endIdx = i + 1
                 // 吞并连续句末标点（如“？！”，“……”，“...”）
                 while endIdx < scalars.count && (strongEndScalars.contains(scalars[endIdx].value) || scalars[endIdx].value == 0x002E) {
                     endIdx += 1
                 }
+                let punctEndIdx = endIdx
+                var swallowedClosingQuote = false
                 // 吞并紧贴句末的闭合引号与括号（如 `。”`、`！”）`）
                 while endIdx < scalars.count && closingWrappers.contains(scalars[endIdx].value) {
+                    if closingQuoteScalars.contains(scalars[endIdx].value) {
+                        swallowedClosingQuote = true
+                    }
                     endIdx += 1
                 }
+
+                // 保护短结巴/停顿省略号（如“他……他死了！”“我……不知道。”），避免 1~3 字被强行劈开
+                if isEllipsisCandidate && readableCountInCurrent <= 3 && !swallowedClosingQuote {
+                    let hasMoreReadable = endIdx < scalars.count && scalars[endIdx...].contains(where: isReadable)
+                    if hasMoreReadable {
+                        i = punctEndIdx
+                        continue
+                    }
+                }
+
+                // 保护句中嵌入引号（如“听到那句‘不可能？’，他愣住了。”），避免在下句开头残留逗号/“的”
+                if swallowedClosingQuote && endIdx < scalars.count
+                    && embeddedQuoteFollowScalars.contains(scalars[endIdx].value) {
+                    i = endIdx
+                    continue
+                }
+
                 let rangeLoc = utf16Offsets[startScalarIdx]
                 let rangeEnd = utf16Offsets[endIdx]
                 if let trimmed = trimmedNSRange(in: ns, range: NSRange(location: rangeLoc, length: rangeEnd - rangeLoc)) {
                     rawRanges.append(trimmed)
                 }
                 startScalarIdx = endIdx
-                hasReadableInCurrent = false
+                readableCountInCurrent = 0
                 i = endIdx
                 continue
             }
@@ -185,7 +280,7 @@ public enum PureReadSentenceSplitter {
             }
         }
 
-        // 2. 对超长无句号连句按子句标点（，：——）二次细分，避免单次高亮跨度过大
+        // 2. 对超长无句号连句按子句标点（，：—— > 、 > 空白 > 词边界）二次细分，避免单次高亮或合成跨度过大
         let effectiveMax = max(24, maxSentenceChars)
         var finalRanges: [NSRange] = []
         for range in rawRanges {
@@ -302,60 +397,130 @@ public enum PureReadSentenceSplitter {
         }
         utf16Offsets.append(acc)
 
-        let minChunk = max(16, maxChars / 3)
+        let minChunk = max(12, maxChars / 3)
         var result: [NSRange] = []
         var chunkStart = 0
-        var lastClauseCut: Int? = nil
-        var i = 0
 
-        while i < scalars.count {
-            let s = scalars[i]
-            let countInChunk = i - chunkStart + 1
-            if clauseScalars.contains(s.value) {
-                var endIdx = i + 1
-                while endIdx < scalars.count && (clauseScalars.contains(scalars[endIdx].value) || closingWrappers.contains(scalars[endIdx].value)) {
-                    endIdx += 1
-                }
-                if endIdx - chunkStart >= minChunk {
-                    lastClauseCut = endIdx
-                }
-                if endIdx - chunkStart >= maxChars - 8 {
-                    let cut = endIdx
-                    let r = NSRange(location: utf16Offsets[chunkStart], length: utf16Offsets[cut] - utf16Offsets[chunkStart])
-                    if let trimmed = trimmedNSRange(in: ns, range: r) {
+        while chunkStart < scalars.count {
+            let remaining = scalars.count - chunkStart
+            if remaining <= maxChars {
+                let r = NSRange(location: utf16Offsets[chunkStart], length: NSMaxRange(range) - utf16Offsets[chunkStart])
+                if let trimmed = trimmedNSRange(in: ns, range: r) {
+                    if !result.isEmpty && ns.substring(with: trimmed).count < 6 {
+                        let prev = result.removeLast()
+                        result.append(NSRange(location: prev.location, length: NSMaxRange(trimmed) - prev.location))
+                    } else {
                         result.append(trimmed)
                     }
-                    chunkStart = cut
-                    lastClauseCut = nil
-                    i = cut
+                }
+                break
+            }
+
+            // 若剩余长度在 (maxChars, maxChars * 2] 之间，优先选择靠近中点的子句标点，避免切出极短残尾
+            let preferBalanced = remaining <= maxChars * 2
+            let idealTarget = preferBalanced ? (remaining / 2) : (maxChars - 6)
+            let searchLimit = min(scalars.count, chunkStart + maxChars)
+
+            var bestClauseCut: Int?
+            var bestClauseScore = Int.max
+            var bestMinorCut: Int?
+            var bestMinorScore = Int.max
+            var lastSpaceCut: Int?
+
+            var i = chunkStart
+            while i < searchLimit {
+                let s = scalars[i]
+                if clauseScalars.contains(s.value) {
+                    var endIdx = i + 1
+                    while endIdx < scalars.count
+                        && (clauseScalars.contains(scalars[endIdx].value) || closingWrappers.contains(scalars[endIdx].value)) {
+                        endIdx += 1
+                    }
+                    let len = endIdx - chunkStart
+                    if len >= minChunk && len <= maxChars + 4 {
+                        let remainingAfter = scalars.count - endIdx
+                        if remainingAfter == 0 || remainingAfter >= 6 {
+                            let score = preferBalanced ? abs(len - idealTarget) : (maxChars - len)
+                            if score < bestClauseScore {
+                                bestClauseScore = score
+                                bestClauseCut = endIdx
+                            }
+                        }
+                    }
+                    i = endIdx
+                    continue
+                } else if minorPauseScalars.contains(s.value) {
+                    var endIdx = i + 1
+                    while endIdx < scalars.count && closingWrappers.contains(scalars[endIdx].value) {
+                        endIdx += 1
+                    }
+                    let len = endIdx - chunkStart
+                    if len >= minChunk && len <= maxChars + 2 {
+                        let remainingAfter = scalars.count - endIdx
+                        if remainingAfter == 0 || remainingAfter >= 6 {
+                            let score = preferBalanced ? abs(len - idealTarget) : (maxChars - len)
+                            if score < bestMinorScore {
+                                bestMinorScore = score
+                                bestMinorCut = endIdx
+                            }
+                        }
+                    }
+                    i = endIdx
+                    continue
+                } else if CharacterSet.whitespaces.contains(s) {
+                    var endIdx = i + 1
+                    while endIdx < scalars.count && CharacterSet.whitespaces.contains(scalars[endIdx]) {
+                        endIdx += 1
+                    }
+                    if endIdx - chunkStart >= minChunk {
+                        lastSpaceCut = endIdx
+                    }
+                    i = endIdx
                     continue
                 }
-            } else if countInChunk >= maxChars {
-                let cut = lastClauseCut ?? (i + 1)
-                let r = NSRange(location: utf16Offsets[chunkStart], length: utf16Offsets[cut] - utf16Offsets[chunkStart])
-                if let trimmed = trimmedNSRange(in: ns, range: r) {
-                    result.append(trimmed)
-                }
-                chunkStart = cut
-                lastClauseCut = nil
-                i = cut
-                continue
+                i += 1
             }
-            i += 1
+
+            let cut: Int
+            if let c = bestClauseCut {
+                cut = c
+            } else if let m = bestMinorCut {
+                cut = m
+            } else if let sp = lastSpaceCut {
+                cut = sp
+            } else {
+                // 极端无标点无空格长串：回退避开英文单词/数字中间，避免把“HTTP200”切两半
+                var fallbackCut = searchLimit
+                if fallbackCut < scalars.count && isASCIIAlnum(scalars[fallbackCut]) {
+                    var back = fallbackCut
+                    while back > chunkStart + minChunk && isASCIIAlnum(scalars[back - 1]) {
+                        back -= 1
+                    }
+                    if back > chunkStart + minChunk && !isASCIIAlnum(scalars[back - 1]) {
+                        fallbackCut = back
+                    }
+                }
+                cut = max(chunkStart + 1, fallbackCut)
+            }
+
+            let r = NSRange(location: utf16Offsets[chunkStart], length: utf16Offsets[cut] - utf16Offsets[chunkStart])
+            if let trimmed = trimmedNSRange(in: ns, range: r) {
+                result.append(trimmed)
+            }
+            chunkStart = cut
         }
 
-        if chunkStart < scalars.count {
-            let r = NSRange(location: utf16Offsets[chunkStart], length: NSMaxRange(range) - utf16Offsets[chunkStart])
-            if let trimmed = trimmedNSRange(in: ns, range: r) {
-                if !result.isEmpty && ns.substring(with: trimmed).count < 6 {
-                    let prev = result.removeLast()
-                    result.append(NSRange(location: prev.location, length: NSMaxRange(trimmed) - prev.location))
-                } else {
-                    result.append(trimmed)
-                }
-            }
-        }
         return result.isEmpty ? [range] : result
+    }
+
+    private static func isASCIIAlnum(_ s: UnicodeScalar) -> Bool {
+        (0x30...0x39).contains(s.value)
+            || (0x41...0x5A).contains(s.value)
+            || (0x61...0x7A).contains(s.value)
+    }
+
+    private static func isASCIILetter(_ s: UnicodeScalar) -> Bool {
+        (0x41...0x5A).contains(s.value) || (0x61...0x7A).contains(s.value)
     }
 
     private static func isEnglishSentencePeriod(at idx: Int, in scalars: [UnicodeScalar]) -> Bool {
@@ -364,12 +529,59 @@ public enum PureReadSentenceSplitter {
         if prevIsDigit && nextIsDigit { return false }
         if idx + 1 >= scalars.count { return true }
         let next = scalars[idx + 1]
+        if next.value == 0x002E { return true } // "..."
+
+        // 检查常见英文缩写（Mr. / Dr. / No. / St.）及人名首字母缩写（J. K. Rowling）
+        if idx > 0 && isASCIILetter(scalars[idx - 1]) {
+            var start = idx - 1
+            while start > 0 && isASCIILetter(scalars[start - 1]) {
+                start -= 1
+            }
+            let tokenLen = idx - start
+            if tokenLen == 1 {
+                // 单字母缩写（如 J. K. Rowling / U.S.A.），后接空格+字母或直接接字母时不断句
+                let scalarVal = scalars[start].value
+                if (0x41...0x5A).contains(scalarVal) {
+                    if isASCIILetter(next) { return false }
+                    if CharacterSet.whitespaces.contains(next) {
+                        var k = idx + 1
+                        while k < scalars.count && CharacterSet.whitespaces.contains(scalars[k]) { k += 1 }
+                        if k < scalars.count && (0x41...0x5A).contains(scalars[k].value) {
+                            return false
+                        }
+                    }
+                }
+            } else if tokenLen <= 6 {
+                let token = String(String.UnicodeScalarView(scalars[start..<idx])).lowercased()
+                if englishAbbreviations.contains(token) {
+                    if CharacterSet.whitespaces.contains(next) || (0x30...0x39).contains(next.value) || isCJK(next) {
+                        return false
+                    }
+                }
+            }
+        }
+
         if CharacterSet.whitespacesAndNewlines.contains(next) || closingWrappers.contains(next.value) {
             return true
         }
         if isCJK(next) { return true }
-        if next.value == 0x002E { return true } // "..."
         return false
+    }
+
+    static func endsWithStrongSentenceEnd(_ text: String) -> Bool {
+        let scalars = Array(text.unicodeScalars)
+        var i = scalars.count - 1
+        while i >= 0 && (CharacterSet.whitespacesAndNewlines.contains(scalars[i]) || closingWrappers.contains(scalars[i].value)) {
+            i -= 1
+        }
+        guard i >= 0 else { return false }
+        return strongEndScalars.contains(scalars[i].value) || scalars[i].value == 0x002E
+    }
+
+    static func endsWithDialogueLeadIn(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let last = trimmed.last else { return false }
+        return "：:，,".contains(last)
     }
 
     private static func isCJK(_ s: UnicodeScalar) -> Bool {
@@ -458,5 +670,228 @@ public enum PureReadSentenceSplitter {
             }
         }
         return max(1.0, weight)
+    }
+}
+
+/// 面向听书合成队列的句子级智能长段分片器：
+/// - 保持与 `PureReadSpeechPlanner.paragraphs(in:)` 完全一致的自然段编号；
+/// - 识别场景分隔线（`***`、`———`、`===`、`···` 等），不朗读符号并为前一段升级为 `.sceneBreak` 长停顿；
+/// - 仅在需要按音高区分对白时启用 `PureReadDialogueSplitter`，在线单音色 TTS 整段保留以获得最自然的语流；
+/// - 超长段落基于 `PureReadSentenceSplitter` 在完整句末打包，并自动均衡尾段消除孤立短尾，绝不在词中硬截断。
+public enum PureReadSpeechChunker {
+    private static let dividerChars = Set("*＊-—–=·…~～_#◆◇★☆■□●○═─━┄┈• \t\u{3000}")
+
+    public static func isSceneDivider(_ paragraph: String) -> Bool {
+        let trimmed = paragraph.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 2 else { return false }
+        let hasReadable = trimmed.unicodeScalars.contains { s in
+            (0x4E00...0x9FFF).contains(s.value)
+                || (0x3400...0x4DBF).contains(s.value)
+                || CharacterSet.alphanumerics.contains(s)
+        }
+        guard !hasReadable else { return false }
+        return trimmed.allSatisfy { dividerChars.contains($0) }
+    }
+
+    public static func chunk(
+        text: String,
+        maxChars: Int = 160,
+        splitDialogue: Bool = false
+    ) -> [PureReadSpeechChunk] {
+        let paragraphs = text
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !paragraphs.isEmpty else { return [] }
+
+        let effectiveMax = max(32, maxChars)
+        let totalRawChars = max(1, paragraphs.reduce(0) { $0 + $1.count })
+        var chunks: [PureReadSpeechChunk] = []
+        var consumedChars = 0
+
+        for (paraIndex, para) in paragraphs.enumerated() {
+            let paraOffset = consumedChars
+            consumedChars += para.count
+
+            if isSceneDivider(para) {
+                // 场景分隔线本身不朗读，但给前一段落末尾升级为场景切换停顿
+                if let last = chunks.popLast() {
+                    chunks.append(PureReadSpeechChunk(
+                        text: last.text,
+                        isDialogue: last.isDialogue,
+                        inferredSpeaker: last.inferredSpeaker,
+                        paragraphIndex: last.paragraphIndex,
+                        chapterFraction: last.chapterFraction,
+                        breakAfter: .sceneBreak
+                    ))
+                }
+                continue
+            }
+
+            let rawSegments: [PureReadDialogueSegment]
+            if splitDialogue {
+                rawSegments = PureReadDialogueSplitter.split(text: para)
+            } else {
+                rawSegments = [PureReadDialogueSegment(id: 0, text: para, isDialogue: false)]
+            }
+            let readableSegments = rawSegments.filter { hasReadableContent($0.text) }
+            guard !readableSegments.isEmpty else { continue }
+
+            var segCursor = paraOffset
+            for (segIdx, seg) in readableSegments.enumerated() {
+                let originalTrimmed = seg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                let segStartOffset = segCursor
+                segCursor += originalTrimmed.count
+
+                let isLastSegInPara = (segIdx == readableSegments.count - 1)
+                let segEndBreak: PureReadSpeechBreakKind
+                if isLastSegInPara {
+                    segEndBreak = .paragraphEnd
+                } else if !seg.isDialogue && readableSegments[segIdx + 1].isDialogue
+                            && PureReadSentenceSplitter.endsWithDialogueLeadIn(originalTrimmed) {
+                    segEndBreak = .dialogueLeadIn
+                } else if PureReadSentenceSplitter.endsWithStrongSentenceEnd(originalTrimmed) {
+                    segEndBreak = .sentenceBoundary
+                } else {
+                    segEndBreak = .clauseContinuation
+                }
+
+                if originalTrimmed.count <= effectiveMax {
+                    chunks.append(PureReadSpeechChunk(
+                        text: originalTrimmed,
+                        isDialogue: seg.isDialogue,
+                        inferredSpeaker: seg.inferredSpeaker,
+                        paragraphIndex: paraIndex,
+                        chapterFraction: min(1, max(0, Double(segStartOffset) / Double(totalRawChars))),
+                        breakAfter: segEndBreak
+                    ))
+                } else {
+                    let pieces = packLongSegment(originalTrimmed, maxChars: effectiveMax)
+                    var pieceOffset = segStartOffset
+                    for (pieceIdx, piece) in pieces.enumerated() {
+                        let isLastPiece = (pieceIdx == pieces.count - 1)
+                        let breakKind: PureReadSpeechBreakKind
+                        if isLastPiece {
+                            breakKind = segEndBreak
+                        } else if PureReadSentenceSplitter.endsWithStrongSentenceEnd(piece) {
+                            breakKind = .sentenceBoundary
+                        } else {
+                            breakKind = .clauseContinuation
+                        }
+                        chunks.append(PureReadSpeechChunk(
+                            text: piece,
+                            isDialogue: seg.isDialogue,
+                            inferredSpeaker: seg.inferredSpeaker,
+                            paragraphIndex: paraIndex,
+                            chapterFraction: min(1, max(0, Double(pieceOffset) / Double(totalRawChars))),
+                            breakAfter: breakKind
+                        ))
+                        pieceOffset += piece.count
+                    }
+                }
+            }
+        }
+        return chunks
+    }
+
+    /// 依据边界语义与用户「段间停顿」设置计算实际附加停顿时长（秒）。
+    public static func recommendedPause(
+        after breakKind: PureReadSpeechBreakKind,
+        text: String,
+        userParagraphPause: TimeInterval
+    ) -> TimeInterval {
+        let basePause = min(1.2, max(0.0, userParagraphPause))
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch breakKind {
+        case .dialogueLeadIn, .clauseContinuation:
+            return 0.0
+        case .sentenceBoundary:
+            guard basePause > 0.01 else { return 0.0 }
+            if trimmed.hasSuffix("……") || trimmed.hasSuffix("——") {
+                return min(0.24, max(0.14, basePause * 0.7))
+            }
+            return min(0.10, max(0.06, basePause * 0.35))
+        case .paragraphEnd:
+            guard basePause > 0.01 else { return 0.0 }
+            if trimmed.hasSuffix("”") || trimmed.hasSuffix("」") || trimmed.hasSuffix("』")
+                || trimmed.hasSuffix("……") || trimmed.hasSuffix("——") {
+                return min(1.2, basePause + 0.06)
+            }
+            return basePause
+        case .sceneBreak:
+            return max(0.85, min(1.4, basePause + 0.65))
+        }
+    }
+
+    // MARK: - Sentence-Aware Balanced Packing
+
+    private static func packLongSegment(_ text: String, maxChars: Int) -> [String] {
+        let spans = PureReadSentenceSplitter.split(segmentText: text, maxSentenceChars: maxChars)
+        guard spans.count > 1 else {
+            return [text]
+        }
+        let ns = text as NSString
+
+        // 每组记录覆盖的 span 下标区间 [startIdx...endIdx]
+        var groups: [(start: Int, end: Int)] = []
+        var groupStart = 0
+        while groupStart < spans.count {
+            var groupEnd = groupStart
+            let originUTF16 = spans[groupStart].utf16Location
+            while groupEnd + 1 < spans.count {
+                let candidateEnd = spans[groupEnd + 1].utf16Location + spans[groupEnd + 1].utf16Length
+                let candidateRange = NSRange(location: originUTF16, length: candidateEnd - originUTF16)
+                if ns.substring(with: candidateRange).count <= maxChars {
+                    groupEnd += 1
+                } else {
+                    break
+                }
+            }
+            groups.append((groupStart, groupEnd))
+            groupStart = groupEnd + 1
+        }
+
+        // 反孤立短尾均衡：若最后一段偏短且倒数第二段含多句，尝试将末尾若干句移入最后一段以平衡节奏
+        if groups.count >= 2 {
+            let minComfortableTail = min(28, maxChars / 4)
+            var prev = groups[groups.count - 2]
+            var last = groups[groups.count - 1]
+            while prev.end > prev.start {
+                let lastLen = slice(ns: ns, spans: spans, range: last).count
+                let prevLen = slice(ns: ns, spans: spans, range: prev).count
+                guard lastLen < minComfortableTail else { break }
+                let candidatePrev = (prev.start, prev.end - 1)
+                let candidateLast = (prev.end, last.end)
+                let newPrevLen = slice(ns: ns, spans: spans, range: candidatePrev).count
+                let newLastLen = slice(ns: ns, spans: spans, range: candidateLast).count
+                if newLastLen <= maxChars && abs(newPrevLen - newLastLen) < abs(prevLen - lastLen) {
+                    prev = candidatePrev
+                    last = candidateLast
+                } else {
+                    break
+                }
+            }
+            groups[groups.count - 2] = prev
+            groups[groups.count - 1] = last
+        }
+
+        return groups.compactMap { group in
+            let piece = slice(ns: ns, spans: spans, range: group).trimmingCharacters(in: .whitespacesAndNewlines)
+            return piece.isEmpty ? nil : piece
+        }
+    }
+
+    private static func slice(ns: NSString, spans: [PureReadSentenceSpan], range: (start: Int, end: Int)) -> String {
+        let loc = spans[range.start].utf16Location
+        let endUTF16 = spans[range.end].utf16Location + spans[range.end].utf16Length
+        return ns.substring(with: NSRange(location: loc, length: max(0, endUTF16 - loc)))
+    }
+
+    private static func hasReadableContent(_ text: String) -> Bool {
+        text.unicodeScalars.contains { scalar in
+            (0x4E00...0x9FFF).contains(scalar.value)
+                || (0x3400...0x4DBF).contains(scalar.value)
+                || CharacterSet.alphanumerics.contains(scalar)
+        }
     }
 }
