@@ -55,7 +55,7 @@ final class PureReadAIAnalyticsAndRegexTests: XCTestCase {
             } else {
                 XCTAssertTrue(replies.isEmpty)
                 XCTAssertEqual(payload["parallel_tool_calls"] as? Bool, true)
-                XCTAssertEqual((payload["tools"] as? [[String: Any]])?.count, 6)
+                XCTAssertEqual((payload["tools"] as? [[String: Any]])?.count, 7)
                 body = #"""
                 data: {"choices":[{"delta":{"content":"查找中"}}]}
 

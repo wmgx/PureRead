@@ -33,15 +33,77 @@ public enum PureReadTTSShaper {
         public var emotion: String?
     }
 
-    /// 多音字同音替换（只影响朗读，不影响显示）。
-    public static func applyPolyphones(_ text: String, insight: PureReadChapterInsight?) -> String {
-        guard let fixes = insight?.polyphones, !fixes.isEmpty else { return text }
-        var result = text
-        // 长词优先，避免短词替换破坏长词。
-        for fix in fixes.sorted(by: { $0.word.count > $1.word.count }) {
-            result = result.replacingOccurrences(of: fix.word, with: fix.replacement)
+    /// 多音字同音替换（只影响朗读，不影响显示）：
+    /// - 采用单趟最长匹配非重叠替换，彻底杜绝短词覆盖长词结果或级联串改；
+    /// - 支持合并跨章继承的本书一致读音，且本章语境读音优先于前文继承读音。
+    public static func applyPolyphones(
+        _ text: String,
+        insight: PureReadChapterInsight?,
+        inherited: [PureReadPolyphoneFix] = []
+    ) -> String {
+        var merged: [PureReadPolyphoneFix] = []
+        var seenWords = Set<String>()
+        for fix in (insight?.polyphones ?? []) where !fix.word.isEmpty {
+            if seenWords.insert(fix.word).inserted {
+                merged.append(fix)
+            }
         }
-        return result
+        for fix in inherited where !fix.word.isEmpty {
+            if seenWords.insert(fix.word).inserted {
+                merged.append(fix)
+            }
+        }
+        return applyPolyphoneFixes(text, fixes: merged)
+    }
+
+    /// 单趟最长匹配非重叠多音字替换（O(n) 首字分桶）。
+    public static func applyPolyphoneFixes(_ text: String, fixes: [PureReadPolyphoneFix]) -> String {
+        guard !text.isEmpty, !fixes.isEmpty else { return text }
+        var buckets: [Character: [(chars: [Character], replacement: String)]] = [:]
+        var seen = Set<String>()
+        for fix in fixes where !fix.word.isEmpty {
+            guard seen.insert(fix.word).inserted else { continue }
+            let chars = Array(fix.word)
+            guard let first = chars.first else { continue }
+            buckets[first, default: []].append((chars, fix.replacement))
+        }
+        guard !buckets.isEmpty else { return text }
+        for key in buckets.keys {
+            buckets[key]?.sort { $0.chars.count > $1.chars.count }
+        }
+
+        let input = Array(text)
+        var output = ""
+        output.reserveCapacity(text.count)
+        var i = 0
+        while i < input.count {
+            if let candidates = buckets[input[i]] {
+                var matched: (len: Int, replacement: String)?
+                for candidate in candidates {
+                    let len = candidate.chars.count
+                    guard i + len <= input.count else { continue }
+                    var allMatch = true
+                    for offset in 1..<len {
+                        if input[i + offset] != candidate.chars[offset] {
+                            allMatch = false
+                            break
+                        }
+                    }
+                    if allMatch {
+                        matched = (len, candidate.replacement)
+                        break
+                    }
+                }
+                if let matched {
+                    output.append(matched.replacement)
+                    i += matched.len
+                    continue
+                }
+            }
+            output.append(input[i])
+            i += 1
+        }
+        return output
     }
 
     /// 根据句子内容给出合适的句后停顿：场景切换、段落结束、对话结束停得更久。
@@ -96,6 +158,9 @@ public struct PureReadListeningRecord: Codable, Hashable, Sendable {
     /// 用户已处理过本次提示。
     public var acknowledged: Bool
 
+    /// 听书无交互空闲阈值（10 分钟），供睡着判定、伴读防剧透与长空闲暂停共用。
+    public static let idleThreshold: TimeInterval = 10 * 60
+
     public init(bookKey: String, anchor: PureReadReadingAnchor, sentence: String, at date: Date) {
         self.bookKey = bookKey
         self.lastInteractionAnchor = anchor
@@ -105,10 +170,29 @@ public struct PureReadListeningRecord: Codable, Hashable, Sendable {
     }
 
     /// 睡眠定时自然结束，且结束前已持续一段时间无任何交互 → 可能睡着了。
-    public func likelyFellAsleep(minIdle: TimeInterval = 10 * 60) -> Bool {
+    public func likelyFellAsleep(minIdle: TimeInterval = PureReadListeningRecord.idleThreshold) -> Bool {
         guard !acknowledged, stopReason == .sleepTimer, let stoppedAt, let stopAnchor else { return false }
         guard stopAnchor != lastInteractionAnchor else { return false }
         return stoppedAt.timeIntervalSince(lastInteractionAt) >= minIdle
+    }
+
+    /// 听书自动跟读期间，若距上次用户交互已达阈值且确认位置早于当前锚点，则返回确认锚点以防剧透；否则维持现状。
+    /// 除正在播放外，也覆盖定时停播、长空闲后用户先点暂停或系统中断停止且尚未确认（!acknowledged）的场景。
+    public func confirmedAnchorForCompanion(
+        currentAnchor: PureReadReadingAnchor,
+        isPlaying: Bool,
+        followsPlayback: Bool,
+        now: Date = Date(),
+        minIdle: TimeInterval = PureReadListeningRecord.idleThreshold
+    ) -> PureReadReadingAnchor? {
+        guard followsPlayback else { return nil }
+        let hasUnacknowledgedStop = stoppedAt != nil && !acknowledged
+        guard isPlaying || hasUnacknowledgedStop else { return nil }
+        let referenceTime = stoppedAt ?? now
+        guard referenceTime.timeIntervalSince(lastInteractionAt) >= minIdle else { return nil }
+        guard (lastInteractionAnchor.chapterIndex, lastInteractionAnchor.charOffset)
+            < (currentAnchor.chapterIndex, currentAnchor.charOffset) else { return nil }
+        return lastInteractionAnchor
     }
 }
 
@@ -142,18 +226,45 @@ public final class PureReadListeningTracker: @unchecked Sendable {
         }
     }
 
-    /// 播放停止（包括睡眠定时结束）。用户暂停也算交互。
+    /// 播放停止（包括睡眠定时结束、用户暂停、播完与系统中断）。
+    /// 用户暂停在空闲不足 10 分钟或无既有记录时视为确认交互；空闲 ≥ 10 分钟时只记停止点，不推进 lastInteraction*。
     public func noteStop(bookKey: String, anchor: PureReadReadingAnchor, sentence: String, reason: PureReadListeningRecord.StopReason, at date: Date = Date()) {
-        if reason == .userPaused {
-            noteInteraction(bookKey: bookKey, anchor: anchor, sentence: sentence, at: date)
-            return
-        }
         update(bookKey) { record in
+            if reason == .userPaused {
+                if var existing = record,
+                   date.timeIntervalSince(existing.lastInteractionAt) >= PureReadListeningRecord.idleThreshold {
+                    existing.stopAnchor = anchor
+                    existing.stoppedAt = date
+                    existing.stopReason = .userPaused
+                    existing.acknowledged = false
+                    return existing
+                }
+                var r = record ?? PureReadListeningRecord(bookKey: bookKey, anchor: anchor, sentence: sentence, at: date)
+                r.lastInteractionAnchor = anchor
+                r.lastInteractionAt = date
+                r.lastInteractionSentence = sentence
+                r.stopAnchor = nil
+                r.stoppedAt = nil
+                r.stopReason = nil
+                r.acknowledged = false
+                return r
+            }
             guard var r = record else { return nil }
             r.stopAnchor = anchor
             r.stoppedAt = date
             r.stopReason = reason
             r.acknowledged = false
+            return r
+        }
+    }
+
+    /// 系统中断结束后自动恢复播放：仅清除停止态，不推进 lastInteraction*，避免睡着期间误确认。
+    public func clearStop(bookKey: String) {
+        update(bookKey) { record in
+            guard var r = record else { return nil }
+            r.stopAnchor = nil
+            r.stoppedAt = nil
+            r.stopReason = nil
             return r
         }
     }

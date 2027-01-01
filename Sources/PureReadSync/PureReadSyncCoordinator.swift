@@ -1,12 +1,14 @@
 import Foundation
 import PureReadFoundation
 import PureReadModels
+import PureReadNetwork
 import PureReadStorage
 
 /// 跨设备轻量阅读进度同步条目（供 iCloud KV 与 WebDAV 增量进度共用）。
 public struct PureReadProgressSyncRecord: Codable, Hashable, Sendable {
     public let bookUrl: String
     public let bookName: String
+    public let author: String?
     public let chapterIndex: Int
     public let chapterPosition: Int
     public let chapterTitle: String?
@@ -15,6 +17,7 @@ public struct PureReadProgressSyncRecord: Codable, Hashable, Sendable {
     public init(
         bookUrl: String,
         bookName: String,
+        author: String? = nil,
         chapterIndex: Int,
         chapterPosition: Int,
         chapterTitle: String?,
@@ -22,10 +25,38 @@ public struct PureReadProgressSyncRecord: Codable, Hashable, Sendable {
     ) {
         self.bookUrl = bookUrl
         self.bookName = bookName
+        self.author = author
         self.chapterIndex = chapterIndex
         self.chapterPosition = chapterPosition
         self.chapterTitle = chapterTitle
         self.updatedAt = updatedAt
+    }
+
+    /// 兼容在线书籍（按精确 `bookUrl`）与多端各自导入的本地书籍（随机 UUID 不同，按规范化书名+作者匹配）。
+    public func matchesBook(_ book: PureReadBook) -> Bool {
+        if book.bookUrl == bookUrl { return true }
+        let recIsLocal = bookUrl.hasPrefix("pureread-local://")
+        guard book.isLocal || recIsLocal else { return false }
+        let lhsName = bookName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let rhsName = book.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lhsName.isEmpty, lhsName == rhsName else { return false }
+        let lhsAuthor = (author ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let rhsAuthor = book.author.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !lhsAuthor.isEmpty && !rhsAuthor.isEmpty {
+            return lhsAuthor == rhsAuthor
+        }
+        return true
+    }
+
+    public var canonicalIdentityKey: String {
+        if bookUrl.hasPrefix("pureread-local://") {
+            let normName = bookName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let normAuthor = (author ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !normName.isEmpty {
+                return "local::\(normName)::\(normAuthor)"
+            }
+        }
+        return bookUrl
     }
 }
 
@@ -98,24 +129,48 @@ public actor PureReadSyncCoordinator {
         return try PureReadBackupArchiver.importZIP(data)
     }
 
-    // MARK: - iCloud KV 进度同步（按最新时间戳无冲突合并）
+    // MARK: - iCloud KV / WebDAV 轻量进度同步（按最新时间戳无冲突合并，本地书按规范化书名+作者跨设备对齐）
+
+    public static let webdavProgressFileName = "pureread-progress-v1.json"
 
     public static func mergeProgressRecords(
         local: [PureReadProgressSyncRecord],
         remote: [PureReadProgressSyncRecord]
     ) -> [PureReadProgressSyncRecord] {
         var merged: [String: PureReadProgressSyncRecord] = [:]
-        for item in local { merged[item.bookUrl] = item }
+        for item in local {
+            let key = item.canonicalIdentityKey
+            if let existing = merged[key] {
+                if item.updatedAt > existing.updatedAt { merged[key] = item }
+            } else {
+                merged[key] = item
+            }
+        }
         for item in remote {
-            if let existing = merged[item.bookUrl] {
+            let key = item.canonicalIdentityKey
+            if let existing = merged[key] {
                 if item.updatedAt > existing.updatedAt {
-                    merged[item.bookUrl] = item
+                    merged[key] = item
                 }
             } else {
-                merged[item.bookUrl] = item
+                merged[key] = item
             }
         }
         return Array(merged.values).sorted { $0.updatedAt > $1.updatedAt }
+    }
+
+    public static func makeProgressRecords(from books: [PureReadBook]) -> [PureReadProgressSyncRecord] {
+        books.map { book in
+            PureReadProgressSyncRecord(
+                bookUrl: book.bookUrl,
+                bookName: book.name,
+                author: book.author.isEmpty ? nil : book.author,
+                chapterIndex: book.currentChapterIndex,
+                chapterPosition: book.currentChapterPosition,
+                chapterTitle: book.currentChapterTitle,
+                updatedAt: book.lastReadAt ?? book.addedAt
+            )
+        }
     }
 
     public func syncProgressWithICloud(localBooks: [PureReadBook]) -> (pushed: Int, merged: [PureReadProgressSyncRecord]) {
@@ -123,16 +178,7 @@ public actor PureReadSyncCoordinator {
         cloud.synchronize()
         let key = "pureread.progress.v1"
 
-        let localRecords = localBooks.map { book in
-            PureReadProgressSyncRecord(
-                bookUrl: book.bookUrl,
-                bookName: book.name,
-                chapterIndex: book.currentChapterIndex,
-                chapterPosition: book.currentChapterPosition,
-                chapterTitle: book.currentChapterTitle,
-                updatedAt: book.lastReadAt ?? book.addedAt
-            )
-        }
+        let localRecords = Self.makeProgressRecords(from: localBooks)
         let remoteRecords: [PureReadProgressSyncRecord]
         if let raw = cloud.data(forKey: key),
            let decoded = try? decoder.decode([PureReadProgressSyncRecord].self, from: raw) {
@@ -141,11 +187,44 @@ public actor PureReadSyncCoordinator {
             remoteRecords = []
         }
 
-        let merged = Self.mergeProgressRecords(local: localRecords, remote: remoteRecords)
+        // 控制在 NSUbiquitousKeyValueStore 1MB 配额内（保留最近阅读的最多 800 本记录）
+        let merged = Array(Self.mergeProgressRecords(local: localRecords, remote: remoteRecords).prefix(800))
         if let data = try? encoder.encode(merged) {
             cloud.set(data, forKey: key)
             cloud.synchronize()
         }
+        return (merged.count, merged)
+    }
+
+    /// 基于 WebDAV 的秒级增量阅读进度合并（无需依赖 Apple 开发者签名权限，支持侧载/自签多端互通）。
+    public func syncProgressWithWebDAV(
+        account: WebDAVAccount,
+        localBooks: [PureReadBook]
+    ) async throws -> (pushed: Int, merged: [PureReadProgressSyncRecord]) {
+        let trimmedURL = account.url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedURL.isEmpty else {
+            throw PureReadNetworkError.invalidURL("未配置 WebDAV 地址")
+        }
+        let client = WebDAVClient()
+        try await client.ensureDirectory(account: account, relativePath: "")
+
+        let localRecords = Self.makeProgressRecords(from: localBooks)
+        let remoteRecords: [PureReadProgressSyncRecord]
+        if let remoteData = try? await client.download(account: account, relativePath: Self.webdavProgressFileName),
+           let decoded = try? decoder.decode([PureReadProgressSyncRecord].self, from: remoteData) {
+            remoteRecords = decoded
+        } else {
+            remoteRecords = []
+        }
+
+        let merged = Self.mergeProgressRecords(local: localRecords, remote: remoteRecords)
+        let encoded = try encoder.encode(merged)
+        try await client.upload(
+            account: account,
+            relativePath: Self.webdavProgressFileName,
+            data: encoded,
+            contentType: "application/json; charset=utf-8"
+        )
         return (merged.count, merged)
     }
 }

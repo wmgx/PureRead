@@ -328,4 +328,249 @@ final class PureReadSyncTests: XCTestCase {
         XCTAssertTrue(restored.sourceSubscriptions.isEmpty)
         XCTAssertTrue(restored.sourceLocalStates.isEmpty)
     }
+
+    func testWebDAVSubDirectoryResolutionAndEnsureDirectory() async throws {
+        final class RecordingTransport: HTTPTransport, @unchecked Sendable {
+            private let lock = NSLock()
+            private var _requests: [(method: String, url: String)] = []
+            private var _statusByMethodAndPath: [String: Int] = [:]
+
+            var requests: [(method: String, url: String)] {
+                lock.lock(); defer { lock.unlock() }
+                return _requests
+            }
+
+            func setStatus(_ code: Int, method: String, path: String) {
+                lock.lock()
+                _statusByMethodAndPath["\(method) \(path)"] = code
+                lock.unlock()
+            }
+
+            func data(for request: URLRequest) async throws -> HTTPResponse {
+                let method = request.httpMethod ?? "GET"
+                let url = request.url ?? URL(string: "https://invalid.local")!
+                let status: Int = lock.withLock {
+                    _requests.append((method, url.absoluteString))
+                    return _statusByMethodAndPath["\(method) \(url.path)"] ?? 201
+                }
+                return HTTPResponse(data: Data(), statusCode: status, headers: [:], finalURL: url)
+            }
+        }
+
+        let transport = RecordingTransport()
+        let client = WebDAVClient(transport: transport)
+        let jianguo = WebDAVAccount(
+            url: "https://dav.jianguoyun.com/dav/",
+            username: "user@example.com",
+            password: "app-password",
+            subDirectory: "pureread"
+        )
+
+        let fileURL = try client.resolvedURL(account: jianguo, relativePath: "backup.zip", isDirectory: false)
+        XCTAssertEqual(fileURL.absoluteString, "https://dav.jianguoyun.com/dav/pureread/backup.zip")
+
+        let dirURL = try client.resolvedURL(account: jianguo, relativePath: "", isDirectory: true)
+        XCTAssertEqual(dirURL.absoluteString, "https://dav.jianguoyun.com/dav/pureread/")
+
+        try await client.ensureDirectory(account: jianguo, relativePath: "")
+        try await client.upload(account: jianguo, relativePath: "backup.zip", data: Data("zip".utf8))
+
+        let nested = WebDAVAccount(
+            url: "https://dav.jianguoyun.com/dav/",
+            username: "u",
+            password: "p",
+            subDirectory: "/apps/pureread/"
+        )
+        try await client.ensureDirectory(account: nested, relativePath: "v3")
+
+        let recorded = transport.requests
+        XCTAssertEqual(recorded[0].method, "MKCOL")
+        XCTAssertEqual(recorded[0].url, "https://dav.jianguoyun.com/dav/pureread/")
+        XCTAssertEqual(recorded[1].method, "PUT")
+        XCTAssertEqual(recorded[1].url, "https://dav.jianguoyun.com/dav/pureread/backup.zip")
+        XCTAssertEqual(recorded[2].url, "https://dav.jianguoyun.com/dav/apps/")
+        XCTAssertEqual(recorded[3].url, "https://dav.jianguoyun.com/dav/apps/pureread/")
+        XCTAssertEqual(recorded[4].url, "https://dav.jianguoyun.com/dav/apps/pureread/v3/")
+
+        // 未建子目录前测试连接应能平滑回退验证根目录，不因 404 误报失败
+        transport.setStatus(404, method: "PROPFIND", path: "/dav/pureread")
+        transport.setStatus(404, method: "PROPFIND", path: "/dav/pureread/")
+        transport.setStatus(207, method: "PROPFIND", path: "/dav")
+        transport.setStatus(207, method: "PROPFIND", path: "/dav/")
+        try await client.testConnection(account: jianguo)
+    }
+
+    func testBackupRoundTripPreservesBookmarksSettingsAndSecretsToggle() throws {
+        let bookmark = PureReadBookmark(
+            bookUrl: "https://example.com/book/1",
+            bookName: "测试书",
+            bookAuthor: "作者甲",
+            chapterIndex: 7,
+            chapterPosition: 128,
+            chapterTitle: "第八章 重逢",
+            excerpt: "月色如水",
+            note: "名场面"
+        )
+        let source = PureReadBookSource(
+            bookSourceUrl: "https://secret.example",
+            bookSourceName: "凭据测试源",
+            header: #"{"Cookie":"sid=secret_cookie_val","User-Agent":"PureRead"}"#
+        )
+        let tts = PureReadTTSEngineConfig(
+            id: 42,
+            name: "私有语音",
+            urlTemplate: "https://tts.example/v1/speech",
+            headerJSON: #"{"Authorization":"Bearer secret_header_tok","Accept":"audio/mpeg"}"#,
+            voiceID: "xiaoxiao",
+            isDefault: true
+        )
+        let settings = PureReadRestoredSettings(
+            fontSize: 20,
+            lineSpacing: 12,
+            readerTheme: "羊皮",
+            defaultTTSEngineID: 42,
+            aiBaseURL: "https://api.example/v1",
+            aiModel: "gpt-4o-mini"
+        )
+        let groupsJSON = #"[{"id":1,"name":"历史","sortOrder":0}]"#
+        let pronJSON = #"[{"id":"00000000-0000-0000-0000-000000000001","original":"重","replacement":"chóng","isRegex":false,"bookScope":"","isEnabled":true}]"#
+
+        // 1. 默认脱敏导出（includeSecrets: false）
+        let sanitizedPayload = PureReadBackupPayload(
+            books: [],
+            sources: [source],
+            replaceRules: [],
+            ttsEngines: [tts],
+            highlights: [],
+            bookmarks: [bookmark],
+            readingSessions: [],
+            restoredSettings: settings,
+            bookGroupsJSON: groupsJSON,
+            pronunciationRulesJSON: pronJSON,
+            ttsSecrets: [42: "sk-tts-secret-key"],
+            includeSecrets: false
+        )
+        let sanitizedZip = try PureReadBackupArchiver.exportZIP(payload: sanitizedPayload)
+        let restoredSanitized = try PureReadBackupArchiver.importZIP(sanitizedZip)
+
+        XCTAssertEqual(restoredSanitized.bookmarks.count, 1)
+        XCTAssertEqual(restoredSanitized.bookmarks.first?.id, bookmark.id)
+        XCTAssertEqual(restoredSanitized.bookmarks.first?.chapterPosition, 128)
+        XCTAssertEqual(restoredSanitized.bookGroupsJSON, groupsJSON)
+        XCTAssertEqual(restoredSanitized.pronunciationRulesJSON, pronJSON)
+        XCTAssertEqual(restoredSanitized.restoredSettings?.fontSize, 20)
+        XCTAssertEqual(restoredSanitized.restoredSettings?.readerTheme, "羊皮")
+        XCTAssertFalse(restoredSanitized.sources.first?.header?.contains("secret_cookie_val") ?? false)
+        XCTAssertFalse(restoredSanitized.ttsEngines.first?.headerJSON?.contains("secret_header_tok") ?? false)
+        XCTAssertTrue(restoredSanitized.ttsSecrets.isEmpty)
+
+        // 2. 开启包含服务凭据（includeSecrets: true）
+        let fullPayload = PureReadBackupPayload(
+            books: [],
+            sources: [source],
+            replaceRules: [],
+            ttsEngines: [tts],
+            highlights: [],
+            bookmarks: [bookmark],
+            readingSessions: [],
+            restoredSettings: settings,
+            bookGroupsJSON: groupsJSON,
+            pronunciationRulesJSON: pronJSON,
+            ttsSecrets: [42: "sk-tts-secret-key"],
+            includeSecrets: true
+        )
+        let fullZip = try PureReadBackupArchiver.exportZIP(payload: fullPayload)
+        let restoredFull = try PureReadBackupArchiver.importZIP(fullZip)
+
+        XCTAssertEqual(restoredFull.bookmarks.count, 1)
+        XCTAssertTrue(restoredFull.sources.first?.header?.contains("secret_cookie_val") ?? false)
+        XCTAssertTrue(restoredFull.ttsEngines.first?.headerJSON?.contains("secret_header_tok") ?? false)
+        XCTAssertEqual(restoredFull.ttsSecrets[42], "sk-tts-secret-key")
+    }
+
+    func testLosslessLocalBookAssetsAIInsightsSourceAuthAndCrossDeviceLocalProgressMerge() throws {
+        // 1. 本地书在不同设备上随机 UUID 不同，按规范化书名+作者无冲突合并最新进度
+        let iPhoneBook = PureReadBook(
+            bookUrl: "pureread-local://epub/11111111-1111-1111-1111-111111111111",
+            origin: "local",
+            kind: .localEPUB,
+            name: "北宋风华",
+            author: "张三",
+            currentChapterIndex: 5,
+            currentChapterPosition: 2,
+            lastReadAt: Date(timeIntervalSince1970: 1_000)
+        )
+        let iPadBook = PureReadBook(
+            bookUrl: "pureread-local://epub/22222222-2222-2222-2222-222222222222",
+            origin: "local",
+            kind: .localEPUB,
+            name: "北宋风华",
+            author: "张三",
+            currentChapterIndex: 12,
+            currentChapterPosition: 4,
+            lastReadAt: Date(timeIntervalSince1970: 2_000)
+        )
+        let mergedProgress = PureReadSyncCoordinator.mergeProgressRecords(
+            local: PureReadSyncCoordinator.makeProgressRecords(from: [iPhoneBook]),
+            remote: PureReadSyncCoordinator.makeProgressRecords(from: [iPadBook])
+        )
+        XCTAssertEqual(mergedProgress.count, 1)
+        XCTAssertEqual(mergedProgress[0].chapterIndex, 12)
+        XCTAssertTrue(mergedProgress[0].matchesBook(iPhoneBook))
+        XCTAssertTrue(mergedProgress[0].matchesBook(iPadBook))
+
+        // 2. 完整备份无损往返：本地书章节、本地书实体文件、AI 伴读笔记与书源登录凭证（脱敏 vs 完整）
+        let ch = PureReadChapter(bookUrl: iPhoneBook.bookUrl, url: "\(iPhoneBook.bookUrl)#0", title: "第一章", index: 0)
+        let localFiles: [String: Data] = [
+            "tok1/chapter-0.txt": Data("正文内容".utf8),
+            "tok1/images/map.png": Data([0x89, 0x50, 0x4E, 0x47])
+        ]
+        let aiFiles: [String: Data] = [
+            "b-123/genre.json": Data(#"{"genre":"historical_novel","isManual":false}"#.utf8),
+            "b-123/ch-0.json": Data(#"{"summary":"第一章摘要"}"#.utf8)
+        ]
+        let authBlob = Data(#"{"https://src.test":{"loginInfo":{"user":"u1"},"updatedAt":0}}"#.utf8)
+
+        let sanitized = try PureReadBackupArchiver.importZIP(
+            PureReadBackupArchiver.exportZIP(
+                payload: PureReadBackupPayload(
+                    books: [iPhoneBook],
+                    sources: [],
+                    replaceRules: [],
+                    ttsEngines: [],
+                    highlights: [],
+                    readingSessions: [],
+                    localBookChapters: [ch],
+                    localBookFiles: localFiles,
+                    aiInsightFiles: aiFiles,
+                    sourceAuthData: authBlob,
+                    includeSecrets: false
+                )
+            )
+        )
+        XCTAssertEqual(sanitized.localBookChapters.count, 1)
+        XCTAssertEqual(sanitized.localBookFiles["tok1/chapter-0.txt"], Data("正文内容".utf8))
+        XCTAssertEqual(sanitized.localBookFiles["tok1/images/map.png"], Data([0x89, 0x50, 0x4E, 0x47]))
+        XCTAssertEqual(sanitized.aiInsightFiles.count, 2)
+        XCTAssertNil(sanitized.sourceAuthData)
+
+        let withSecrets = try PureReadBackupArchiver.importZIP(
+            PureReadBackupArchiver.exportZIP(
+                payload: PureReadBackupPayload(
+                    books: [iPhoneBook],
+                    sources: [],
+                    replaceRules: [],
+                    ttsEngines: [],
+                    highlights: [],
+                    readingSessions: [],
+                    localBookChapters: [ch],
+                    localBookFiles: localFiles,
+                    aiInsightFiles: aiFiles,
+                    sourceAuthData: authBlob,
+                    includeSecrets: true
+                )
+            )
+        )
+        XCTAssertEqual(withSecrets.sourceAuthData, authBlob)
+    }
 }

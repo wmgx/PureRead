@@ -63,7 +63,8 @@ public struct PureReadCompanionTools: Sendable {
         """ : ""
         return Data("""
         [\(search)
-          {"type":"function","function":{"name":"search_text","description":"在本地已读正文内搜索一个精确短语，优先当前章及相关章节，返回章名、零基章节索引、匹配位置和句子。","parameters":{"type":"object","properties":{"query":{"type":"string"},"max":{"type":"integer","minimum":1,"maximum":8,"default":5}},"required":["query"]}}},
+          {"type":"function","function":{"name":"search_text","description":"在本地已读正文内逐字搜索，返回章名、零基章节索引、匹配位置和句子。queries 每项是一个可能连续出现在原文中的短语（2～8 字为宜），一次给出 2～4 种不同说法，不要把多个词拼成一项。","parameters":{"type":"object","properties":{"queries":{"type":"array","minItems":1,"maxItems":4,"items":{"type":"string"}},"max":{"type":"integer","minimum":1,"maximum":8,"default":5}},"required":["queries"]}}},
+          {"type":"function","function":{"name":"search_notes","description":"在全部已读章节的笔记中按关键词定位相关章节，适合查较早的剧情或不知道原文措辞的事。keywords 放人名、事件及近义词，如师父、决裂、逐出师门。结果按相关度排序，只作查书线索，须再查原文。","parameters":{"type":"object","properties":{"keywords":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"string"}}},"required":["keywords"]}}},
           {"type":"function","function":{"name":"read_passage","description":"按 query 定位指定章节的原文，或用 offset 读取附近原文。章节索引从 0 起，offset 按字数计算。","parameters":{"type":"object","properties":{"chapter_index":{"type":"integer"},"query":{"type":"string"},"offset":{"type":"integer"},"radius":{"type":"integer","minimum":1,"maximum":600,"default":300}},"required":["chapter_index"]}}},
           {"type":"function","function":{"name":"chapter_notes","description":"查已读章节摘要、事件与设定，最多返回最近 12 章。from、to 是包含两端的零基章节索引。笔记只作查书线索。","parameters":{"type":"object","properties":{"from":{"type":"integer"},"to":{"type":"integer"}},"required":["from","to"]}}},
           {"type":"function","function":{"name":"character_trail","description":"查人物出场、动作记录，缺记录时查原文。记录只作查书线索。","parameters":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}},
@@ -137,9 +138,11 @@ public struct PureReadCompanionTools: Sendable {
         let result: Any
         switch call.name {
         case "search_text":
-            guard let query = args.query?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  (1...80).contains(query.count), (args.max ?? 5) > 0 else { return "[]" }
-            result = await search(query, limit: min(args.max ?? 5, 8))
+            let queries = Self.cleaned(args.queries ?? [args.query ?? ""], limit: 4, maxLength: 80)
+            guard !queries.isEmpty, (args.max ?? 5) > 0 else { return "[]" }
+            result = await search(queries, limit: min(args.max ?? 5, 8))
+        case "search_notes":
+            result = searchNotes(Self.cleaned(args.keywords ?? [], limit: 8, maxLength: 20))
         case "read_passage":
             guard let index = args.chapter_index, isReadable(index), (args.radius ?? 300) > 0 else { return "[]" }
             let text = await readText(index)
@@ -163,7 +166,7 @@ public struct PureReadCompanionTools: Sendable {
         case "character_trail":
             guard let name = args.name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else { return "[]" }
             let records = trail(name)
-            result = records.isEmpty ? await search(name, limit: 5) : records
+            result = records.isEmpty ? await search([name], limit: 5) : records
         default:
             return "[]"
         }
@@ -175,6 +178,8 @@ public struct PureReadCompanionTools: Sendable {
 
     private struct Arguments: Decodable {
         var query: String?
+        var queries: [String]?
+        var keywords: [String]?
         var max: Int?
         var chapter_index: Int?
         var offset: Int?
@@ -190,6 +195,62 @@ public struct PureReadCompanionTools: Sendable {
 
     private func readText(_ index: Int) async -> String {
         await source.readText(index, at: anchor, current: currentChapterText)
+    }
+
+    private static func cleaned(_ terms: [String], limit: Int, maxLength: Int) -> [String] {
+        var seen: Set<String> = []
+        return Array(terms.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { (1...maxLength).contains($0.count) && seen.insert($0).inserted }.prefix(limit))
+    }
+
+    /// 各种说法轮流取结果，避免常见说法占满名额。同一句只保留一次。
+    private func search(_ queries: [String], limit: Int) async -> [[String: Any]] {
+        var groups: [[[String: Any]]] = []
+        for query in queries { groups.append(await search(query, limit: limit)) }
+        var seen: Set<String> = []
+        var merged: [[String: Any]] = []
+        for rank in 0..<limit {
+            for group in groups where group.indices.contains(rank) {
+                let hit = group[rank]
+                guard seen.insert("\(hit["chapter_index"] ?? "")\n\(hit["sentence"] ?? "")").inserted else { continue }
+                merged.append(hit)
+                if merged.count == limit { return merged }
+            }
+        }
+        return merged
+    }
+
+    /// 按关键词给已读笔记排序：命中的词越多、越少见，排得越靠前。人物名自动带上已知别名。
+    private func searchNotes(_ keywords: [String]) -> [[String: Any]] {
+        guard !keywords.isEmpty, !readNotes.isEmpty else { return [] }
+        let people = PureReadCharacterIndex(insights: readNotes)
+        let terms = keywords.map { keyword -> Set<String> in
+            let matches = people.identities(matching: keyword)
+            return matches.count == 1 ? matches[0].allNames.union([keyword]) : [keyword]
+        }
+        func contains(_ text: String, _ names: Set<String>) -> Bool { names.contains { text.contains($0) } }
+        let texts = readNotes.map { note in
+            ([note.chapterTitle, note.summary] + note.events + note.openThreads
+                + note.characters.flatMap { [$0.name, $0.identity, $0.actions] }
+                + note.terms.flatMap { [$0.term, $0.explanation] }).joined(separator: "\n")
+        }
+        let matched = texts.map { text in terms.map { contains(text, $0) } }
+        let weights = terms.indices.map { term in
+            log(1 + Double(readNotes.count) / Double(max(1, matched.lazy.filter { $0[term] }.count)))
+        }
+        let scored = matched.indices.map { index in
+            (index: index, score: terms.indices.reduce(0) { $0 + (matched[index][$1] ? weights[$1] : 0) })
+        }
+        return scored.filter { $0.score > 0 }
+            .sorted { ($0.score, $0.index) > ($1.score, $1.index) }
+            .prefix(8).map { item in
+                let note = readNotes[item.index]
+                let hits = { (text: String) in terms.contains { contains(text, $0) } }
+                return ["chapter_index": note.chapterIndex, "chapter_title": note.chapterTitle, "summary": note.summary,
+                        "events": Array(note.events.filter(hits).prefix(4)),
+                        "characters": Array(note.characters.filter { hits($0.name + "\n" + $0.actions) }
+                            .prefix(4).map { "\($0.name)：\($0.actions)" })]
+            }
     }
 
     private func search(_ query: String, limit: Int) async -> [[String: Any]] {
@@ -303,17 +364,26 @@ public struct PureReadCompanionTools: Sendable {
         }
     }
 
-    /// 正文继续流式输出，引用区等完整回复到齐再校验。
+    /// 正文继续流式输出，引用区与追问区等完整回复到齐再统一校验与拼装，避免截断追问或错插联网页脚。
     struct CitationBuffer: Sendable {
         var pending = ""
-        private var reachedCitations = false
+        private(set) var reachedTail = false
 
         mutating func bodyDelta(_ delta: String) -> String {
-            guard !reachedCitations else { return "" }
+            guard !reachedTail else { return "" }
             pending += delta
-            if let marker = pending.range(of: PureReadCitedAnswer.sectionMarker) {
+            let citationRange = pending.range(of: PureReadCitedAnswer.sectionMarker)
+            let followUpRange = pending.range(of: PureReadCitedAnswer.followUpMarker)
+            let earliest: Range<String.Index>?
+            switch (citationRange, followUpRange) {
+            case let (c?, f?): earliest = c.lowerBound <= f.lowerBound ? c : f
+            case let (c?, nil): earliest = c
+            case let (nil, f?): earliest = f
+            case (nil, nil): earliest = nil
+            }
+            if let marker = earliest {
                 let body = String(pending[..<marker.lowerBound])
-                reachedCitations = true
+                reachedTail = true
                 pending = ""
                 return body
             }
@@ -321,6 +391,29 @@ public struct PureReadCompanionTools: Sendable {
             pending.removeFirst(body.count)
             return body
         }
+
+        mutating func flushPending() -> String {
+            guard !reachedTail else { return "" }
+            let rest = pending
+            pending = ""
+            return rest
+        }
+
+        mutating func resetIfReachedTail() {
+            if reachedTail {
+                reachedTail = false
+                pending = ""
+            }
+        }
+    }
+
+    static func sanitizeCitationChapterTitle(_ title: String) -> String {
+        title
+            .replacingOccurrences(of: "｜", with: "·")
+            .replacingOccurrences(of: "|", with: "·")
+            .components(separatedBy: .newlines)
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     static func verifiedCitationSection(
@@ -328,6 +421,10 @@ public struct PureReadCompanionTools: Sendable {
     ) -> String? {
         let marker = PureReadCitedAnswer.sectionMarker
         guard let start = answer.range(of: marker) else { return nil }
+        let followUpRange = answer.range(of: PureReadCitedAnswer.followUpMarker)
+        let sectionEnd: String.Index = (followUpRange != nil && followUpRange!.lowerBound > start.upperBound)
+            ? followUpRange!.lowerBound
+            : answer.endIndex
         let evidence = initialEvidence + messages.flatMap { message -> [PureReadAnchoredContext.Segment] in
             guard case let .tool(_, name, content) = message,
                   ["search_text", "read_passage", "character_trail"].contains(name),
@@ -340,21 +437,46 @@ public struct PureReadCompanionTools: Sendable {
         }
         var seen: Set<Int> = []
         var citations: [String] = []
-        for line in answer[start.upperBound...].components(separatedBy: .newlines) {
+        for line in answer[start.upperBound..<sectionEnd].components(separatedBy: .newlines) {
             guard citations.count < 5, let cite = PureReadCitedAnswer.parseCitationLine(line),
                   !seen.contains(cite.id), !cite.quote.isEmpty else { continue }
             func priority(_ segment: PureReadAnchoredContext.Segment) -> Int {
                 if segment.chapterIndex == cite.chapterIndex { return 0 }
-                return segment.chapterTitle == cite.chapter ? 1 : 2
+                if segment.chapterTitle == cite.chapter
+                    || sanitizeCitationChapterTitle(segment.chapterTitle) == cite.chapter {
+                    return 1
+                }
+                return 2
             }
             for item in evidence.sorted(by: { priority($0) < priority($1) }) {
                 guard let match = PureReadCitedAnswer.quoteRange(cite.quote, in: item.text) else { continue }
                 let original = item.text[match].components(separatedBy: .newlines).joined(separator: " ")
-                citations.append("[^\(cite.id)] [C\(item.chapterIndex)] \(item.chapterTitle)｜\(original)")
+                let sanitizedTitle = sanitizeCitationChapterTitle(item.chapterTitle)
+                citations.append("[^\(cite.id)] [C\(item.chapterIndex)] \(sanitizedTitle)｜\(original)")
                 seen.insert(cite.id)
                 break
             }
         }
         return (["", marker] + citations).joined(separator: "\n")
+    }
+
+    static func preservedFollowUpSection(in answer: String) -> String? {
+        let marker = PureReadCitedAnswer.followUpMarker
+        guard let start = answer.range(of: marker) else { return nil }
+        let citationRange = answer.range(of: PureReadCitedAnswer.sectionMarker)
+        let sectionEnd: String.Index = (citationRange != nil && citationRange!.lowerBound > start.upperBound)
+            ? citationRange!.lowerBound
+            : answer.endIndex
+        var seen: Set<String> = []
+        var items: [String] = []
+        for line in answer[start.upperBound..<sectionEnd].components(separatedBy: .newlines) {
+            guard !PureReadCitedAnswer.isWebFooterLine(line) else { continue }
+            if let suggestion = PureReadCitedAnswer.parseFollowUpLine(line), seen.insert(suggestion).inserted {
+                items.append(suggestion)
+                if items.count >= 3 { break }
+            }
+        }
+        guard !items.isEmpty else { return nil }
+        return (["", marker] + items.map { "- \($0)" }).joined(separator: "\n")
     }
 }

@@ -18,28 +18,123 @@ public struct PureReadCitedAnswer: Equatable, Sendable {
 
     public let body: String
     public let citations: [Citation]
+    public let followUps: [String]
 
     public static let sectionMarker = "【引用】"
+    public static let followUpMarker = "【追问】"
+
+    public init(body: String, citations: [Citation], followUps: [String] = []) {
+        self.body = body
+        self.citations = citations
+        self.followUps = followUps
+    }
 
     public static func parse(_ raw: String, linkMarkers: Bool = false) -> PureReadCitedAnswer {
-        let parts = raw.components(separatedBy: sectionMarker)
-        var body = parts[0]
-        var citations: [Citation] = []
-        if parts.count > 1 {
-            for line in parts.dropFirst().joined(separator: "\n").components(separatedBy: "\n") {
-                if let c = parseCitationLine(line) { citations.append(c) }
-            }
+        let citationRange = raw.range(of: sectionMarker)
+        let followUpRange = raw.range(of: followUpMarker)
+
+        let bodyEnd: String.Index
+        if let c = citationRange, let f = followUpRange {
+            bodyEnd = min(c.lowerBound, f.lowerBound)
+        } else if let c = citationRange {
+            bodyEnd = c.lowerBound
+        } else if let f = followUpRange {
+            bodyEnd = f.lowerBound
         } else {
-            // 流式输出中，标记可能只出现了一半（如「【引」），先隐藏，避免闪烁。
+            bodyEnd = raw.endIndex
+        }
+
+        var body = String(raw[..<bodyEnd])
+        var citations: [Citation] = []
+        var followUps: [String] = []
+        var rescuedWebFooters: [String] = []
+
+        if let c = citationRange {
+            let sectionEnd: String.Index = (followUpRange != nil && followUpRange!.lowerBound > c.upperBound)
+                ? followUpRange!.lowerBound
+                : raw.endIndex
+            let citationBlock = String(raw[c.upperBound..<sectionEnd])
+            for line in citationBlock.components(separatedBy: "\n") {
+                if isWebFooterLine(line) {
+                    let footer = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !rescuedWebFooters.contains(footer) { rescuedWebFooters.append(footer) }
+                    continue
+                }
+                if let parsed = parseCitationLine(line) { citations.append(parsed) }
+            }
+        }
+
+        if let f = followUpRange {
+            let sectionEnd: String.Index = (citationRange != nil && citationRange!.lowerBound > f.upperBound)
+                ? citationRange!.lowerBound
+                : raw.endIndex
+            let followUpBlock = String(raw[f.upperBound..<sectionEnd])
+            var seenFollowUps: Set<String> = []
+            for line in followUpBlock.components(separatedBy: "\n") {
+                if isWebFooterLine(line) {
+                    let footer = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !rescuedWebFooters.contains(footer) { rescuedWebFooters.append(footer) }
+                    continue
+                }
+                guard followUps.count < 3 else { continue }
+                if let q = parseFollowUpLine(line), seenFollowUps.insert(q).inserted {
+                    followUps.append(q)
+                }
+            }
+        }
+
+        if citationRange == nil && followUpRange == nil {
+            // 流式输出中，标记可能只出现了一半（如「【引」「【追」），先隐藏，避免闪烁。
             body = trimPartialMarker(body)
         }
         // 流式中途的半截角标（如「[^」「[^1」）先隐藏。
         body = body.replacingOccurrences(of: #"\[\^*\d*$"#, with: "", options: .regularExpression)
         // 引用区还没出现（流式中）时保留全部角标，出现后只保留有对应引用的角标。
+        let hasCitationSection = citationRange != nil
         var seen: Set<Int> = []
         citations = citations.filter { seen.insert($0.id).inserted }.sorted { $0.id < $1.id }
-        body = replaceMarkers(in: body, linkMarkers: linkMarkers && parts.count > 1, keep: parts.count > 1 ? Set(citations.map(\.id)) : nil)
-        return PureReadCitedAnswer(body: body.trimmingCharacters(in: .whitespacesAndNewlines), citations: citations)
+        body = replaceMarkers(
+            in: body,
+            linkMarkers: linkMarkers && hasCitationSection,
+            keep: hasCitationSection ? Set(citations.map(\.id)) : nil
+        )
+        var finalBody = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        for footer in rescuedWebFooters where !finalBody.contains(footer) {
+            finalBody = finalBody.isEmpty ? footer : finalBody + "\n\n" + footer
+        }
+        return PureReadCitedAnswer(
+            body: finalBody,
+            citations: citations,
+            followUps: followUps
+        )
+    }
+
+    static func isWebFooterLine(_ line: String) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        return trimmed.hasPrefix("网页来源　")
+            || trimmed.hasPrefix("网页来源 ")
+            || trimmed.hasPrefix("网页来源：")
+            || trimmed.hasPrefix("网页来源:")
+            || trimmed == "联网检索 · 未找到可靠来源"
+            || trimmed == "联网检索失败，未使用网页资料"
+    }
+
+    static func parseFollowUpLine(_ line: String) -> String? {
+        let rawTrimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawTrimmed.isEmpty, !isWebFooterLine(rawTrimmed) else { return nil }
+        var text = rawTrimmed
+        // 剥离常见列表前缀（- / • / * / 1. / 1、 / (1) / （1））
+        text = text.replacingOccurrences(
+            of: #"^(?:[-•*·]+|\(?\d+[.、)）]|\（\d+\）)\s*"#,
+            with: "",
+            options: .regularExpression
+        )
+        text = text.trimmingCharacters(in: CharacterSet(charactersIn: " \t\"'“”「」『』"))
+        guard !isWebFooterLine(text) else { return nil }
+        guard text.count >= 2 && text.count <= 28 else { return nil }
+        guard !text.hasPrefix("[^"), !text.hasPrefix("【") else { return nil }
+        return text
     }
 
     static func parseCitationLine(_ line: String) -> Citation? {
@@ -48,17 +143,22 @@ public struct PureReadCitedAnswer: Equatable, Sendable {
         let idText = trimmed[trimmed.index(trimmed.startIndex, offsetBy: 2)..<close]
         guard let id = Int(idText.drop(while: { $0 == "^" })) else { return nil }
         let rest = trimmed[trimmed.index(after: close)...].trimmingCharacters(in: .whitespaces)
-        let pieces = rest.split(maxSplits: 1, whereSeparator: { $0 == "｜" || $0 == "|" })
-            .map { $0.trimmingCharacters(in: .whitespaces) }
         guard !rest.isEmpty else { return nil }
-        if pieces.count == 2 {
-            let label = pieces[0]
-            if label.hasPrefix("[C"), let end = label.firstIndex(of: "]"),
-               let index = Int(label[..<end].dropFirst(2)), index >= 0 {
-                let title = label[label.index(after: end)...].trimmingCharacters(in: .whitespaces)
-                return Citation(id: id, chapter: title, quote: pieces[1], chapterIndex: index)
+
+        // 从右侧查找最后一个「｜」或「|」，兼容章节标题本身含竖线的原始或历史引用行。
+        var searchEnd = rest.endIndex
+        while let sep = rest[..<searchEnd].lastIndex(where: { $0 == "｜" || $0 == "|" }) {
+            let quotePart = rest[rest.index(after: sep)...].trimmingCharacters(in: .whitespaces)
+            if !quotePart.isEmpty {
+                let label = rest[..<sep].trimmingCharacters(in: .whitespaces)
+                if label.hasPrefix("[C"), let end = label.firstIndex(of: "]"),
+                   let index = Int(label[..<end].dropFirst(2)), index >= 0 {
+                    let title = label[label.index(after: end)...].trimmingCharacters(in: .whitespaces)
+                    return Citation(id: id, chapter: title, quote: quotePart, chapterIndex: index)
+                }
+                return Citation(id: id, chapter: label, quote: quotePart)
             }
-            return Citation(id: id, chapter: pieces[0], quote: pieces[1])
+            searchEnd = sep
         }
         return Citation(id: id, chapter: "", quote: rest)
     }
@@ -109,9 +209,11 @@ public struct PureReadCitedAnswer: Equatable, Sendable {
     }
 
     static func trimPartialMarker(_ text: String) -> String {
-        for length in stride(from: sectionMarker.count - 1, through: 1, by: -1) {
-            if text.hasSuffix(String(sectionMarker.prefix(length))) {
-                return String(text.dropLast(length))
+        for marker in [sectionMarker, followUpMarker] {
+            for length in stride(from: marker.count - 1, through: 1, by: -1) {
+                if text.hasSuffix(String(marker.prefix(length))) {
+                    return String(text.dropLast(length))
+                }
             }
         }
         return text

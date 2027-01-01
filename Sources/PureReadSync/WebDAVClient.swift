@@ -123,6 +123,26 @@ public struct WebDAVClient: Sendable {
         if (200...299).contains(response.statusCode) {
             return
         }
+        if response.statusCode == 404, !account.normalizedSubDirectory.isEmpty {
+            let baseURL = try resolvedURL(account: account, relativePath: "", isDirectory: true, includeSubDirectory: false)
+            var baseRequest = makeRequest(url: baseURL, method: "PROPFIND", account: account)
+            baseRequest.setValue("0", forHTTPHeaderField: "Depth")
+            baseRequest.setValue("application/xml; charset=utf-8", forHTTPHeaderField: "Content-Type")
+            baseRequest.httpBody = Self.propfindBody
+            let baseResponse = try await execute(baseRequest)
+            if (200...299).contains(baseResponse.statusCode) {
+                return
+            }
+            if baseResponse.statusCode == 405 {
+                let optionsRequest = makeRequest(url: baseURL, method: "OPTIONS", account: account)
+                let optionsResponse = try await execute(optionsRequest)
+                if (200...299).contains(optionsResponse.statusCode) {
+                    return
+                }
+                throw mapError(response: optionsResponse)
+            }
+            throw mapError(response: baseResponse)
+        }
         if response.statusCode == 405 {
             let optionsRequest = makeRequest(url: url, method: "OPTIONS", account: account)
             let optionsResponse = try await execute(optionsRequest)
@@ -135,14 +155,21 @@ public struct WebDAVClient: Sendable {
     }
 
     public func ensureDirectory(account: WebDAVAccount, relativePath: String) async throws {
-        let segments = try sanitizedSegments(from: relativePath)
+        let subSegments = try sanitizedSegments(from: account.normalizedSubDirectory)
+        let relSegments = try sanitizedSegments(from: relativePath)
+        let segments = subSegments + relSegments
         guard !segments.isEmpty else { return }
 
         var cumulative: [String] = []
         for segment in segments {
             cumulative.append(segment)
             let currentPath = cumulative.joined(separator: "/")
-            let url = try resolvedURL(account: account, relativePath: currentPath, isDirectory: true)
+            let url = try resolvedURL(
+                account: account,
+                relativePath: currentPath,
+                isDirectory: true,
+                includeSubDirectory: false
+            )
             let request = makeRequest(url: url, method: "MKCOL", account: account)
             let response = try await execute(request)
             switch response.statusCode {
@@ -274,6 +301,20 @@ public struct WebDAVClient: Sendable {
         relativePath: String,
         isDirectory: Bool
     ) throws -> URL {
+        try resolvedURL(
+            account: account,
+            relativePath: relativePath,
+            isDirectory: isDirectory,
+            includeSubDirectory: true
+        )
+    }
+
+    private func resolvedURL(
+        account: WebDAVAccount,
+        relativePath: String,
+        isDirectory: Bool,
+        includeSubDirectory: Bool
+    ) throws -> URL {
         let rawBase = account.url.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !rawBase.isEmpty,
               rawBase.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
@@ -294,7 +335,11 @@ public struct WebDAVClient: Sendable {
             throw WebDAVError.invalidURL
         }
 
-        let segments = try sanitizedSegments(from: relativePath)
+        let subSegments = includeSubDirectory
+            ? try sanitizedSegments(from: account.normalizedSubDirectory)
+            : []
+        let relSegments = try sanitizedSegments(from: relativePath)
+        let segments = subSegments + relSegments
         if segments.isEmpty {
             if isDirectory && !url.absoluteString.hasSuffix("/") {
                 guard let directoryURL = URL(string: url.absoluteString + "/") else {

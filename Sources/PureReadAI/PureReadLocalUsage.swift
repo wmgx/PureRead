@@ -159,7 +159,7 @@ public enum PureReadUsageFeature: String, CaseIterable, Codable, Sendable {
                 case .recap: record.taskKind.hasPrefix("续读回顾·")
                 case .selection: record.taskKind == "选段解释"
                 case .identify: record.taskKind == "称谓消歧"
-                case .preprocess: record.taskKind == "章节预处理"
+                case .preprocess: record.taskKind == "章节笔记" || record.taskKind == "章节预处理"
                 default: false
                 }
             }

@@ -118,16 +118,18 @@ public struct PureReadAIProviderConfig: Codable, Hashable, Sendable {
 
     public var resolvedFastModel: String {
         let trimmed = fastModel.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? model : trimmed
+        return trimmed.isEmpty ? model.trimmingCharacters(in: .whitespacesAndNewlines) : trimmed
     }
 
     public var resolvedNotesModel: String {
         let trimmed = notesModel.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? model : trimmed
+        return trimmed.isEmpty ? model.trimmingCharacters(in: .whitespacesAndNewlines) : trimmed
     }
 
     /// 已取消"按功能单独配置模型"：所有功能统一使用默认模型（旧数据中的覆盖项被忽略）。
-    public func resolvedModel(for feature: PureReadAIFeatureKind) -> String { model }
+    public func resolvedModel(for feature: PureReadAIFeatureKind) -> String {
+        model.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 
     public func resolvedEffort(for feature: PureReadAIFeatureKind) -> String { reasoningEffort }
 }
@@ -578,7 +580,7 @@ public actor PureReadAIService {
         return trimmed.isEmpty ? nil : trimmed
     }
 
-    private nonisolated static func omitsTemperature(forModel model: String) -> Bool {
+    internal nonisolated static func omitsTemperature(forModel model: String) -> Bool {
         let lower = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let name = lower.split(separator: "/").last.map(String.init) ?? lower
         return name.hasPrefix("gpt-5") || name.hasPrefix("o1") || name.hasPrefix("o3") || name.hasPrefix("o4")
@@ -601,7 +603,7 @@ public actor PureReadAIService {
         webSearch: Bool = false
     ) async throws -> String {
         let cfg = await loadConfig()
-        let key = await loadAPIKey()
+        let key = (await loadAPIKey()).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else { throw PureReadAIError.missingAPIKey }
         let estTokens = max(1, (system.count + user.count) / 2)
         try await enforceTokenBudgetIfNeeded(isBackground: isBackground, estimatedBatchTokens: estTokens)
@@ -609,7 +611,10 @@ public actor PureReadAIService {
         let url = try resolveCompletionsURL(baseURL: cfg.baseURL)
         let defaultModel = feature.map { cfg.resolvedModel(for: $0) } ?? cfg.model
         let configuredModel = useNotesModel ? cfg.resolvedNotesModel : (useFastModel ? cfg.resolvedFastModel : defaultModel)
-        let activeModel = modelOverride ?? configuredModel
+        let trimmedOverride = modelOverride?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let activeModel = (trimmedOverride?.isEmpty == false ? trimmedOverride! : configuredModel)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !activeModel.isEmpty else { throw PureReadAIError.httpError(400, "请先填写模型名称") }
         let resolvedEffort = (feature.map { cfg.resolvedEffort(for: $0) } ?? cfg.reasoningEffort)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let effort: String
@@ -713,6 +718,100 @@ public actor PureReadAIService {
             }
             guard !links.isEmpty, !answer.isEmpty else { throw PureReadAIError.missingWebSources }
             return "【联网资料】\n\(answer)\n\n网页来源　" + links.joined(separator: "　")
+        }
+    }
+
+    /// 复用现有 SSE 通道的流式原始消息请求：与 `sendRawMessages` 保持一致的预算、模型、温度、推理强度、
+    /// 超时、重试与用量统计；过滤思考过程（`reasoning` / `<think>`）使其不混入正文；兼容非 SSE 普通 JSON 回退；
+    /// 已收到内容后断流不重发并按失败抛出。
+    public func streamRawMessages(
+        system: String,
+        user: String,
+        taskKind: String,
+        useFastModel: Bool = true,
+        feature: PureReadAIFeatureKind? = nil,
+        isBackground: Bool = false,
+        temperature: Double? = nil,
+        bookUrl: String? = nil,
+        bookTitle: String? = nil,
+        reasoningEffortOverride: String? = nil,
+        retryBaseDelaySeconds: TimeInterval? = nil,
+        modelOverride: String? = nil,
+        useNotesModel: Bool = false,
+        onContentDelta: (@Sendable (String) -> Void)? = nil
+    ) async throws -> String {
+        let cfg = await loadConfig()
+        let key = (await loadAPIKey()).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { throw PureReadAIError.missingAPIKey }
+        let estTokens = max(1, (system.count + user.count) / 2)
+        try await enforceTokenBudgetIfNeeded(isBackground: isBackground, estimatedBatchTokens: estTokens)
+
+        let url = try resolveCompletionsURL(baseURL: cfg.baseURL)
+        let defaultModel = feature.map { cfg.resolvedModel(for: $0) } ?? cfg.model
+        let configuredModel = useNotesModel ? cfg.resolvedNotesModel : (useFastModel ? cfg.resolvedFastModel : defaultModel)
+        let trimmedOverride = modelOverride?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let activeModel = (trimmedOverride?.isEmpty == false ? trimmedOverride! : configuredModel)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !activeModel.isEmpty else { throw PureReadAIError.httpError(400, "请先填写模型名称") }
+        let resolvedEffort = (feature.map { cfg.resolvedEffort(for: $0) } ?? cfg.reasoningEffort)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let effort: String
+        if let reasoningEffortOverride {
+            effort = reasoningEffortOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            effort = resolvedEffort
+        }
+
+        let normalizedBookUrl = Self.normalizedOptionalText(bookUrl)
+        let normalizedBookTitle = Self.normalizedOptionalText(bookTitle)
+        if useNotesModel {
+            PureReadLocalUsage.track(.notesRequest, book: normalizedBookUrl, model: activeModel)
+        }
+
+        let thinkFilter = LockedBox(StreamingThinkFilter())
+        let emitFilteredContent: @Sendable (String) -> Void = { delta in
+            let clean = thinkFilter.withLock { $0.push(delta) }
+            if !clean.isEmpty {
+                onContentDelta?(clean)
+            }
+        }
+
+        return try await trackRequest(endpoint: url, key: key) {
+            let outcome: AgentTurnOutcome
+            do {
+                outcome = try await self.executeAgenticTurn(
+                    endpointURL: url,
+                    apiKey: key,
+                    model: activeModel,
+                    temperature: temperature ?? 0.2,
+                    reasoningEffort: effort.isEmpty ? nil : effort,
+                    messages: [.system(system), .user(user)],
+                    toolsJSONData: nil,
+                    toolChoice: nil,
+                    taskKind: taskKind,
+                    bookUrl: normalizedBookUrl,
+                    bookTitle: normalizedBookTitle,
+                    retryBaseDelaySeconds: retryBaseDelaySeconds,
+                    timeoutInterval: useNotesModel ? 120 : 45,
+                    maxAttempts: useNotesModel ? 2 : 4,
+                    onResetBeforeRetry: {
+                        thinkFilter.withLock { $0 = StreamingThinkFilter() }
+                    },
+                    onReasoningDelta: nil,
+                    onContentDelta: emitFilteredContent
+                )
+            } catch let httpFailure as AgentHTTPFailure {
+                throw PureReadAIError.httpError(httpFailure.statusCode, httpFailure.message)
+            }
+            let tail = thinkFilter.withLock { $0.finish() }
+            if !tail.isEmpty {
+                onContentDelta?(tail)
+            }
+            let cleanFinal = PureReadAIStreamingFormatter.splitReasoning(outcome.content)
+                .content
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanFinal.isEmpty else { throw PureReadAIError.invalidResponse }
+            return cleanFinal
         }
     }
 
@@ -824,12 +923,14 @@ public actor PureReadAIService {
         onAttachments: PureReadCompanionTools.Attachments? = nil
     ) async throws -> AsyncThrowingStream<String, Error> {
         let cfg = await loadConfig()
-        let key = await loadAPIKey()
+        let key = (await loadAPIKey()).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else { throw PureReadAIError.missingAPIKey }
         try await enforceTokenBudgetIfNeeded(isBackground: false)
 
         let url = try resolveCompletionsURL(baseURL: cfg.baseURL)
-        let activeModel = useFastModel ? cfg.resolvedFastModel : cfg.resolvedModel(for: feature)
+        let activeModel = (useFastModel ? cfg.resolvedFastModel : cfg.resolvedModel(for: feature))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !activeModel.isEmpty else { throw PureReadAIError.httpError(400, "请先填写模型名称") }
         let effort = cfg.resolvedEffort(for: feature).trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedTemperature = temperature ?? cfg.temperature
         let normalizedBookUrl = Self.normalizedOptionalText(bookUrl)
@@ -935,20 +1036,31 @@ public actor PureReadAIService {
                         }
                         messages += replies
                         let names = Set(calls.map(\.name))
-                        let hasLookup = !names.isDisjoint(with: ["chapter_notes", "character_trail", "search_text", "read_passage"])
+                        let hasLookup = !names.isDisjoint(with: ["chapter_notes", "search_notes", "character_trail", "search_text", "read_passage"])
                         let verifiedBatch = names.contains("read_passage") && names.contains("search_text")
                             && !replies.contains { if case .tool(_, _, "[]") = $0 { return true }; return false }
                         // 支持图表的对话核对完原文后仍可绘图，不从整段书文猜测用户意图。
                         allowTools = rounds < 3 && seenCalls.count < 6 && hasLookup && (!verifiedBatch || onAttachments != nil)
+                        if validatesCitations {
+                            citations.withLock { $0.resetIfReachedTail() }
+                        }
                         await onToolProgress?(allowTools ? "正在核对原文…" : "正在组织回答…")
+                    }
+                    if validatesCitations {
+                        let remainingBody = citations.withLock { $0.flushPending() }
+                        if !remainingBody.isEmpty { continuation.yield(remainingBody) }
                     }
                     if let webFooter { continuation.yield("\n\n" + webFooter) }
                     if validatesCitations {
-                        let section = PureReadCompanionTools.verifiedCitationSection(
+                        if let section = PureReadCompanionTools.verifiedCitationSection(
                             in: outcome.content, messages: messages, initialEvidence: initialEvidence ?? []
-                        )
-                        let tail = section ?? citations.withLock { $0.pending }
-                        if !tail.isEmpty { continuation.yield(tail) }
+                        ), !section.isEmpty {
+                            continuation.yield(section)
+                        }
+                        if let followUp = PureReadCompanionTools.preservedFollowUpSection(in: outcome.content),
+                           !followUp.isEmpty {
+                            continuation.yield(followUp)
+                        }
                     }
                     let stillOpen = thinkState.withLock { inBlock -> Bool in
                         let prev = inBlock
@@ -1020,6 +1132,9 @@ public actor PureReadAIService {
         bookUrl: String?,
         bookTitle: String?,
         retryBaseDelaySeconds: TimeInterval? = nil,
+        timeoutInterval: TimeInterval = 75,
+        maxAttempts: Int = 4,
+        onResetBeforeRetry: (@Sendable () -> Void)? = nil,
         onReasoningDelta: (@Sendable (String) -> Void)? = nil,
         onContentDelta: (@Sendable (String) -> Void)? = nil
     ) async throws -> AgentTurnOutcome {
@@ -1031,7 +1146,8 @@ public actor PureReadAIService {
             reasoningEffort: reasoningEffort,
             messages: messages,
             toolsJSONData: toolsJSONData,
-            toolChoice: toolChoice
+            toolChoice: toolChoice,
+            timeoutInterval: timeoutInterval
         )
 
         let promptEst = max(1, messages.reduce(0) { $0 + $1.estimatedTokens } + ((toolsJSONData?.count ?? 0) / 4))
@@ -1050,8 +1166,10 @@ public actor PureReadAIService {
             req,
             session: session,
             baseDelay: baseDelay,
+            maxAttempts: maxAttempts,
             onResetBeforeRetry: {
                 turnBox.withLock { $0 = TurnStreamState() }
+                onResetBeforeRetry?()
             }
         ) { line in
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1187,7 +1305,7 @@ public actor PureReadAIService {
         )
     }
 
-    private nonisolated static func buildAgenticURLRequest(
+    internal nonisolated static func buildAgenticURLRequest(
         endpointURL: URL,
         apiKey: String,
         model: String,
@@ -1196,21 +1314,29 @@ public actor PureReadAIService {
         messages: [PureReadAPIMessage],
         toolsJSONData: Data?,
         toolChoice: String?,
-        stream: Bool = true
+        stream: Bool = true,
+        timeoutInterval: TimeInterval = 75
     ) throws -> URLRequest {
+        let cleanKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanKey.isEmpty else { throw PureReadAIError.missingAPIKey }
+        let cleanModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanModel.isEmpty else { throw PureReadAIError.httpError(400, "请先填写模型名称") }
+
         var req = URLRequest(url: endpointURL)
         req.httpMethod = "POST"
-        req.timeoutInterval = 75
+        req.timeoutInterval = timeoutInterval
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue(stream ? "text/event-stream" : "application/json", forHTTPHeaderField: "Accept")
-        req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        req.setValue("Bearer \(cleanKey)", forHTTPHeaderField: "Authorization")
 
         var payload: [String: Any] = [
-            "model": model,
-            "temperature": temperature,
+            "model": cleanModel,
             "stream": stream,
             "messages": messages.map { $0.toJSONObject() }
         ]
+        if !Self.omitsTemperature(forModel: cleanModel) {
+            payload["temperature"] = temperature
+        }
         if stream { payload["stream_options"] = ["include_usage": true] }
         if let effort = reasoningEffort?.trimmingCharacters(in: .whitespacesAndNewlines), !effort.isEmpty {
             payload["reasoning_effort"] = effort
@@ -1274,6 +1400,93 @@ public actor PureReadAIService {
     }
 
     // MARK: - 全路径指数退避 + 抖动重试辅助（408 / 429 / 5xx / 瞬态传输与 POSIX 错误 + Retry-After）
+
+    /// 流式过滤正文中的 `<think>...</think>` 思考块（兼容标签跨分片切分）。
+    private struct StreamingThinkFilter: Sendable {
+        private var inThink = false
+        private var pending = ""
+
+        mutating func push(_ chunk: String) -> String {
+            guard !chunk.isEmpty else { return "" }
+            pending += chunk
+            var out = ""
+
+            while !pending.isEmpty {
+                if !inThink {
+                    if let openRange = pending.range(of: "<think", options: [.caseInsensitive]) {
+                        out += pending[..<openRange.lowerBound]
+                        let after = openRange.upperBound
+                        if after == pending.endIndex {
+                            pending = String(pending[openRange.lowerBound...])
+                            break
+                        }
+                        let nextChar = pending[after]
+                        if nextChar == ">" {
+                            pending = String(pending[pending.index(after: after)...])
+                            inThink = true
+                            continue
+                        }
+                        if nextChar.isWhitespace {
+                            if let closeBracket = pending.range(of: ">", range: after..<pending.endIndex) {
+                                pending = String(pending[closeBracket.upperBound...])
+                                inThink = true
+                                continue
+                            }
+                            pending = String(pending[openRange.lowerBound...])
+                            break
+                        }
+                        out += pending[openRange.lowerBound..<after]
+                        pending = String(pending[after...])
+                        continue
+                    }
+                    let holdCount = Self.trailingOpenTagPrefixLength(in: pending)
+                    if holdCount > 0 {
+                        let split = pending.index(pending.endIndex, offsetBy: -holdCount)
+                        out += pending[..<split]
+                        pending = String(pending[split...])
+                    } else {
+                        out += pending
+                        pending = ""
+                    }
+                    break
+                } else {
+                    if let closeRange = pending.range(of: "</think>", options: [.caseInsensitive]) {
+                        pending = String(pending[closeRange.upperBound...])
+                        inThink = false
+                        continue
+                    }
+                    // 仅保留末尾最多 7 个字符以兼容 `</think>` 跨分片，其余思考内容直接丢弃。
+                    if pending.count > 7 {
+                        pending = String(pending.suffix(7))
+                    }
+                    break
+                }
+            }
+            return out
+        }
+
+        mutating func finish() -> String {
+            defer { pending = "" }
+            guard !inThink, !pending.isEmpty else { return "" }
+            if pending.lowercased().hasPrefix("<think") {
+                return ""
+            }
+            return pending
+        }
+
+        private static func trailingOpenTagPrefixLength(in text: String) -> Int {
+            let tag = "<think"
+            let maxCheck = min(tag.count - 1, text.count)
+            guard maxCheck > 0 else { return 0 }
+            let tail = text.suffix(maxCheck).lowercased()
+            for len in stride(from: maxCheck, through: 1, by: -1) {
+                if tail.suffix(len) == tag.prefix(len) {
+                    return len
+                }
+            }
+            return 0
+        }
+    }
 
     private enum StreamLinesRetryOutcome: Sendable {
         case succeeded

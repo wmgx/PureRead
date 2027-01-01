@@ -34,4 +34,22 @@ final class PureReadLocalUsageTests: XCTestCase {
         XCTAssertEqual(rows.first { $0.feature == .ask }?.averageMs, 300)
         XCTAssertNil(rows.first { $0.feature == .character }?.averageMs)
     }
+
+    func testPreprocessSummaryCountsBothChapterNotesAndLegacyPreprocessRecords() throws {
+        let ledger = [
+            PureReadAIUsageRecord(model: "deepseek-chat", taskKind: "章节笔记", promptTokens: 400,
+                                  completionTokens: 120, latencyMs: 800, succeeded: true),
+            PureReadAIUsageRecord(model: "deepseek-chat", taskKind: "章节笔记", promptTokens: 300,
+                                  completionTokens: 0, latencyMs: 500, succeeded: false),
+            PureReadAIUsageRecord(model: "deepseek-chat", taskKind: "章节预处理", promptTokens: 500,
+                                  completionTokens: 150, latencyMs: 900, succeeded: true),
+            PureReadAIUsageRecord(model: "deepseek-chat", taskKind: "问书", promptTokens: 200,
+                                  completionTokens: 80, latencyMs: 600, succeeded: true)
+        ]
+        let rows = PureReadUsageFeature.summarize([], ledger: ledger)
+        let preprocess = try XCTUnwrap(rows.first { $0.feature == .preprocess })
+        XCTAssertEqual(preprocess.count, 3)
+        XCTAssertEqual(preprocess.succeeded, 2)
+        XCTAssertEqual(preprocess.failed, 1)
+    }
 }

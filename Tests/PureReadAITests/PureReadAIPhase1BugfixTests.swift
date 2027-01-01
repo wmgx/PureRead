@@ -179,6 +179,50 @@ final class PureReadAIPhase1BugfixTests: XCTestCase {
         XCTAssertEqual(loaded.value, [1])
     }
 
+    func testNotesBackfillFillsReadChaptersAndStopsWhenFailing() async throws {
+        let (dir, _, ai, mock, cleanup) = try makeTempService(prefix: "PureReadNotesBackfill")
+        defer { cleanup() }
+        try await ai.saveConfig(.init(baseURL: mock.baseURL))
+        try await ai.saveAPIKey(UUID().uuidString)
+        let store = PureReadInsightStore(rootURL: dir.appendingPathComponent("notes"))
+        let engine = PureReadCompanionEngine(service: ai, store: store)
+        let titles = (0..<30).map { "第\($0 + 1)章" }
+        // 第 2 章跳读，第 3 章正文不在本机。
+        var source = PureReadChapterSource(bookTitle: "测试书", chapterTitles: titles) { $0 == 2 ? nil : "正文\($0)" }
+        source.readChapters = Set(0..<30).subtracting([1])
+        let anchor = PureReadReadingAnchor(chapterIndex: 20, charOffset: 1)
+        let requests = LockedBox(0)
+        let status = LockedBox(401)
+        mock.handlerBox.value = { req in
+            requests.withLock { $0 += 1 }
+            let body = #"{"choices":[{"message":{"content":"{\"summary\":\"摘要\"}"}}]}"#
+            return (HTTPURLResponse(url: req.url!, statusCode: status.value, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+        }
+        func finish() async throws -> PureReadNotesBackfill {
+            for _ in 0..<500 {
+                if let job = await engine.notesBackfill(bookKey: "book"), !job.isRunning { return job }
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            throw URLError(.timedOut)
+        }
+
+        let plan = await engine.planNotesBackfill(bookKey: "book", source: source, anchor: anchor)
+        XCTAssertEqual(plan.chapters, [0] + Array(3..<20))
+        XCTAssertEqual(plan.unavailable, 1)
+        await engine.startNotesBackfill(bookKey: "book", source: source, chapters: plan.chapters)
+        let stopped = try await finish()
+        XCTAssertNotNil(stopped.stopReason)
+        XCTAssertLessThan(requests.value, 8, "连续失败后不应继续发请求")
+
+        status.value = 200
+        await engine.startNotesBackfill(bookKey: "book", source: source, chapters: plan.chapters)
+        let job = try await finish()
+        XCTAssertEqual(job.done, plan.chapters.count)
+        XCTAssertNil(job.stopReason)
+        let missing = await engine.chaptersMissingNotes(bookKey: "book", source: source, anchor: anchor)
+        XCTAssertEqual(missing, [2])
+    }
+
     func testWebSearchRequiresProviderCitations() async throws {
         let (_, _, ai, mock, cleanup) = try makeTempService(prefix: "PureReadWebSearch")
         defer { cleanup() }

@@ -99,10 +99,10 @@ public actor PureReadInsightStore {
                     insight = existing
                 }
                 let existingSpeechFP = existing.speechSourceFingerprint ?? existing.sourceFingerprint
-                let sameStrategy = (existing.speechAggressiveness ?? .balanced) == (new.speechAggressiveness ?? .balanced)
+                let sameStrategy = existing.speechMode == new.speechMode
                 insight.speechAnalyzed = new.speechAnalyzed
                 insight.speechSourceFingerprint = speechFP
-                insight.speechAggressiveness = new.speechAggressiveness
+                insight.speechMode = new.speechMode
                 insight.noiseParagraphs = new.noiseParagraphs
                 insight.speechCuts = new.speechCuts
                 insight.speechBriefs = new.speechBriefs ?? ((existingSpeechFP == speechFP && sameStrategy) ? existing.speechBriefs : nil)
@@ -122,7 +122,7 @@ public actor PureReadInsightStore {
                   existing.sourceFingerprint == new.sourceFingerprint || existing.speechSourceFingerprint != nil {
             insight.speechAnalyzed = existing.speechAnalyzed
             insight.speechSourceFingerprint = existing.speechSourceFingerprint ?? existing.sourceFingerprint
-            insight.speechAggressiveness = existing.speechAggressiveness
+            insight.speechMode = existing.speechMode
             insight.noiseParagraphs = existing.noiseParagraphs
             insight.speechCuts = existing.speechCuts
             insight.speechBriefs = existing.speechBriefs

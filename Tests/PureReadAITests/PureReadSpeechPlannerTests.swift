@@ -56,32 +56,33 @@ final class PureReadSpeechPlannerTests: XCTestCase {
                      {"p":5,"kind":"detail","start":"远山的云一片接着"},
                      {"p":6,"kind":"repeat","start":"模型臆造的段落"}]}
             """, chapterIndex: 0, chapterTitle: "启程", sourceText: text, speechOnly: true))
-        let cuts = PureReadSpeechPlanner.skipLevels(in: text, insight: insight)
-        func skipped(_ level: PureReadSpeechLevel) -> [Int] {
-            cuts.filter { level.skips($0.value) }.keys.sorted()
+        let cuts = PureReadSpeechPlanner.cuts(in: text, insight: insight)
+        func skipped(_ mode: PureReadSpeechMode) -> [Int] {
+            cuts.filter { mode.skips($0.value) }.keys.sorted()
         }
-        XCTAssertEqual(skipped(.original), [])
-        XCTAssertEqual(skipped(.clean), [1])
-        XCTAssertEqual(skipped(.concise), [1, 3])
-        XCTAssertEqual(skipped(.brief), [1, 3, 4])
-        XCTAssertEqual(PureReadSpeechPlanner.skipLevels(in: text + "正文有变。", insight: insight), [1: .clean])
+        XCTAssertEqual(skipped(.full), [1])
+        XCTAssertEqual(skipped(.concise), [1, 3, 4])
+        XCTAssertEqual(skipped(.fast), [1, 3, 4])
+        XCTAssertEqual(PureReadSpeechPlanner.cuts(in: text + "正文有变。", insight: insight), [1: .clutter])
     }
 
-    func testBriefListeningOnlySummarizesMatchedNarration() throws {
+    func testBriefListeningOnlySummarizesMatchedParagraphs() throws {
         let line = "他把随身带来的旧地图一张一张铺在桌上，对照沿途留下的记号，又翻了几遍笔记，终于确认明天该走北边的小路。"
         let body = "天快黑了。\n\(line)\n\(line)\n“\(line)”\n他收好地图。"
-        let prompt = PureReadChapterPreprocessor.speechPrompt(chapterTitle: "归途", chapterText: body, pronunciations: [], level: .brief)
+        let prompt = PureReadChapterPreprocessor.speechPrompt(chapterTitle: "归途", chapterText: body, pronunciations: [], mode: .concise)
         XCTAssertTrue(prompt.system.contains("briefs"))
         XCTAssertFalse(PureReadChapterPreprocessor.speechPrompt(
-            chapterTitle: "归途", chapterText: body, pronunciations: [], level: .concise
+            chapterTitle: "归途", chapterText: body, pronunciations: [], mode: .full
         ).system.contains("briefs"))
         let marks = try XCTUnwrap(PureReadChapterPreprocessor.parse(response: """
             {"briefs":[{"p":2,"start":"他把随身带来的旧","text":"他核对地图，确认明天走北边的小路。"},
                        {"p":3,"start":"他把随身带来的新","text":"段号和摘录不符。"},
-                       {"p":4,"start":"“他把随身带来的","text":"不应改写对白。"}]}
+                       {"p":4,"start":"“他把随身带来的","text":"他说明天走北边的小路。"}]}
             """, chapterIndex: 0, chapterTitle: "归途", sourceText: body, speechOnly: true))
-        XCTAssertEqual(marks.speechBriefs, [1: "他核对地图，确认明天走北边的小路。"])
-        XCTAssertTrue(marks.hasSpeechPlans(for: .brief))
+        XCTAssertEqual(marks.speechBriefs, [1: "他核对地图，确认明天走北边的小路。", 3: "他说明天走北边的小路。"])
+        XCTAssertTrue(marks.hasSpeechPlans(for: .concise))
+        XCTAssertTrue(marks.hasSpeechPlans(for: .full))
+        XCTAssertFalse(marks.hasSpeechPlans(for: .fast))
     }
 
     func testLooseJSONStripsThinkBlockBeforeParsing() throws {
@@ -106,39 +107,7 @@ final class PureReadSpeechPlannerTests: XCTestCase {
         let marks = try XCTUnwrap(PureReadChapterPreprocessor.parse(
             response: response, chapterIndex: 0, chapterTitle: "测试", sourceText: body, speechOnly: true
         ))
-        XCTAssertEqual(marks.speechCuts, [1: .concise, 2: .brief])
-    }
-
-    func testQuotedTermInNarrationIsNotTreatedAsDialogue() throws {
-        let narrationWithTerm = "他拿起那块“玄铁令”仔细端详，确认上面刻着古老的符文，随后小心翼翼地收入怀中。"
-        let detailWithTerm = "院子里摆着那块被称为“镇魂碑”的石柱，四周青苔斑驳，风吹过时发出低沉呜咽。"
-        let colonDialogue = "他沉声道：“此事万万不可声张。”"
-        let midSentenceDialogue = "他冷笑一声，说着“你以为这样就能逃得掉吗？”，随即拔剑出鞘。"
-        let body = [
-            "开篇第一段。",
-            detailWithTerm,
-            narrationWithTerm,
-            colonDialogue,
-            midSentenceDialogue,
-            "尾声最后一段。"
-        ].joined(separator: "\n")
-
-        let response = """
-        {"cuts":[
-          {"p":2,"kind":"detail","start":"院子里摆着那块"},
-          {"p":4,"kind":"detail","start":"他沉声道"},
-          {"p":5,"kind":"detail","start":"他冷笑一声"}
-        ],"briefs":[
-          {"p":3,"start":"他拿起那块“玄铁令”","text":"他端详“玄铁令”上的符文后将其收好。"},
-          {"p":4,"start":"他沉声道","text":"他叮嘱不可声张。"},
-          {"p":5,"start":"他冷笑一声","text":"他冷笑拔剑。"}
-        ]}
-        """
-        let marks = try XCTUnwrap(PureReadChapterPreprocessor.parse(
-            response: response, chapterIndex: 0, chapterTitle: "山门", sourceText: body, speechOnly: true
-        ))
-        XCTAssertEqual(marks.speechCuts, [1: .brief])
-        XCTAssertEqual(marks.speechBriefs, [2: "他端详“玄铁令”上的符文后将其收好。"])
+        XCTAssertEqual(marks.speechCuts, [1: .padding, 2: .padding])
     }
 
     func testRelaxedBriefBounds() throws {
@@ -164,7 +133,7 @@ final class PureReadSpeechPlannerTests: XCTestCase {
             chapterTitle: "启程",
             sourceText: body,
             speechOnly: true,
-            aggressiveness: .aggressive
+            mode: .concise
         ))
         XCTAssertEqual(marks.speechBriefs, [1: brief21])
     }
@@ -199,7 +168,7 @@ final class PureReadSpeechPlannerTests: XCTestCase {
         let loadedSpeech = await store.speechInsight(bookKey: "book-1", chapterIndex: 0)
         XCTAssertEqual(loadedSpeech?.matchesSpeechSource(spokenBody), true)
         XCTAssertEqual(loadedSpeech?.matchesSpeechSource(rawBody), false)
-        XCTAssertEqual(PureReadSpeechPlanner.skipLevels(in: spokenBody, insight: loadedSpeech), [1: .concise])
+        XCTAssertEqual(PureReadSpeechPlanner.cuts(in: spokenBody, insight: loadedSpeech), [1: .padding])
     }
 
     func testLegacySpeechInsightWithoutSpeechFingerprintTriggersReanalysis() {
@@ -212,8 +181,8 @@ final class PureReadSpeechPlannerTests: XCTestCase {
         legacy.speechCuts = [:]
         legacy.speechBriefs = [:]
         XCTAssertNil(legacy.speechSourceFingerprint)
-        XCTAssertFalse(legacy.hasSpeechPlans(for: .clean))
-        XCTAssertFalse(legacy.hasSpeechPlans(for: .brief))
+        XCTAssertFalse(legacy.hasSpeechPlans(for: .full))
+        XCTAssertFalse(legacy.hasSpeechPlans(for: .concise))
     }
 
     func testSpeechParseSummaryReportsRawVsKeptAndDropReasons() {
@@ -239,60 +208,7 @@ final class PureReadSpeechPlannerTests: XCTestCase {
         XCTAssertTrue(invalidSummary.contains("rawJSON=nil"), invalidSummary)
     }
 
-    func testSpeechAggressivenessLevelsPromptThresholdsAndCacheKey() throws {
-        let line32 = "他在院中来回踱步思考了许久，终于下定决心连夜动身前往京城去探查。"
-        let brief21 = "他在思索良久后终于决定连夜前往京城去探查。"
-        let line38 = "他在院中来回踱步思考了整整一夜，终于下定决心连夜动身前往京城去查明当年真相。"
-        let brief21b = "他思考一夜后终于决定连夜前往京城查明真相。"
-        XCTAssertEqual(line32.count, 32)
-        XCTAssertEqual(brief21.count, 21)
-        XCTAssertEqual(line38.count, 38)
-        XCTAssertEqual(brief21b.count, 21)
-
-        let body = "开篇第一段。\n\(line32)\n\(line38)\n结尾段。"
-        let pCon = PureReadChapterPreprocessor.speechPrompt(
-            chapterTitle: "启程", chapterText: body, pronunciations: [], level: .brief, aggressiveness: .conservative
-        ).system
-        let pBal = PureReadChapterPreprocessor.speechPrompt(
-            chapterTitle: "启程", chapterText: body, pronunciations: [], level: .brief, aggressiveness: .balanced
-        ).system
-        let pAgg = PureReadChapterPreprocessor.speechPrompt(
-            chapterTitle: "启程", chapterText: body, pronunciations: [], level: .brief, aggressiveness: .aggressive
-        ).system
-        XCTAssertNotEqual(pCon, pBal)
-        XCTAssertNotEqual(pBal, pAgg)
-        XCTAssertTrue(pCon.contains("严格克制"))
-        XCTAssertTrue(pAgg.contains("高速听书模式"))
-
-        let response = """
-        {"briefs":[
-          {"p":2,"start":"他在院中来回踱步","text":"\(brief21)"},
-          {"p":3,"start":"他在院中来回踱步","text":"\(brief21b)"}
-        ]}
-        """
-        let conMarks = try XCTUnwrap(PureReadChapterPreprocessor.parse(
-            response: response, chapterIndex: 0, chapterTitle: "启程", sourceText: body,
-            speechOnly: true, aggressiveness: .conservative
-        ))
-        XCTAssertEqual(conMarks.speechBriefs, [:])
-
-        let balMarks = try XCTUnwrap(PureReadChapterPreprocessor.parse(
-            response: response, chapterIndex: 0, chapterTitle: "启程", sourceText: body,
-            speechOnly: true, aggressiveness: .balanced
-        ))
-        XCTAssertEqual(balMarks.speechBriefs, [2: brief21b])
-        XCTAssertTrue(balMarks.hasSpeechPlans(for: .brief, aggressiveness: .balanced))
-        XCTAssertFalse(balMarks.hasSpeechPlans(for: .brief, aggressiveness: .conservative))
-        XCTAssertFalse(balMarks.hasSpeechPlans(for: .brief, aggressiveness: .aggressive))
-
-        let aggMarks = try XCTUnwrap(PureReadChapterPreprocessor.parse(
-            response: response, chapterIndex: 0, chapterTitle: "启程", sourceText: body,
-            speechOnly: true, aggressiveness: .aggressive
-        ))
-        XCTAssertEqual(aggMarks.speechBriefs, [1: brief21, 2: brief21b])
-    }
-
-    func testExtremeAggressivenessAllowsWaterDialogueAndMergedBriefSpans() async throws {
+    func testWaterDialogueAndMergedBriefSpans() async throws {
         let p2 = "“天哪，他竟然在半炷香内就突破了第三重禁制，这怎么可能！”"
         let p3 = "周围数十名外门弟子顿时倒吸一口凉气，纷纷议论起来，脸上写满了难以置信的震撼。"
         let p4 = "“哼，不过是运气好罢了，等会儿进了试炼塔自然会现出原形！”一名红袍青年冷哼着阴阳怪气道。"
@@ -306,7 +222,7 @@ final class PureReadSpeechPlannerTests: XCTestCase {
         ].joined(separator: "\n")
 
         let prompt = PureReadChapterPreprocessor.speechPrompt(
-            chapterTitle: "大比", chapterText: body, pronunciations: [], level: .brief, aggressiveness: .extreme
+            chapterTitle: "大比", chapterText: body, pronunciations: [], mode: .fast
         ).system
         XCTAssertTrue(prompt.contains("深度脱水模式"))
         XCTAssertTrue(prompt.contains("end_p"))
@@ -321,32 +237,23 @@ final class PureReadSpeechPlannerTests: XCTestCase {
         ]}
         """
 
-        // 激进档仍保护对白且不启用多段合并
-        let aggMarks = try XCTUnwrap(PureReadChapterPreprocessor.parse(
-            response: response, chapterIndex: 0, chapterTitle: "大比", sourceText: body,
-            speechOnly: true, aggressiveness: .aggressive
-        ))
-        XCTAssertEqual(aggMarks.speechCuts, [:])
-        XCTAssertNil(aggMarks.speechBriefSpans)
-        XCTAssertNil(aggMarks.speechBriefs?[5])
-
-        // 脱水档允许水对白裁剪与多段合并简述，同时仍保护尾段
+        // 允许水对白裁剪与多段合并简述，同时仍保护尾段
         let extMarks = try XCTUnwrap(PureReadChapterPreprocessor.parse(
             response: response, chapterIndex: 0, chapterTitle: "大比", sourceText: body,
-            speechOnly: true, aggressiveness: .extreme
+            speechOnly: true, mode: .fast
         ))
-        XCTAssertEqual(extMarks.speechCuts, [1: .brief])
+        XCTAssertEqual(extMarks.speechCuts, [1: .padding])
         XCTAssertEqual(extMarks.speechBriefs?[2], "围观众人震惊议论，红袍青年与跟班趁机冷嘲热讽。")
         XCTAssertEqual(extMarks.speechBriefSpans, [2: 3])
         XCTAssertEqual(extMarks.briefSpan(at: 2), 3)
         XCTAssertEqual(extMarks.speechBriefs?[5], "执法长老喝止喧闹，带众人去内门登记。")
         XCTAssertEqual(extMarks.briefSpan(at: 5), 1)
         XCTAssertNil(extMarks.speechBriefs?[6])
-        XCTAssertTrue(extMarks.hasSpeechPlans(for: .brief, aggressiveness: .extreme))
-        XCTAssertFalse(extMarks.hasSpeechPlans(for: .brief, aggressiveness: .aggressive))
+        XCTAssertTrue(extMarks.hasSpeechPlans(for: .fast))
+        XCTAssertFalse(extMarks.hasSpeechPlans(for: .concise))
 
         let summary = PureReadChapterPreprocessor.speechParseSummary(
-            response: response, sourceText: body, parsed: extMarks, aggressiveness: .extreme
+            response: response, sourceText: body, parsed: extMarks, mode: .fast
         )
         XCTAssertTrue(summary.contains("briefs=2/3(1 merged)"), summary)
         XCTAssertTrue(summary.contains("brief:end-p-invalid"), summary)
@@ -367,6 +274,201 @@ final class PureReadSpeechPlannerTests: XCTestCase {
         let reloaded = try XCTUnwrap(loaded)
         XCTAssertEqual(reloaded.summary, "主角通过考核进入内门。")
         XCTAssertEqual(reloaded.speechBriefSpans, [2: 3])
-        XCTAssertEqual(reloaded.speechAggressiveness, .extreme)
+        XCTAssertEqual(reloaded.speechMode, .fast)
+    }
+
+    func testPolyphoneSinglePassPreventsCascadeAndMergesInheritedBookReadings() throws {
+        // 本章 AI 读音覆盖前文继承读音，同时自动继承前文其他一致读音，且绝不发生级联二次替换
+        let chapterInsight = PureReadChapterInsight(
+            chapterIndex: 2,
+            chapterTitle: "第三章",
+            summary: "",
+            polyphones: [
+                PureReadPolyphoneFix(word: "行长", reading: "háng zhǎng", replacement: "航掌"),
+                // 若是旧的循环 replacingOccurrences，后续短词会把前一条替换出的“航掌”再次串改
+                PureReadPolyphoneFix(word: "航掌", reading: "háng zhǎng", replacement: "错字")
+            ],
+            sourceFingerprint: "x"
+        )
+        let inherited = [
+            PureReadPolyphoneFix(word: "尉迟恭", reading: "yù chí gōng", replacement: "玉池公"),
+            // 同词被本章读音覆盖
+            PureReadPolyphoneFix(word: "行长", reading: "xíng cháng", replacement: "形常")
+        ]
+        let plan = try XCTUnwrap(PureReadSpeechPlanner.plan(
+            spoken: "尉迟恭去见行长。",
+            display: "尉迟恭去见行长。",
+            isParagraphEnd: true,
+            insight: chapterInsight,
+            inheritedPolyphones: inherited
+        ))
+        XCTAssertEqual(plan.text, "玉池公去见航掌。")
+    }
+
+    func testPauseAfterAcceptsBookTitleMarksAndQuoteBoundaries() throws {
+        let body = "他捧着那卷《道德经》缓缓走出大殿“天色不早了”。"
+        let response = """
+        {
+          "pause_after": ["他捧着那卷《道德经》", "缓缓走出大殿"],
+          "polyphones": [
+            {"word": "一行人", "reading": "yì xíng rén", "replacement": "一形人"}
+          ]
+        }
+        """
+        let fullBody = body + "\n一行人踏入山门。"
+        let parsed = try XCTUnwrap(PureReadChapterPreprocessor.parse(
+            response: response, chapterIndex: 0, chapterTitle: "测试", sourceText: fullBody, speechOnly: true
+        ))
+        XCTAssertEqual(parsed.pauseAfterPhrases, ["他捧着那卷《道德经》", "缓缓走出大殿"])
+        XCTAssertEqual(parsed.polyphones.map(\.replacement), ["一形人"])
+
+        let plan = try XCTUnwrap(PureReadSpeechPlanner.plan(
+            spoken: body, display: body, isParagraphEnd: true, insight: parsed
+        ))
+        XCTAssertEqual(plan.text, "他捧着那卷《道德经》，缓缓走出大殿，“天色不早了”。")
+
+        let summary = PureReadChapterPreprocessor.speechParseSummary(
+            response: response, sourceText: fullBody, parsed: parsed
+        )
+        XCTAssertTrue(summary.contains("poly=1/1"), summary)
+        XCTAssertTrue(summary.contains("pause=2/2"), summary)
+    }
+
+    func testBookSpeechSettingsAreIsolatedPerBookAndPersisted() throws {
+        let suiteName = "PureReadBookSpeechSettingsTests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        var map = PureReadBookSpeechSettingsStorage.loadAll(from: defaults)
+        XCTAssertTrue(map.isEmpty)
+        XCTAssertEqual(PureReadBookSpeechSettingsStorage.settings(for: "书A|作者甲", in: map), .default)
+        XCTAssertEqual(PureReadBookSpeechSettingsStorage.settings(for: "书B|作者乙", in: map), .default)
+
+        // 修改书 A 的档位与 AI 开关，书 B 仍保持默认值
+        let changeA = PureReadBookSpeechSettingsStorage.update(for: "书A|作者甲", in: &map) {
+            $0.mode = .fast
+            $0.aiOptimizationEnabled = false
+        }
+        XCTAssertEqual(changeA.old, .default)
+        XCTAssertEqual(changeA.new, PureReadBookSpeechSettings(mode: .fast, aiOptimizationEnabled: false))
+        XCTAssertEqual(PureReadBookSpeechSettingsStorage.settings(for: "书B|作者乙", in: map), .default)
+
+        // 单独修改书 B 的档位，不影响书 A
+        _ = PureReadBookSpeechSettingsStorage.update(for: "书B|作者乙", in: &map) {
+            $0.mode = .concise
+        }
+        PureReadBookSpeechSettingsStorage.saveAll(map, to: defaults)
+
+        let reloaded = PureReadBookSpeechSettingsStorage.loadAll(from: defaults)
+        XCTAssertEqual(
+            PureReadBookSpeechSettingsStorage.settings(for: "书A|作者甲", in: reloaded),
+            PureReadBookSpeechSettings(mode: .fast, aiOptimizationEnabled: false)
+        )
+        XCTAssertEqual(
+            PureReadBookSpeechSettingsStorage.settings(for: "书B|作者乙", in: reloaded),
+            PureReadBookSpeechSettings(mode: .concise, aiOptimizationEnabled: true)
+        )
+        XCTAssertEqual(PureReadBookSpeechSettingsStorage.settings(for: "未配置的新书|作者丙", in: reloaded), .default)
+
+        // 还原书 B 为默认值后自动清理冗余键，不影响书 A
+        var compacted = reloaded
+        _ = PureReadBookSpeechSettingsStorage.update(for: "书B|作者乙", in: &compacted) {
+            $0 = .default
+        }
+        XCTAssertNil(compacted["书B|作者乙"])
+        XCTAssertNotNil(compacted["书A|作者甲"])
+        PureReadBookSpeechSettingsStorage.saveAll(compacted, to: defaults)
+        XCTAssertEqual(PureReadBookSpeechSettingsStorage.loadAll(from: defaults).keys.sorted(), ["书A|作者甲"])
+    }
+
+    func testLegacyLevelAndStrengthMigrateToSingleMode() throws {
+        func mode(_ level: Int, _ strength: String) throws -> PureReadSpeechMode {
+            let json = #"{"level":\#(level),"aggressiveness":"\#(strength)","aiOptimizationEnabled":false}"#
+            let settings = try JSONDecoder().decode(PureReadBookSpeechSettings.self, from: Data(json.utf8))
+            XCTAssertFalse(settings.aiOptimizationEnabled)
+            return settings.mode
+        }
+        XCTAssertEqual(try mode(0, "extreme"), .full)
+        XCTAssertEqual(try mode(1, "balanced"), .full)
+        XCTAssertEqual(try mode(2, "extreme"), .concise)
+        XCTAssertEqual(try mode(3, "balanced"), .concise)
+        XCTAssertEqual(try mode(3, "extreme"), .fast)
+    }
+
+    func testInaudibleFixesAndKnownMisreadingsAreDropped() throws {
+        XCTAssertTrue(PureReadChapterPreprocessor.isQuoteFragment("一定有问题。”"))
+        XCTAssertEqual(PureReadCompanionEngine.speechEffort(forModel: "gpt-6.2-sol"), "low")
+        XCTAssertEqual(PureReadCompanionEngine.speechEffort(forModel: "deepseek-chat"), "")
+        XCTAssertFalse(PureReadChapterPreprocessor.soundsDifferent("慢慢的走", "慢慢地走"))
+        XCTAssertTrue(PureReadChapterPreprocessor.soundsDifferent("他拨出长剑", "他拔出长剑"))
+        XCTAssertFalse(PureReadPinyin.matches(word: "刘亨一行", replacement: "刘亨一航", reading: "liú hēng yī háng"))
+        XCTAssertTrue(PureReadPinyin.matches(word: "干这一行", replacement: "干这一航", reading: "gàn zhè yī háng"))
+        XCTAssertFalse(PureReadPinyin.matches(word: "部曲", replacement: "部取", reading: "bù qǔ"))
+        XCTAssertTrue(PureReadPinyin.matches(word: "三部曲", replacement: "三部取", reading: "sān bù qǔ"))
+    }
+
+    func testParsePartialSpeechHandlesTruncatedJSONWithEscapedQuotesAndBraces() throws {
+        let p2 = "他说：“这里有{花括号}”，众人随声附和了几句。"
+        let p3 = "他在院中来回踱步思考了许久，对照地图上的记号反复核对，终于下定决心连夜动身前往京城去探查真相。"
+        let p4 = "刘亨一行人随后走出山门，迎面正好遇上银行掌柜。"
+        let body = [
+            "开篇第一段交代时间地点。",
+            p2,
+            p3,
+            p4,
+            "尾声最后一段留下悬念。"
+        ].joined(separator: "\n")
+
+        let orderHint = "输出顺序：先 cuts，再 briefs，然后才是其余字段；每项写成紧凑单行。"
+        XCTAssertTrue(PureReadChapterPreprocessor.speechPrompt(
+            chapterTitle: "夜行", chapterText: body, pronunciations: [], mode: .concise
+        ).system.hasSuffix(orderHint))
+        XCTAssertTrue(PureReadChapterPreprocessor.speechPrompt(
+            chapterTitle: "夜行", chapterText: body, pronunciations: [], mode: .fast
+        ).system.hasSuffix(orderHint))
+        XCTAssertFalse(PureReadChapterPreprocessor.speechPrompt(
+            chapterTitle: "夜行", chapterText: body, pronunciations: [], mode: .full
+        ).system.contains(orderHint))
+
+        // 模拟流式截断：前导 <think> 与代码块、字符串含转义引号/反斜杠/花括号，末尾对象截断在字符串中间。
+        let truncated = """
+        <think>先思考 {"cuts":[{"p":1,"start":"开篇"}]}</think>
+        ```json
+        {"cuts":[{"p":2,"start":"他说：\\"{花括号}"}],"briefs":[{"p":3,"start":"他在院中来回踱步","text":"他核对\\"地图{线索}\\"后决定连夜去京城。"}],"polyphones":[{"word":"一行人","reading":"yì xíng rén","replacement":"一形人"},{"word":"银行","reading":"yín háng
+        """
+        // 上方第一条 cut 的 start 故意不匹配（应被 parse 校验过滤），换一条合法带转义引号和花括号的 cut 一起测试。
+        let truncatedValid = """
+        <think>先思考 {"cuts":[{"p":1,"start":"开篇"}]}</think>
+        ```json
+        {"cuts":[{"p":2,"start":"他说：\\"这里有{花括号}\\"，众人"}],"briefs":[{"p":3,"start":"他在院中来回踱步","text":"他核对\\"地图{线索}\\"后决定连夜去京城。"}],"polyphones":[{"word":"一行人","reading":"yì xíng rén","replacement":"一形人"},{"word":"银行","reading":"yín háng
+        """
+        let partial = try XCTUnwrap(PureReadChapterPreprocessor.parsePartialSpeech(
+            response: truncatedValid,
+            chapterIndex: 0,
+            chapterTitle: "夜行",
+            sourceText: body,
+            mode: .concise
+        ))
+        XCTAssertEqual(partial.speechCuts, [1: .padding])
+        XCTAssertEqual(partial.speechBriefs, [2: "他核对\"地图{线索}\"后决定连夜去京城。"])
+        XCTAssertEqual(partial.polyphones.map(\.word), ["一行人"])
+        XCTAssertEqual(partial.polyphones.map(\.replacement), ["一形人"])
+
+        // 只有不匹配的 cut 且 brief/polyphone 未闭合时，不误产出空结果。
+        XCTAssertNil(PureReadChapterPreprocessor.parsePartialSpeech(
+            response: #"{"cuts":[{"p":2,"start":"不存在的开头"},{"p":3,"start":"截断中"#,
+            chapterIndex: 0,
+            chapterTitle: "夜行",
+            sourceText: body,
+            mode: .concise
+        ))
+        // 前导截断（尚未闭合任何对象）返回 nil。
+        XCTAssertNil(PureReadChapterPreprocessor.parsePartialSpeech(
+            response: truncated.replacingOccurrences(of: truncated, with: #"{"cuts":[{"p":2,"start":"他说：\"这里有{花括号}"#),
+            chapterIndex: 0,
+            chapterTitle: "夜行",
+            sourceText: body,
+            mode: .concise
+        ))
     }
 }

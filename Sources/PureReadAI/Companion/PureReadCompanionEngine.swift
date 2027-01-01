@@ -4,12 +4,38 @@ import PureReadFoundation
 /// 伴读调度：书籍类型识别、章节笔记与朗读标注、回顾/问答/人物速查的流式请求。
 public actor PureReadCompanionEngine {
     public let store: PureReadInsightStore
-    private let service: PureReadAIService
-    // 同一章的重复请求共用结果，阅读与听书相互独立。
-    private var inFlight: [String: [CheckedContinuation<PureReadChapterInsight?, Never>]] = [:]
-    private var speechInFlight: [String: [CheckedContinuation<String?, Never>]] = [:]
+    let service: PureReadAIService
+    static let notesTaskKind = "章节笔记"
+    private struct Flight<Value: Sendable> {
+        let id: UUID
+        let task: Task<Value, Never>
+        var waiters: [UUID: CheckedContinuation<Value, Never>]
+    }
+
+    private struct SpeechWaiter {
+        let continuation: CheckedContinuation<String?, Never>
+        let onPartial: (@Sendable (PureReadChapterInsight) -> Void)?
+    }
+
+    private struct SpeechFlight {
+        let id: UUID
+        let task: Task<String?, Never>
+        var waiters: [UUID: SpeechWaiter]
+        var latestPartial: PureReadChapterInsight?
+        var latestPartialSeq: Int = 0
+    }
+
+    /// 听书流式增量回调的最短节流间隔（秒）。
+    static let speechPartialMinInterval: TimeInterval = 0.5
+
+    // 同一章的重复请求共用结果，阅读与听书相互独立；仅在全部等待方取消时才中止底层任务。
+    private var inFlight: [String: Flight<PureReadChapterInsight?>] = [:]
+    private var speechInFlight: [String: SpeechFlight] = [:]
     private var failedChapters: [String: Set<Int>] = [:]
     private var genreInFlight: Set<String> = []
+    var lastNotesError: [String: String] = [:]
+    var backfills: [String: PureReadNotesBackfill] = [:]
+    var backfillTasks: [String: Task<Void, Never>] = [:]
 
     public init(service: PureReadAIService, store: PureReadInsightStore = PureReadInsightStore()) {
         self.service = service
@@ -75,16 +101,59 @@ public actor PureReadCompanionEngine {
     ) async -> PureReadChapterInsight? {
         if Task.isCancelled { return nil }
         let flightKey = "\(bookKey)#\(index)"
-        if inFlight[flightKey] != nil {
-            return await withCheckedContinuation { inFlight[flightKey]?.append($0) }
-        }
-        inFlight[flightKey] = []
-        var produced: PureReadChapterInsight?
-        defer {
-            for waiter in inFlight.removeValue(forKey: flightKey) ?? [] {
-                waiter.resume(returning: produced)
+        let waiterID = UUID()
+        let flightID = inFlight[flightKey]?.id ?? UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if Task.isCancelled {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                if var existing = inFlight[flightKey], existing.id == flightID {
+                    existing.waiters[waiterID] = continuation
+                    inFlight[flightKey] = existing
+                } else {
+                    let task = Task<PureReadChapterInsight?, Never> {
+                        let result = await self.executeProcessOne(
+                            bookKey: bookKey, source: source, index: index, onAnalysisStarted: onAnalysisStarted
+                        )
+                        self.completePreprocessFlight(key: flightKey, flightID: flightID, result: result)
+                        return result
+                    }
+                    inFlight[flightKey] = Flight(id: flightID, task: task, waiters: [waiterID: continuation])
+                }
+            }
+        } onCancel: {
+            Task {
+                await self.cancelPreprocessWaiter(key: flightKey, flightID: flightID, waiterID: waiterID)
             }
         }
+    }
+
+    private func cancelPreprocessWaiter(key: String, flightID: UUID, waiterID: UUID) {
+        guard var flight = inFlight[key], flight.id == flightID else { return }
+        guard let continuation = flight.waiters.removeValue(forKey: waiterID) else { return }
+        continuation.resume(returning: nil)
+        if flight.waiters.isEmpty {
+            inFlight.removeValue(forKey: key)
+            flight.task.cancel()
+        } else {
+            inFlight[key] = flight
+        }
+    }
+
+    private func completePreprocessFlight(key: String, flightID: UUID, result: PureReadChapterInsight?) {
+        guard let flight = inFlight[key], flight.id == flightID else { return }
+        inFlight.removeValue(forKey: key)
+        for continuation in flight.waiters.values {
+            continuation.resume(returning: result)
+        }
+    }
+
+    private func executeProcessOne(
+        bookKey: String, source: PureReadChapterSource, index: Int,
+        onAnalysisStarted: (@MainActor @Sendable () -> Void)?
+    ) async -> PureReadChapterInsight? {
         let loadedText = await source.loadText(index)
         guard !Task.isCancelled else { return nil }
         guard let text = loadedText, !text.isEmpty else {
@@ -105,19 +174,26 @@ public actor PureReadCompanionEngine {
         guard !Task.isCancelled else { return nil }
         await onAnalysisStarted?()
         guard !Task.isCancelled else { return nil }
-        guard let response = try? await service.sendRawMessages(
-            system: prompt.system, user: prompt.user, taskKind: "章节笔记",
-            feature: .recap, isBackground: true, temperature: 0.1, bookUrl: bookKey,
-            bookTitle: source.bookTitle, useNotesModel: true
-        ), let insight = PureReadChapterPreprocessor.parse(
-            response: response, chapterIndex: index, chapterTitle: source.title(index), sourceText: text
-        ) else {
-            if !Task.isCancelled { failedChapters[bookKey, default: []].insert(index) }
+        let insight: PureReadChapterInsight
+        do {
+            let response = try await service.sendRawMessages(
+                system: prompt.system, user: prompt.user, taskKind: Self.notesTaskKind,
+                feature: .recap, isBackground: true, temperature: 0.1, bookUrl: bookKey,
+                bookTitle: source.bookTitle, useNotesModel: true
+            )
+            guard let parsed = PureReadChapterPreprocessor.parse(
+                response: response, chapterIndex: index, chapterTitle: source.title(index), sourceText: text
+            ) else { throw PureReadAIError.invalidResponse }
+            insight = parsed
+        } catch {
+            if !Task.isCancelled {
+                failedChapters[bookKey, default: []].insert(index)
+                lastNotesError[bookKey] = Self.shortSpeechError(error)
+            }
             return nil
         }
         guard !Task.isCancelled else { return nil }
         await store.save(insight, bookKey: bookKey)
-        produced = insight
         failedChapters[bookKey]?.remove(index)
         return insight
     }
@@ -158,21 +234,103 @@ public actor PureReadCompanionEngine {
         source: PureReadChapterSource,
         chapter: Int,
         preferredText: String? = nil,
-        level: PureReadSpeechLevel = .clean,
-        aggressiveness: PureReadSpeechAggressiveness = .balanced,
-        forceRefresh: Bool = false
+        mode: PureReadSpeechMode = .full,
+        forceRefresh: Bool = false,
+        onPartial: (@Sendable (PureReadChapterInsight) -> Void)? = nil
     ) async -> String? {
-        let key = "speech:\(bookKey)#\(chapter)#\(level == .brief)#\(aggressiveness.rawValue)#\(forceRefresh)"
-        if speechInFlight[key] != nil {
-            return await withCheckedContinuation { speechInFlight[key]?.append($0) }
-        }
-        speechInFlight[key] = []
-        var failureMessage: String? = nil
-        defer {
-            for waiter in speechInFlight.removeValue(forKey: key) ?? [] {
-                waiter.resume(returning: failureMessage)
+        if Task.isCancelled { return nil }
+        let key = "speech:\(bookKey)#\(chapter)#\(mode.rawValue)#\(forceRefresh)"
+        let waiterID = UUID()
+        let flightID = speechInFlight[key]?.id ?? UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if Task.isCancelled {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                if var existing = speechInFlight[key], existing.id == flightID {
+                    existing.waiters[waiterID] = SpeechWaiter(continuation: continuation, onPartial: onPartial)
+                    speechInFlight[key] = existing
+                    if let latest = existing.latestPartial, let onPartial {
+                        onPartial(latest)
+                    }
+                } else {
+                    let task = Task<String?, Never> {
+                        let result = await self.executePrepareSpeech(
+                            flightKey: key,
+                            flightID: flightID,
+                            bookKey: bookKey,
+                            source: source,
+                            chapter: chapter,
+                            preferredText: preferredText,
+                            mode: mode,
+                            forceRefresh: forceRefresh
+                        )
+                        self.completeSpeechFlight(key: key, flightID: flightID, result: result)
+                        return result
+                    }
+                    speechInFlight[key] = SpeechFlight(
+                        id: flightID,
+                        task: task,
+                        waiters: [waiterID: SpeechWaiter(continuation: continuation, onPartial: onPartial)],
+                        latestPartial: nil
+                    )
+                }
+            }
+        } onCancel: {
+            Task {
+                await self.cancelSpeechWaiter(key: key, flightID: flightID, waiterID: waiterID)
             }
         }
+    }
+
+    private func publishSpeechPartial(
+        key: String,
+        flightID: UUID,
+        seq: Int,
+        partial: PureReadChapterInsight
+    ) {
+        guard var flight = speechInFlight[key],
+              flight.id == flightID,
+              seq > flight.latestPartialSeq else { return }
+        flight.latestPartial = partial
+        flight.latestPartialSeq = seq
+        speechInFlight[key] = flight
+        for waiter in flight.waiters.values {
+            waiter.onPartial?(partial)
+        }
+    }
+
+    private func cancelSpeechWaiter(key: String, flightID: UUID, waiterID: UUID) {
+        guard var flight = speechInFlight[key], flight.id == flightID else { return }
+        guard let waiter = flight.waiters.removeValue(forKey: waiterID) else { return }
+        waiter.continuation.resume(returning: nil)
+        if flight.waiters.isEmpty {
+            speechInFlight.removeValue(forKey: key)
+            flight.task.cancel()
+        } else {
+            speechInFlight[key] = flight
+        }
+    }
+
+    private func completeSpeechFlight(key: String, flightID: UUID, result: String?) {
+        guard let flight = speechInFlight[key], flight.id == flightID else { return }
+        speechInFlight.removeValue(forKey: key)
+        for waiter in flight.waiters.values {
+            waiter.continuation.resume(returning: result)
+        }
+    }
+
+    private func executePrepareSpeech(
+        flightKey: String,
+        flightID: UUID,
+        bookKey: String,
+        source: PureReadChapterSource,
+        chapter: Int,
+        preferredText: String?,
+        mode: PureReadSpeechMode,
+        forceRefresh: Bool
+    ) async -> String? {
         let resolvedText: String?
         if let preferredText, !preferredText.isEmpty {
             resolvedText = preferredText
@@ -186,11 +344,11 @@ public actor PureReadCompanionEngine {
         // 换源或正文更新后重新标注；仅显示替换、去插图导致的差异不重复请求。
         if !forceRefresh,
            let cached = await store.speechInsight(bookKey: bookKey, chapterIndex: chapter),
-           cached.hasSpeechPlans(for: level, aggressiveness: aggressiveness), cached.matchesSpeechSource(text) {
+           cached.hasSpeechPlans(for: mode), cached.matchesSpeechSource(text) {
             PureReadDiagnostics.shared.record(
                 .info,
                 category: "AI-Speech",
-                message: "第\(chapter + 1)章命中精听缓存（档位=\(level.rawValue)，力度=\(aggressiveness.rawValue)，cuts=\(cached.speechCuts?.count ?? 0)，briefs=\(cached.speechBriefs?.count ?? -1)）"
+                message: "第\(chapter + 1)章命中精听缓存（档位=\(mode.rawValue)，cuts=\(cached.speechCuts?.count ?? 0)，briefs=\(cached.speechBriefs?.count ?? -1)）"
             )
             return nil
         }
@@ -199,23 +357,135 @@ public actor PureReadCompanionEngine {
         PureReadDiagnostics.shared.record(
             .info,
             category: "AI-Speech",
-            message: "第\(chapter + 1)章开始请求精听标注（model=\(cfg.resolvedNotesModel)，level=\(level.rawValue)，aggr=\(aggressiveness.rawValue)，段落=\(paraCount)，字数=\(text.count)，强制=\(forceRefresh)）"
+            message: "第\(chapter + 1)章开始请求精听标注（model=\(cfg.resolvedNotesModel)，mode=\(mode.rawValue)，段落=\(paraCount)，字数=\(text.count)，强制=\(forceRefresh)）"
         )
+        let chapterTitle = source.title(chapter)
         let words = await store.pronunciations(bookKey: bookKey, before: chapter, in: text)
         let prompt = PureReadChapterPreprocessor.speechPrompt(
-            chapterTitle: source.title(chapter),
+            chapterTitle: chapterTitle,
             chapterText: text,
             pronunciations: words,
-            level: level,
-            aggressiveness: aggressiveness
+            mode: mode
         )
+
+        struct PartialCounts: Sendable {
+            var cuts = 0
+            var briefs = 0
+            var polyphones = 0
+        }
+        struct PartialState: Sendable {
+            var buffer = ""
+            var lastCounts = PartialCounts()
+            var lastEmitTime: CFAbsoluteTime = 0
+            var seq = 0
+            var pendingFlushTask: Task<Void, Never>?
+            var finished = false
+        }
+        let partialState = LockedBox(PartialState())
+        let minInterval = Self.speechPartialMinInterval
+        let tryEmitPartial: @Sendable (CFAbsoluteTime) -> (seq: Int, insight: PureReadChapterInsight)? = { now in
+            let snapshot: (text: String, prev: PartialCounts)? = partialState.withLock { st in
+                guard !st.finished else { return nil }
+                return (st.buffer, st.lastCounts)
+            }
+            guard let snapshot,
+                  let parsed = PureReadChapterPreprocessor.parsePartialSpeech(
+                      response: snapshot.text,
+                      chapterIndex: chapter,
+                      chapterTitle: chapterTitle,
+                      sourceText: text,
+                      mode: mode
+                  ) else { return nil }
+            let nextCounts = PartialCounts(
+                cuts: parsed.speechCuts?.count ?? 0,
+                briefs: parsed.speechBriefs?.count ?? 0,
+                polyphones: parsed.polyphones.count
+            )
+            guard nextCounts.cuts > snapshot.prev.cuts
+                    || nextCounts.briefs > snapshot.prev.briefs
+                    || nextCounts.polyphones > snapshot.prev.polyphones else {
+                return nil
+            }
+            return partialState.withLock { st in
+                guard !st.finished else { return nil }
+                guard nextCounts.cuts > st.lastCounts.cuts
+                        || nextCounts.briefs > st.lastCounts.briefs
+                        || nextCounts.polyphones > st.lastCounts.polyphones else {
+                    return nil
+                }
+                st.lastCounts = nextCounts
+                st.lastEmitTime = now
+                st.seq += 1
+                return (st.seq, parsed)
+            }
+        }
+        defer {
+            partialState.withLock { st in
+                st.finished = true
+                st.pendingFlushTask?.cancel()
+                st.pendingFlushTask = nil
+            }
+        }
+
         let response: String
         do {
-            response = try await service.sendRawMessages(
+            response = try await service.streamRawMessages(
                 system: prompt.system, user: prompt.user, taskKind: "听书优化",
                 feature: .dialogue, isBackground: true, temperature: 0, bookUrl: bookKey,
-                bookTitle: source.bookTitle, reasoningEffortOverride: "", useNotesModel: true
-            )
+                bookTitle: source.bookTitle, reasoningEffortOverride: Self.speechEffort(forModel: cfg.resolvedNotesModel), useNotesModel: true
+            ) { delta in
+                let now = CFAbsoluteTimeGetCurrent()
+                let decision: (emitNow: Bool, trailingDelay: TimeInterval?) = partialState.withLock { st in
+                    guard !st.finished else { return (false, nil) }
+                    st.buffer += delta
+                    guard delta.contains("}") else { return (false, nil) }
+                    let elapsed = st.lastEmitTime == 0 ? minInterval : (now - st.lastEmitTime)
+                    if elapsed >= minInterval {
+                        st.pendingFlushTask?.cancel()
+                        st.pendingFlushTask = nil
+                        return (true, nil)
+                    }
+                    if st.pendingFlushTask == nil {
+                        return (false, max(0.01, minInterval - elapsed))
+                    }
+                    return (false, nil)
+                }
+                if decision.emitNow {
+                    if let emitted = tryEmitPartial(now) {
+                        Task {
+                            await self.publishSpeechPartial(
+                                key: flightKey,
+                                flightID: flightID,
+                                seq: emitted.seq,
+                                partial: emitted.insight
+                            )
+                        }
+                    }
+                } else if let delay = decision.trailingDelay {
+                    let flushTask = Task {
+                        try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                        guard !Task.isCancelled else { return }
+                        partialState.withLock { $0.pendingFlushTask = nil }
+                        let fireNow = CFAbsoluteTimeGetCurrent()
+                        if let emitted = tryEmitPartial(fireNow) {
+                            await self.publishSpeechPartial(
+                                key: flightKey,
+                                flightID: flightID,
+                                seq: emitted.seq,
+                                partial: emitted.insight
+                            )
+                        }
+                    }
+                    partialState.withLock { st in
+                        if st.finished {
+                            flushTask.cancel()
+                        } else {
+                            st.pendingFlushTask?.cancel()
+                            st.pendingFlushTask = flushTask
+                        }
+                    }
+                }
+            }
         } catch {
             if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
                 PureReadDiagnostics.shared.record(.info, category: "AI-Speech", message: "第\(chapter + 1)章精听请求被取消")
@@ -223,31 +493,38 @@ public actor PureReadCompanionEngine {
             }
             let message = Self.shortSpeechError(error)
             PureReadDiagnostics.shared.record(.warning, category: "AI-Speech", message: "第\(chapter + 1)章听书标注失败：\(message)")
-            failureMessage = message
             return message
         }
         guard !Task.isCancelled else { return nil }
         let speech = PureReadChapterPreprocessor.parse(
             response: response,
             chapterIndex: chapter,
-            chapterTitle: source.title(chapter),
+            chapterTitle: chapterTitle,
             sourceText: text,
             speechOnly: true,
-            aggressiveness: aggressiveness
+            mode: mode
         )
         let parseSummary = PureReadChapterPreprocessor.speechParseSummary(
-            response: response, sourceText: text, parsed: speech, aggressiveness: aggressiveness
+            response: response, sourceText: text, parsed: speech, mode: mode
         )
         PureReadDiagnostics.shared.record(.info, category: "AI-Speech", message: "第\(chapter + 1)章精听解析结果：\(parseSummary)")
         guard var parsedSpeech = speech else {
             let message = "模型返回格式无法解析"
             PureReadDiagnostics.shared.record(.warning, category: "AI-Speech", message: "第\(chapter + 1)章听书标注 JSON 解析失败（respLen=\(response.count)）")
-            failureMessage = message
             return message
         }
-        if level == .brief, parsedSpeech.speechBriefs == nil { parsedSpeech.speechBriefs = [:] }
+        if mode != .full, parsedSpeech.speechBriefs == nil { parsedSpeech.speechBriefs = [:] }
         await store.save(parsedSpeech, bookKey: bookKey)
         return nil
+    }
+
+    /// 标注任务不需要深入推理。仅对 GPT-5 及之后、o 系列推理模型降低强度，其他接口不发送该参数。
+    static func speechEffort(forModel model: String) -> String {
+        let name = model.lowercased().split(separator: "/").last.map(String.init) ?? ""
+        if name.hasPrefix("gpt-"), let major = Int(name.dropFirst(4).prefix(while: \.isNumber)) {
+            return major >= 5 ? "low" : ""
+        }
+        return ["o1", "o3", "o4"].contains(where: name.hasPrefix) ? "low" : ""
     }
 
     private static func shortSpeechError(_ error: Error) -> String {
@@ -282,7 +559,7 @@ public actor PureReadCompanionEngine {
         )
         return try await service.streamCustomMessages(
             system: prompt.system, user: prompt.user, taskKind: "续读回顾·\(tier.displayName)",
-            feature: .recap, temperature: 0.3, bookUrl: bookKey, bookTitle: source.bookTitle,
+            feature: .recap, temperature: nil, bookUrl: bookKey, bookTitle: source.bookTitle,
             initialEvidence: recent
         )
     }
@@ -334,7 +611,7 @@ public actor PureReadCompanionEngine {
             system: prompt.system + noteRule + webRule, user: prompt.user + extra + material,
             taskKind: selection == nil ? "问书" : "选段解释",
             feature: selection == nil ? .askBook : .selectionExplain,
-            temperature: 0.3, bookUrl: bookKey, bookTitle: source.bookTitle,
+            temperature: nil, bookUrl: bookKey, bookTitle: source.bookTitle,
             companionTools: tools,
             initialEvidence: recentEvidence + requested + excerpts,
             webModel: webModel,

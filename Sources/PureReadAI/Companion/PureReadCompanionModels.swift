@@ -171,27 +171,22 @@ public struct PureReadChapterInsight: Codable, Hashable, Sendable {
     public var openThreads: [String]
     /// 需从正文中去除的噪声段落（广告、求票、防盗提示等）的开头文字。
     public var noiseParagraphs: [String]
-    /// 原文段落下标 → 从哪一档开始略过。旧标注没有此字段。
-    public var speechCuts: [Int: PureReadSpeechLevel]?
+    /// 可略过的原文段落下标及类别。旧标注没有此字段。
+    public var speechCuts: [Int: PureReadSpeechCut]?
     /// 速读/速听专用，按原文起始段号保存简述。nil 表示尚未请求，空字典表示没有适合简述的段落。
     public var speechBriefs: [Int: String]?
     /// 多段合并简述的跨度：起始段号 → 覆盖的连续段落数（>= 2；缺失或 1 表示单段简述）。
     public var speechBriefSpans: [Int: Int]?
-    /// 本次朗读/精读标注使用的精简力度。旧数据为空时按均衡处理。
-    public var speechAggressiveness: PureReadSpeechAggressiveness?
+    /// 本次标注所用的档位。旧版标注为空，精简和速览会重新分析。
+    public var speechMode: PureReadSpeechMode?
 
     public func briefSpan(at paragraphIndex: Int) -> Int {
         max(1, speechBriefSpans?[paragraphIndex] ?? 1)
     }
 
-    public func hasSpeechPlans(
-        for level: PureReadSpeechLevel,
-        aggressiveness: PureReadSpeechAggressiveness = .balanced
-    ) -> Bool {
-        speechSourceFingerprint != nil
-            && speechCuts != nil
-            && (speechAggressiveness ?? .balanced) == aggressiveness
-            && (level != .brief || speechBriefs != nil)
+    /// 全文档只用到噪声与读音，任何档位的标注都可复用。
+    public func hasSpeechPlans(for mode: PureReadSpeechMode) -> Bool {
+        speechSourceFingerprint != nil && speechCuts != nil && (mode == .full || speechMode == mode)
     }
     public var typoFixes: [PureReadTypoFix]
     public var dialogues: [PureReadDialogueSpeaker]

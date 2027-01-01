@@ -144,13 +144,20 @@ public enum PureReadCharacterLookup {
         return cands.max { score($0) < score($1) }
     }
 
-    /// 当前章未读完时，只采用已在原文出现的名字，整章行动笔记留到读完后。
+    /// 当前章未读完时，只采用已在原文出现的名字，整章行动笔记留到读完后；
+    /// 同时绝不借当前章合并尚未揭晓的新别名或跨人物身份，仅沿用此前已读章节已确立的身份关联。
     public static func visibleInsights(
         _ insights: [PureReadChapterInsight],
         anchor: PureReadReadingAnchor,
         currentText: String
     ) -> [PureReadChapterInsight] {
         let read = PureReadAnchoredContext.readPrefix(currentText, offset: anchor.charOffset)
+        let needsCurrentClip = insights.contains {
+            $0.chapterIndex == anchor.chapterIndex && (currentText.isEmpty || anchor.charOffset < currentText.count)
+        }
+        let priorIndex: PureReadCharacterIndex? = needsCurrentClip
+            ? PureReadCharacterIndex(insights: insights.filter { $0.chapterIndex < anchor.chapterIndex })
+            : nil
         return insights.compactMap { insight in
             guard insight.chapterIndex <= anchor.chapterIndex else { return nil }
             guard insight.chapterIndex == anchor.chapterIndex,
@@ -160,12 +167,38 @@ public enum PureReadCharacterLookup {
             visible.events = []
             visible.terms = []
             visible.openThreads = []
-            visible.characters = insight.characters.compactMap { character in
+            var groupedPriorOrder: [String] = []
+            var groupedPriorAliases: [String: [String]] = [:]
+            var standaloneNames: [String] = []
+            var standaloneSeen: Set<String> = []
+            for character in insight.characters {
                 let seen = character.allNames.filter { read.contains($0) }
-                guard let first = seen.first else { return nil }
-                let name = seen.contains(character.name) ? character.name : first
-                return PureReadChapterCharacter(name: name, names: seen.filter { $0 != name })
+                guard !seen.isEmpty else { continue }
+                for name in seen {
+                    let matches = priorIndex?.identities(matching: name) ?? []
+                    if matches.count == 1, let identity = matches.first {
+                        if groupedPriorAliases[identity.name] == nil {
+                            groupedPriorOrder.append(identity.name)
+                            groupedPriorAliases[identity.name] = []
+                        }
+                        if name != identity.name,
+                           !(groupedPriorAliases[identity.name]?.contains(name) ?? false) {
+                            groupedPriorAliases[identity.name]?.append(name)
+                        }
+                    } else if matches.isEmpty {
+                        if standaloneSeen.insert(name).inserted {
+                            standaloneNames.append(name)
+                        }
+                    }
+                    // matches.count > 1 表示该称呼在先前章节中由多个独立人物共用；
+                    // 不将其提升为当前章主名，避免在 PureReadCharacterIndex 中误合并无关人物。
+                }
             }
+            var clippedCharacters: [PureReadChapterCharacter] = groupedPriorOrder.map { priorName in
+                PureReadChapterCharacter(name: priorName, names: groupedPriorAliases[priorName] ?? [])
+            }
+            clippedCharacters.append(contentsOf: standaloneNames.map { PureReadChapterCharacter(name: $0) })
+            visible.characters = clippedCharacters
             return visible
         }
     }

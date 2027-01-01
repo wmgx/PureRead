@@ -237,6 +237,9 @@ public enum PureReadAskPlanner {
             }
             parts.append("【读者选中的文字】\n\(selection)")
         }
+        if selection == nil || usesTools {
+            system += "\n" + PureReadCompanionRules.followUpRule
+        }
         parts.append("【读者的问题】\n\(question)")
         return (system, parts.joined(separator: "\n\n"))
     }

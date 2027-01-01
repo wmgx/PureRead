@@ -17,6 +17,7 @@ public struct PureReadBackupManifest: Codable, Hashable, Sendable {
     public let sourceCount: Int
     public let subscriptionCount: Int
     public let highlightCount: Int
+    public let bookmarkCount: Int
 
     public init(
         app: String = "PureRead",
@@ -25,7 +26,8 @@ public struct PureReadBackupManifest: Codable, Hashable, Sendable {
         bookCount: Int,
         sourceCount: Int,
         subscriptionCount: Int = 0,
-        highlightCount: Int
+        highlightCount: Int,
+        bookmarkCount: Int = 0
     ) {
         self.app = app
         self.schemaVersion = schemaVersion
@@ -34,10 +36,11 @@ public struct PureReadBackupManifest: Codable, Hashable, Sendable {
         self.sourceCount = sourceCount
         self.subscriptionCount = subscriptionCount
         self.highlightCount = highlightCount
+        self.bookmarkCount = bookmarkCount
     }
 
     private enum CodingKeys: String, CodingKey {
-        case app, schemaVersion, exportedAt, bookCount, sourceCount, subscriptionCount, highlightCount
+        case app, schemaVersion, exportedAt, bookCount, sourceCount, subscriptionCount, highlightCount, bookmarkCount
     }
 
     public init(from decoder: Decoder) throws {
@@ -49,6 +52,7 @@ public struct PureReadBackupManifest: Codable, Hashable, Sendable {
         sourceCount = (try? c.decode(Int.self, forKey: .sourceCount)) ?? 0
         subscriptionCount = (try? c.decodeIfPresent(Int.self, forKey: .subscriptionCount)) ?? 0
         highlightCount = (try? c.decode(Int.self, forKey: .highlightCount)) ?? 0
+        bookmarkCount = (try? c.decodeIfPresent(Int.self, forKey: .bookmarkCount)) ?? 0
     }
 }
 
@@ -105,7 +109,7 @@ public struct PureReadRestoredSettings: Codable, Hashable, Sendable {
     }
 }
 
-/// 纯阅完整备份快照（书架、书源、书源订阅与本地状态、净化规则、TTS 配置、划线书签、按日阅读统计与偏好设置）。
+/// 纯阅完整备份快照（书架、书源、书源订阅与本地状态、净化规则、TTS 配置、划线、书签、分组、纠音规则、按日阅读统计与偏好设置）。
 public struct PureReadBackupPayload: Codable, Sendable {
     public let manifest: PureReadBackupManifest
     public let books: [PureReadBook]
@@ -116,16 +120,33 @@ public struct PureReadBackupPayload: Codable, Sendable {
     public let replaceRules: [PureReadReplaceRule]
     public let ttsEngines: [PureReadTTSEngineConfig]
     public let highlights: [ReadingHighlight]
+    public let bookmarks: [PureReadBookmark]
     public let readingSessions: [PureReadReadingSession]
     public let restoredSettings: PureReadRestoredSettings?
+    public let bookGroupsJSON: String?
+    public let pronunciationRulesJSON: String?
 
-    /// 仅用于导入阶段将备份包内 TTS 访问密钥直接写入本机 Keychain；导出时永不序列化。
+    /// 是否在导出 ZIP 时保留书源敏感头、TTS 鉴权头与 `tts_secrets.json`（默认 `false` 自动脱敏）。
+    public let includeSecrets: Bool
+
+    /// TTS 访问密钥（导出时仅当 `includeSecrets == true` 写入 `tts_secrets.json`；导入时写入本机 Keychain）。
     public var ttsSecrets: [Int64: String]
+
+    /// 本地书籍目录结构（`local_book_chapters.json`）与实体资源文件（`local_books/<bookToken>/<file>`），解决换机恢复后本地书沦为空壳的缺陷。
+    public var localBookChapters: [PureReadChapter]
+    public var localBookFiles: [String: Data]
+
+    /// AI 伴读笔记、书籍类型与对话历史（`ai_insights/<relPath>`）。
+    public var aiInsightFiles: [String: Data]
+
+    /// 书源登录凭证与动态鉴权头快照（仅在 `includeSecrets == true` 时写入 `source_auth.json`）。
+    public var sourceAuthData: Data?
 
     private enum CodingKeys: String, CodingKey {
         case manifest, books, sources
         case sourceSubscriptions, sourceSubscriptionMemberships, sourceLocalStates
-        case replaceRules, ttsEngines, highlights, readingSessions, restoredSettings
+        case replaceRules, ttsEngines, highlights, bookmarks, readingSessions
+        case restoredSettings, bookGroupsJSON, pronunciationRulesJSON
     }
 
     public init(
@@ -137,9 +158,17 @@ public struct PureReadBackupPayload: Codable, Sendable {
         replaceRules: [PureReadReplaceRule],
         ttsEngines: [PureReadTTSEngineConfig],
         highlights: [ReadingHighlight],
+        bookmarks: [PureReadBookmark] = [],
         readingSessions: [PureReadReadingSession],
         restoredSettings: PureReadRestoredSettings? = nil,
+        bookGroupsJSON: String? = nil,
+        pronunciationRulesJSON: String? = nil,
         ttsSecrets: [Int64: String] = [:],
+        localBookChapters: [PureReadChapter] = [],
+        localBookFiles: [String: Data] = [:],
+        aiInsightFiles: [String: Data] = [:],
+        sourceAuthData: Data? = nil,
+        includeSecrets: Bool = false,
         schemaVersion: Int = PureReadBackupManifest.currentSchemaVersion,
         exportedAt: Date = Date()
     ) {
@@ -149,7 +178,8 @@ public struct PureReadBackupPayload: Codable, Sendable {
             bookCount: books.count,
             sourceCount: sources.count,
             subscriptionCount: sourceSubscriptions.count,
-            highlightCount: highlights.count
+            highlightCount: highlights.count,
+            bookmarkCount: bookmarks.count
         )
         self.books = books
         self.sources = sources
@@ -159,9 +189,17 @@ public struct PureReadBackupPayload: Codable, Sendable {
         self.replaceRules = replaceRules
         self.ttsEngines = ttsEngines
         self.highlights = highlights
+        self.bookmarks = bookmarks
         self.readingSessions = readingSessions
         self.restoredSettings = restoredSettings
+        self.bookGroupsJSON = bookGroupsJSON
+        self.pronunciationRulesJSON = pronunciationRulesJSON
         self.ttsSecrets = ttsSecrets
+        self.localBookChapters = localBookChapters
+        self.localBookFiles = localBookFiles
+        self.aiInsightFiles = aiInsightFiles
+        self.sourceAuthData = sourceAuthData
+        self.includeSecrets = includeSecrets
     }
 
     public init(from decoder: Decoder) throws {
@@ -175,9 +213,17 @@ public struct PureReadBackupPayload: Codable, Sendable {
         replaceRules = try c.decode([PureReadReplaceRule].self, forKey: .replaceRules)
         ttsEngines = try c.decode([PureReadTTSEngineConfig].self, forKey: .ttsEngines)
         highlights = try c.decode([ReadingHighlight].self, forKey: .highlights)
+        bookmarks = (try? c.decodeIfPresent([PureReadBookmark].self, forKey: .bookmarks)) ?? []
         readingSessions = try c.decode([PureReadReadingSession].self, forKey: .readingSessions)
         restoredSettings = try? c.decodeIfPresent(PureReadRestoredSettings.self, forKey: .restoredSettings)
+        bookGroupsJSON = try? c.decodeIfPresent(String.self, forKey: .bookGroupsJSON)
+        pronunciationRulesJSON = try? c.decodeIfPresent(String.self, forKey: .pronunciationRulesJSON)
         ttsSecrets = [:]
+        localBookChapters = []
+        localBookFiles = [:]
+        aiInsightFiles = [:]
+        sourceAuthData = nil
+        includeSecrets = false
     }
 }
 
@@ -225,33 +271,84 @@ public enum PureReadBackupArchiver {
         }
     }
 
-    public static func exportZIP(payload: PureReadBackupPayload) throws -> Data {
+    private struct NativeBackupSettingsEnvelope: Codable {
+        var schema: String
+        var restoredSettings: PureReadRestoredSettings?
+        var bookGroupsJSON: String?
+        var pronunciationRulesJSON: String?
+
+        static let currentSchema = "pureread-settings-v1"
+    }
+
+    public static func exportZIP(
+        payload: PureReadBackupPayload,
+        includeSecrets: Bool? = nil
+    ) throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
 
-        let sanitizedTTS = sanitizeTTSEngines(payload.ttsEngines)
-        let sanitizedSources = sanitizeBookSources(payload.sources)
-        var files: [(String, Data)] = [
-            ("manifest.json", try encoder.encode(payload.manifest)),
-            ("books.json", try encoder.encode(payload.books)),
-            ("sources.json", try encoder.encode(sanitizedSources)),
-            ("replace_rules.json", try encoder.encode(payload.replaceRules)),
-            ("tts_engines.json", try encoder.encode(sanitizedTTS)),
-            ("highlights.json", try encoder.encode(payload.highlights)),
-            ("reading_sessions.json", try encoder.encode(payload.readingSessions))
+        let shouldIncludeSecrets = includeSecrets ?? payload.includeSecrets
+        let exportedTTS = shouldIncludeSecrets ? payload.ttsEngines : sanitizeTTSEngines(payload.ttsEngines)
+        let exportedSources = shouldIncludeSecrets ? payload.sources : sanitizeBookSources(payload.sources)
+        var files: [(path: String, data: Data, compress: Bool)] = [
+            ("manifest.json", try encoder.encode(payload.manifest), true),
+            ("books.json", try encoder.encode(payload.books), true),
+            ("sources.json", try encoder.encode(exportedSources), true),
+            ("replace_rules.json", try encoder.encode(payload.replaceRules), true),
+            ("tts_engines.json", try encoder.encode(exportedTTS), true),
+            ("highlights.json", try encoder.encode(payload.highlights), true),
+            ("bookmarks.json", try encoder.encode(payload.bookmarks), true),
+            ("reading_sessions.json", try encoder.encode(payload.readingSessions), true)
         ]
         if !payload.sourceSubscriptions.isEmpty {
-            files.append(("source_subscriptions.json", try encoder.encode(payload.sourceSubscriptions)))
+            files.append(("source_subscriptions.json", try encoder.encode(payload.sourceSubscriptions), true))
         }
         if !payload.sourceSubscriptionMemberships.isEmpty {
-            files.append(("source_subscription_memberships.json", try encoder.encode(payload.sourceSubscriptionMemberships)))
+            files.append(("source_subscription_memberships.json", try encoder.encode(payload.sourceSubscriptionMemberships), true))
         }
         if !payload.sourceLocalStates.isEmpty {
-            let sanitizedStates = sanitizeSourceLocalStates(payload.sourceLocalStates)
-            files.append(("source_local_states.json", try encoder.encode(sanitizedStates)))
+            let exportedStates = shouldIncludeSecrets
+                ? payload.sourceLocalStates
+                : sanitizeSourceLocalStates(payload.sourceLocalStates)
+            files.append(("source_local_states.json", try encoder.encode(exportedStates), true))
         }
-        return try PureReadZipArchive.createArchive(files: files, compress: true)
+        if payload.restoredSettings != nil || payload.bookGroupsJSON != nil || payload.pronunciationRulesJSON != nil {
+            let envelope = NativeBackupSettingsEnvelope(
+                schema: NativeBackupSettingsEnvelope.currentSchema,
+                restoredSettings: payload.restoredSettings,
+                bookGroupsJSON: payload.bookGroupsJSON,
+                pronunciationRulesJSON: payload.pronunciationRulesJSON
+            )
+            files.append(("settings.json", try encoder.encode(envelope), true))
+        }
+        if !payload.localBookChapters.isEmpty {
+            files.append(("local_book_chapters.json", try encoder.encode(payload.localBookChapters), true))
+        }
+        let precompressedExts: Set<String> = ["epub", "pdf", "zip", "cbz", "docx", "jpg", "jpeg", "png", "webp", "gif", "heic"]
+        for relPath in payload.localBookFiles.keys.sorted() {
+            guard let data = payload.localBookFiles[relPath] else { continue }
+            let cleanRel = relPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            guard !cleanRel.isEmpty, !cleanRel.contains("..") else { continue }
+            let ext = (cleanRel as NSString).pathExtension.lowercased()
+            files.append(("local_books/\(cleanRel)", data, !precompressedExts.contains(ext)))
+        }
+        for relPath in payload.aiInsightFiles.keys.sorted() {
+            guard let data = payload.aiInsightFiles[relPath] else { continue }
+            let cleanRel = relPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            guard !cleanRel.isEmpty, !cleanRel.contains("..") else { continue }
+            files.append(("ai_insights/\(cleanRel)", data, true))
+        }
+        if shouldIncludeSecrets {
+            if !payload.ttsSecrets.isEmpty {
+                let stringKeyed = Dictionary(uniqueKeysWithValues: payload.ttsSecrets.map { (String($0.key), $0.value) })
+                files.append(("tts_secrets.json", try encoder.encode(stringKeyed), true))
+            }
+            if let authData = payload.sourceAuthData, !authData.isEmpty {
+                files.append(("source_auth.json", authData, true))
+            }
+        }
+        return try PureReadZipArchive.createArchive(files: files)
     }
 
     public enum BackupImportError: Error, LocalizedError, Sendable {
@@ -274,8 +371,11 @@ public enum PureReadBackupArchiver {
         "source_local_states.json",
         "replace_rules.json",
         "tts_engines.json",
+        "tts_secrets.json",
         "highlights.json",
+        "bookmarks.json",
         "reading_sessions.json",
+        "settings.json",
         "ai_user_knowledge.jsonl",
         "bookshelf.json",
         "bookSource.json",
@@ -301,8 +401,19 @@ public enum PureReadBackupArchiver {
             throw BackupImportError.unrecognizedArchive
         }
 
-        // 0. 扩展阅读偏好设置（含默认 TTS ID、排版参数与 AI 服务地址）
-        let restoredSettings = decodeRestoredSettings(from: archive)
+        // 0. 扩展阅读偏好设置、书架自定义分组与纠音规则（兼容原生 settings.json 与通用第三方 settings.json）
+        var restoredSettings: PureReadRestoredSettings?
+        var bookGroupsJSON: String?
+        var pronunciationRulesJSON: String?
+        if let raw = try? archive.data(forPath: "settings.json"),
+           let envelope = try? decoder.decode(NativeBackupSettingsEnvelope.self, from: raw),
+           envelope.schema == NativeBackupSettingsEnvelope.currentSchema {
+            restoredSettings = envelope.restoredSettings
+            bookGroupsJSON = envelope.bookGroupsJSON
+            pronunciationRulesJSON = envelope.pronunciationRulesJSON
+        } else {
+            restoredSettings = decodeRestoredSettings(from: archive)
+        }
 
         // 1. 书籍（优先原生 books.json，兼容通用 bookshelf.json）
         var books: [PureReadBook] = []
@@ -351,7 +462,7 @@ public enum PureReadBackupArchiver {
             rules = decodeGenericReplaceRules(from: raw)
         }
 
-        // 4. 在线 TTS 配置（支持脚本地址还原、login.json 音色与密钥提取、默认引擎同步）
+        // 4. 在线 TTS 配置（支持脚本地址还原、login.json / tts_secrets.json 音色与密钥提取、默认引擎同步）
         let loginInfoByTTSID = decodeTTSLoginInfo(from: archive)
         var ttsSecrets: [Int64: String] = [:]
         var ttsEngines: [PureReadTTSEngineConfig] = []
@@ -367,17 +478,30 @@ public enum PureReadBackupArchiver {
             ttsEngines = sanitizeTTSEngines(parsed.engines)
             ttsSecrets = parsed.secrets
         }
+        if let rawSecrets = try? archive.data(forPath: "tts_secrets.json"),
+           let decodedMap = try? decoder.decode([String: String].self, from: rawSecrets) {
+            for (k, v) in decodedMap {
+                if let id = Int64(k), !v.isEmpty {
+                    ttsSecrets[id] = v
+                }
+            }
+        }
 
-        // 5. 划线、笔记与书签（原生 highlights.json + 通用 bookmark.json 合并去重）
+        // 5. 划线、笔记与书签（原生 highlights.json + 原生 bookmarks.json + 通用 bookmark.json 合并去重）
         var highlights: [ReadingHighlight] = []
         if let raw = try? archive.data(forPath: "highlights.json"),
            let decoded = try? decoder.decode([ReadingHighlight].self, from: raw) {
             highlights.append(contentsOf: decoded)
         }
+        var bookmarks: [PureReadBookmark] = []
+        if let raw = try? archive.data(forPath: "bookmarks.json"),
+           let decoded = try? decoder.decode([PureReadBookmark].self, from: raw) {
+            bookmarks = decoded
+        }
         if let raw = try? archive.data(forPath: "bookmark.json") {
-            let bookmarks = decodeGenericBookmarks(from: raw, bookByName: bookByName)
+            let legacyBookmarks = decodeGenericBookmarks(from: raw, bookByName: bookByName)
             let existingIDs = Set(highlights.map(\.id))
-            for item in bookmarks where !existingIDs.contains(item.id) {
+            for item in legacyBookmarks where !existingIDs.contains(item.id) {
                 highlights.append(item)
             }
         }
@@ -390,6 +514,31 @@ public enum PureReadBackupArchiver {
         } else {
             sessions = decodeGenericReadRecords(from: archive, bookByName: bookByName)
         }
+
+        // 7. 本地书章节索引、实体文件、AI 伴读笔记与可选书源登录态
+        var localBookChapters: [PureReadChapter] = []
+        if let rawChapters = try? archive.data(forPath: "local_book_chapters.json"),
+           let decodedChapters = try? decoder.decode([PureReadChapter].self, from: rawChapters) {
+            localBookChapters = decodedChapters
+        }
+        var localBookFiles: [String: Data] = [:]
+        var aiInsightFiles: [String: Data] = [:]
+        for entry in archive.entries where !entry.isDirectory && !entry.path.contains("__MACOSX") {
+            let normPath = entry.path.replacingOccurrences(of: "\\", with: "/").trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            guard !normPath.contains("..") else { continue }
+            if normPath.hasPrefix("local_books/") {
+                let rel = String(normPath.dropFirst("local_books/".count))
+                if !rel.isEmpty, let bytes = try? archive.extract(entry) {
+                    localBookFiles[rel] = bytes
+                }
+            } else if normPath.hasPrefix("ai_insights/") {
+                let rel = String(normPath.dropFirst("ai_insights/".count))
+                if !rel.isEmpty, let bytes = try? archive.extract(entry) {
+                    aiInsightFiles[rel] = bytes
+                }
+            }
+        }
+        let sourceAuthData = try? archive.data(forPath: "source_auth.json")
 
         // 9. 读取原生 manifest.json（若存在则保留原始导出时间与 schemaVersion）
         let decodedManifest: PureReadBackupManifest? = {
@@ -409,9 +558,16 @@ public enum PureReadBackupArchiver {
             replaceRules: rules,
             ttsEngines: ttsEngines,
             highlights: highlights,
+            bookmarks: bookmarks,
             readingSessions: sessions,
             restoredSettings: restoredSettings,
+            bookGroupsJSON: bookGroupsJSON,
+            pronunciationRulesJSON: pronunciationRulesJSON,
             ttsSecrets: ttsSecrets,
+            localBookChapters: localBookChapters,
+            localBookFiles: localBookFiles,
+            aiInsightFiles: aiInsightFiles,
+            sourceAuthData: sourceAuthData,
             schemaVersion: resolvedSchemaVersion,
             exportedAt: resolvedExportedAt
         )
