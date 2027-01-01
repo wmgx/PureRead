@@ -40,6 +40,7 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
     var onSelectionRange: ((NSRange) -> Void)?
     let clearSelectionToken: UUID
     var scrollToTopToken: UUID = UUID()
+    var scrollToOriginToken: UUID = UUID()
     var focusScrollToken: UUID = UUID()
     var spokenScrollToken: UUID = UUID()
     var onTap: ((CGPoint) -> Void)? = nil
@@ -65,6 +66,11 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
     var isInteractivePagingEnabled: Bool = false
     var onPaginatedPanChanged: ((CGFloat, CGPoint) -> Void)? = nil
     var onPaginatedPanEnded: ((CGFloat, CGFloat) -> Void)? = nil
+    var isPullDownBookmarkEnabled: Bool = false
+    var onPullDownBookmarkChanged: ((CGFloat) -> Void)? = nil
+    var onPullDownBookmarkEnded: ((CGFloat) -> Void)? = nil
+    var isDoubleTapParagraphEnabled: Bool = false
+    var onDoubleTapParagraph: ((String) -> Void)? = nil
 
     final class Coordinator: NSObject, UITextViewDelegate, UIGestureRecognizerDelegate {
         @Binding var selectedText: String?
@@ -88,12 +94,17 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
         var onTapEntityMention: ((String, Int) -> Void)?
         var onPaginatedPanChanged: ((CGFloat, CGPoint) -> Void)?
         var onPaginatedPanEnded: ((CGFloat, CGFloat) -> Void)?
+        var onPullDownBookmarkChanged: ((CGFloat) -> Void)?
+        var onPullDownBookmarkEnded: ((CGFloat) -> Void)?
+        var onDoubleTapParagraph: ((String) -> Void)?
         weak var hostView: PageHostView?
         weak var textView: SilentMenuTextView?
         weak var entityLayoutManager: PureReadEntityUnderlineLayoutManager?
         weak var singleTapGesture: UITapGestureRecognizer?
+        weak var doubleTapGesture: UITapGestureRecognizer?
         weak var pointerScrollGesture: UIPanGestureRecognizer?
         weak var pagePanGesture: UIPanGestureRecognizer?
+        weak var pullBookmarkGesture: UIPanGestureRecognizer?
         var lastRenderSignature: String = ""
         var lastChapterTextKey: Int?
         var lastFullTextUTF8Count: Int = -1
@@ -102,6 +113,7 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
         var lastParagraphCommentSignature: String = ""
         var lastClearToken: UUID = UUID()
         var lastScrollToTopToken: UUID = UUID()
+        var lastScrollToOriginToken: UUID = UUID()
         var lastFocusScrollToken: UUID = UUID()
         var lastSpokenScrollToken: UUID = UUID()
         var lastSpokenAnchor: PureReadSpokenAnchor? = nil
@@ -114,6 +126,8 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
         var isScrollMode: Bool = false
         var isAutoReading: Bool = false
         var isInteractivePagingEnabled: Bool = false
+        var isPullDownBookmarkEnabled: Bool = false
+        var isDoubleTapParagraphEnabled: Bool = false
         var focusDimmingEnabled: Bool = false
         var canPullPrevious: Bool = false
         var canPullNext: Bool = false
@@ -123,6 +137,8 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
         private var hadSelectionAtTouchDown: Bool = false
         private var hadSelectionAtPanTouchDown: Bool = false
         private var panStartTouchLocationInHost: CGPoint? = nil
+        private var hadSelectionAtPullTouchDown: Bool = false
+        private var pullStartTouchLocationInWindow: CGPoint? = nil
         private var panStartTouchLocationInWindow: CGPoint? = nil
         @MainActor
         private final class WeakDisplayLinkProxy: NSObject {
@@ -563,6 +579,12 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
 
         @MainActor
         private func finishManualScroll(in tv: SilentMenuTextView) {
+            let y = max(0, tv.contentOffset.y)
+            if abs(y - lastReportedOffsetY) >= 0.5 {
+                lastReportedOffsetY = y
+                let cb = onAutoReadOffsetChanged
+                DispatchQueue.main.async { cb?(y) }
+            }
             let rect = lastSpokenAnchor.flatMap { spokenSentenceRect($0, in: tv) }
             onUserManualScroll?(rect.map { tv.bounds.intersects($0) } ?? false)
         }
@@ -727,7 +749,7 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
             }
 
             lastSelectionActiveAt = Date()
-            let picked = nsText.substring(with: range).trimmingCharacters(in: .whitespacesAndNewlines)
+            let picked = PureReadListeningParagraph.strippingMarkers(nsText.substring(with: range)).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !picked.isEmpty else {
                 // 长按落到首行全角缩进/纯空白时，不弹出空白菜单，也不强行打断正在拖动的选区
                 if lastPublishedSelectedText != nil || lastPublishedSelectedRect != nil || selectedText != nil || selectedRect != nil {
@@ -897,6 +919,14 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
                             onTapListeningParagraph(index)
                             return
                         }
+                        // 点击展开态原文左侧淡竖线区域（x <= 18pt）快捷收起整组
+                        if pointInContainer.x <= 18,
+                           lineRect.insetBy(dx: -18, dy: -6).contains(pointInContainer),
+                           let railIdx = attrText.attribute(.pureReadListeningRailParagraph, at: charIdx, effectiveRange: nil) as? Int {
+                            PRHaptics.tap()
+                            onTapListeningParagraph(railIdx)
+                            return
+                        }
                         let probeStart = max(0, charIdx - 2)
                         let probeEnd = min(attrText.length - 1, charIdx + 2)
                         for probeChar in probeStart...probeEnd where probeChar != charIdx {
@@ -939,6 +969,58 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
             }
 
             onTap?(CGPoint(x: raw.x, y: raw.y - tv.contentOffset.y))
+        }
+
+        @MainActor
+        @objc func handleDoubleTap(_ gesture: UITapGestureRecognizer) {
+            guard gesture.state == .ended,
+                  isDoubleTapParagraphEnabled,
+                  let tv = textView,
+                  let onDoubleTapParagraph else { return }
+            guard tv.selectedRange.length == 0, selectedText == nil else { return }
+            guard let fullText = tv.text, !fullText.isEmpty else { return }
+            let raw = gesture.location(in: tv)
+            let pointInContainer = CGPoint(
+                x: raw.x - tv.textContainerInset.left,
+                y: raw.y - tv.textContainerInset.top
+            )
+            let lm = tv.layoutManager
+            let glyphCount = lm.numberOfGlyphs
+            guard glyphCount > 0 else { return }
+            let glyphIdx = lm.glyphIndex(for: pointInContainer, in: tv.textContainer)
+            guard glyphIdx < glyphCount else { return }
+            let charIdx = lm.characterIndexForGlyph(at: glyphIdx)
+            let nsText = fullText as NSString
+            let paraRanges = PureReadPaginator.paragraphRanges(in: fullText)
+            guard let range = paraRanges.first(where: { NSLocationInRange(charIdx, $0) }),
+                  NSMaxRange(range) <= nsText.length else { return }
+            let paragraph = PureReadListeningParagraph.strippingMarkers(nsText.substring(with: range)).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !paragraph.isEmpty, !paragraph.hasPrefix("[[IMG:"), !paragraph.hasPrefix("🖼") else { return }
+            PRHaptics.tap(intensity: 0.85)
+            onDoubleTapParagraph(paragraph)
+        }
+
+        @MainActor
+        @objc func handlePullDownBookmark(_ gesture: UIPanGestureRecognizer) {
+            guard let host = hostView else { return }
+            let refView: UIView = host.window ?? host
+            let ty = max(0, gesture.translation(in: refView).y)
+            switch gesture.state {
+            case .began, .changed:
+                onPullDownBookmarkChanged?(ty)
+            case .ended:
+                lastPanEndedAt = Date()
+                pullStartTouchLocationInWindow = nil
+                hadSelectionAtPullTouchDown = false
+                onPullDownBookmarkEnded?(ty)
+            case .cancelled, .failed:
+                lastPanEndedAt = Date()
+                pullStartTouchLocationInWindow = nil
+                hadSelectionAtPullTouchDown = false
+                onPullDownBookmarkEnded?(0)
+            default:
+                break
+            }
         }
 
         @MainActor
@@ -1012,7 +1094,11 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
             for view in viewsToCheck {
                 guard seen.insert(ObjectIdentifier(view)).inserted else { continue }
                 for gr in view.gestureRecognizers ?? [] {
-                    guard gr !== singleTapGesture, gr !== pointerScrollGesture, gr !== pagePanGesture else { continue }
+                    guard gr !== singleTapGesture,
+                          gr !== doubleTapGesture,
+                          gr !== pointerScrollGesture,
+                          gr !== pagePanGesture,
+                          gr !== pullBookmarkGesture else { continue }
                     guard gr.state == .began || gr.state == .changed else { continue }
                     if isTextSelectionOrLongPressGesture(gr) {
                         return true
@@ -1033,6 +1119,22 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
             if gestureRecognizer === singleTapGesture {
                 PRHaptics.prepare()
                 hadSelectionAtTouchDown = hasSelection
+                return true
+            }
+            if gestureRecognizer === doubleTapGesture {
+                return isDoubleTapParagraphEnabled && !hasSelection
+            }
+            if gestureRecognizer === pullBookmarkGesture {
+                hadSelectionAtPullTouchDown = hasSelection
+                if hasSelection || !isPullDownBookmarkEnabled {
+                    pullStartTouchLocationInWindow = nil
+                    return false
+                }
+                if let host = hostView {
+                    pullStartTouchLocationInWindow = host.window.map { touch.location(in: $0) }
+                } else {
+                    pullStartTouchLocationInWindow = nil
+                }
                 return true
             }
             if gestureRecognizer === pagePanGesture {
@@ -1056,6 +1158,31 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
 
         @MainActor
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            if gestureRecognizer === pullBookmarkGesture {
+                guard isPullDownBookmarkEnabled && !isScrollMode && !isAutoReading else { return false }
+                guard let pan = gestureRecognizer as? UIPanGestureRecognizer,
+                      let tv = textView,
+                      let host = hostView else { return false }
+                guard !hadSelectionAtPullTouchDown, tv.selectedRange.length == 0, selectedText == nil else {
+                    return false
+                }
+                let locInTV = pan.location(in: tv)
+                guard !isTouchingSelectionHandle(locInTV, in: tv) else { return false }
+                guard !isAnyTextSelectionGestureActive(in: tv) else { return false }
+                let refView: UIView = host.window ?? host
+                if let startWin = pullStartTouchLocationInWindow {
+                    // 避开左右侧边返回热区与顶部系统下拉通知/控制中心热区
+                    let edgeZone = PureReadEdgeBackSettings.edgeZoneWidth
+                    let containerWidth = host.window?.bounds.width ?? host.bounds.width
+                    guard startWin.x > edgeZone && startWin.x < containerWidth - edgeZone && startWin.y > 44 else { return false }
+                }
+                let v = pan.velocity(in: refView)
+                let t = pan.translation(in: refView)
+                if abs(v.x) + abs(v.y) >= 15 {
+                    return v.y > 0 && abs(v.y) > abs(v.x) * 1.4
+                }
+                return t.y > 4 && t.y > abs(t.x) * 1.4
+            }
             guard gestureRecognizer === pagePanGesture else { return true }
             guard isInteractivePagingEnabled && !isScrollMode && !isAutoReading else { return false }
             guard let pan = gestureRecognizer as? UIPanGestureRecognizer,
@@ -1081,8 +1208,16 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
             _ gestureRecognizer: UIGestureRecognizer,
             shouldRequireFailureOf otherGestureRecognizer: UIGestureRecognizer
         ) -> Bool {
-            if gestureRecognizer === singleTapGesture && otherGestureRecognizer === pagePanGesture {
-                return true
+            if gestureRecognizer === singleTapGesture {
+                if otherGestureRecognizer === pagePanGesture || otherGestureRecognizer === pullBookmarkGesture {
+                    return true
+                }
+                if isDoubleTapParagraphEnabled && otherGestureRecognizer === doubleTapGesture {
+                    return true
+                }
+            }
+            if gestureRecognizer === pullBookmarkGesture {
+                return otherGestureRecognizer is UIScreenEdgePanGestureRecognizer || otherGestureRecognizer === pagePanGesture
             }
             return gestureRecognizer === pagePanGesture && otherGestureRecognizer is UIScreenEdgePanGestureRecognizer
         }
@@ -1092,7 +1227,9 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
             _ gestureRecognizer: UIGestureRecognizer,
             shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
         ) -> Bool {
-            if gestureRecognizer === pagePanGesture || otherGestureRecognizer === pagePanGesture {
+            if gestureRecognizer === pagePanGesture || otherGestureRecognizer === pagePanGesture
+                || gestureRecognizer === pullBookmarkGesture || otherGestureRecognizer === pullBookmarkGesture
+                || gestureRecognizer === doubleTapGesture || otherGestureRecognizer === doubleTapGesture {
                 return false
             }
             if gestureRecognizer === singleTapGesture {
@@ -1231,7 +1368,7 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
                 if paraRange.location < titlePrefixLen { continue }
                 if mark?.isCollapsedSkip == true { continue }
 
-                let rawPara = nsFull.substring(with: paraRange).trimmingCharacters(in: .whitespacesAndNewlines)
+                let rawPara = PureReadListeningParagraph.strippingMarkers(nsFull.substring(with: paraRange)).trimmingCharacters(in: .whitespacesAndNewlines)
                 guard rawPara.count >= 2 else { continue }
 
                 let glyphIdx = layoutManager.glyphIndexForCharacter(at: paraRange.location)
@@ -1283,16 +1420,17 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
                 btn.accessibilityLabel = isSpeakingThis ? "暂停或继续此段"
                     : mark.map {
                         switch $0.kind {
-                        case .brief: return "朗读简述"
-                        case .skippedInline: return "补听这一段"
-                        case .skippedFolded, .skippedExpandedContinuation: return "从本段开始朗读"
+                        case .brief: return $0.expanded ? "从本段开始朗读" : "朗读简述"
+                        case .briefExpandedContinuation: return "从本段开始朗读"
+                        case .skippedFolded, .skippedExpandedContinuation, .skippedTail:
+                            return $0.segment != nil ? "补听这一段" : "从本段开始朗读"
                         }
                     } ?? "从本段开始朗读"
                 btn.addAction(UIAction { _ in
                     PRHaptics.tap()
                     if isSpeakingThis {
                         onToggleCurrent?()
-                    } else if let mark, mark.segment != nil || mark.kind != .skippedExpandedContinuation {
+                    } else if let mark {
                         onPlayMarked?(mark)
                     } else {
                         onSpeak?(rawPara)
@@ -1395,7 +1533,7 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
                 let paraRange = nsFull.paragraphRange(for: NSRange(location: cursor, length: 0))
                 cursor = NSMaxRange(paraRange)
                 if paraRange.location < titlePrefixLen { continue }
-                let trimmed = nsFull.substring(with: paraRange).trimmingCharacters(in: .whitespacesAndNewlines)
+                let trimmed = PureReadListeningParagraph.strippingMarkers(nsFull.substring(with: paraRange)).trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmed.isEmpty else { continue }
                 let compact = trimmed.filter { !$0.isWhitespace }
                 bodyParas.append(BodyPara(index: bodyIdx, range: paraRange, rawText: trimmed, compactText: compact))
@@ -1803,6 +1941,14 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
         tap.delegate = context.coordinator
         tv.addGestureRecognizer(tap)
 
+        let doubleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleDoubleTap(_:)))
+        doubleTap.numberOfTapsRequired = 2
+        doubleTap.delaysTouchesBegan = false
+        doubleTap.cancelsTouchesInView = true
+        doubleTap.isEnabled = isDoubleTapParagraphEnabled
+        doubleTap.delegate = context.coordinator
+        tv.addGestureRecognizer(doubleTap)
+
         let scrollPan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePointerScroll(_:)))
         scrollPan.allowedScrollTypesMask = .all
         scrollPan.allowedTouchTypes = []
@@ -1818,20 +1964,37 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
         pagePan.delegate = context.coordinator
         host.addGestureRecognizer(pagePan)
 
+        let pullPan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePullDownBookmark(_:)))
+        pullPan.maximumNumberOfTouches = 1
+        pullPan.delaysTouchesBegan = false
+        pullPan.delaysTouchesEnded = false
+        pullPan.cancelsTouchesInView = true
+        pullPan.isEnabled = isPullDownBookmarkEnabled && !freeScroll
+        pullPan.delegate = context.coordinator
+        host.addGestureRecognizer(pullPan)
+
         context.coordinator.hostView = host
         context.coordinator.textView = tv
         context.coordinator.entityLayoutManager = lm
         context.coordinator.singleTapGesture = tap
+        context.coordinator.doubleTapGesture = doubleTap
         context.coordinator.pointerScrollGesture = scrollPan
         context.coordinator.pagePanGesture = pagePan
+        context.coordinator.pullBookmarkGesture = pullPan
         context.coordinator.wasFreeScroll = freeScroll
         context.coordinator.isScrollMode = isScrollMode
         context.coordinator.isAutoReading = isAutoReading
         context.coordinator.isInteractivePagingEnabled = isInteractivePagingEnabled
+        context.coordinator.isPullDownBookmarkEnabled = isPullDownBookmarkEnabled
+        context.coordinator.isDoubleTapParagraphEnabled = isDoubleTapParagraphEnabled
+        context.coordinator.onPullDownBookmarkChanged = onPullDownBookmarkChanged
+        context.coordinator.onPullDownBookmarkEnded = onPullDownBookmarkEnded
+        context.coordinator.onDoubleTapParagraph = onDoubleTapParagraph
         context.coordinator.focusDimmingEnabled = focusDimmingEnabled
         context.coordinator.canPullPrevious = canPullPrevious
         context.coordinator.canPullNext = canPullNext
         context.coordinator.lastScrollToTopToken = scrollToTopToken
+        context.coordinator.lastScrollToOriginToken = scrollToOriginToken
         context.coordinator.lastFocusScrollToken = focusScrollToken
         context.coordinator.lastSpokenScrollToken = spokenScrollToken
         context.coordinator.lastSpokenAnchor = activeSpokenAnchor
@@ -1911,15 +2074,22 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
         context.coordinator.onTapEntityMention = onTapEntityMention
         context.coordinator.onPaginatedPanChanged = onPaginatedPanChanged
         context.coordinator.onPaginatedPanEnded = onPaginatedPanEnded
+        context.coordinator.onPullDownBookmarkChanged = onPullDownBookmarkChanged
+        context.coordinator.onPullDownBookmarkEnded = onPullDownBookmarkEnded
+        context.coordinator.onDoubleTapParagraph = onDoubleTapParagraph
         context.coordinator.isScrollMode = isScrollMode
         context.coordinator.isAutoReading = isAutoReading
         context.coordinator.isInteractivePagingEnabled = isInteractivePagingEnabled
+        context.coordinator.isPullDownBookmarkEnabled = isPullDownBookmarkEnabled
+        context.coordinator.isDoubleTapParagraphEnabled = isDoubleTapParagraphEnabled
         context.coordinator.focusDimmingEnabled = focusDimmingEnabled
         context.coordinator.canPullPrevious = canPullPrevious
         context.coordinator.canPullNext = canPullNext
         context.coordinator.hostView = uiView
         context.coordinator.textView = tv
         context.coordinator.pagePanGesture?.isEnabled = isInteractivePagingEnabled && !freeScroll
+        context.coordinator.pullBookmarkGesture?.isEnabled = isPullDownBookmarkEnabled && !freeScroll
+        context.coordinator.doubleTapGesture?.isEnabled = isDoubleTapParagraphEnabled
         tv.bounces = isScrollMode && !isAutoReading
         tv.alwaysBounceVertical = isScrollMode && !isAutoReading
 
@@ -1965,6 +2135,11 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
             context.coordinator.lastScrollToTopToken = scrollToTopToken
         }
 
+        let requestedScrollOrigin = context.coordinator.lastScrollToOriginToken != scrollToOriginToken
+        if requestedScrollOrigin {
+            context.coordinator.lastScrollToOriginToken = scrollToOriginToken
+        }
+
         let requestedFocusScroll = context.coordinator.lastFocusScrollToken != focusScrollToken
         if requestedFocusScroll {
             context.coordinator.lastFocusScrollToken = focusScrollToken
@@ -2004,7 +2179,7 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
                 context.coordinator.lastPublishedSelectedRect = nil
                 context.coordinator.resetBoundaryPullState()
             }
-            let preserveOffset = freeScroll && !chapterTextChanged && !enteredFreeScroll && !requestedScrollTop
+            let preserveOffset = freeScroll && !chapterTextChanged && !enteredFreeScroll && !requestedScrollTop && !requestedScrollOrigin
             let savedOffset = tv.contentOffset
             UIView.performWithoutAnimation {
                 let attributed = buildAttributedText()
@@ -2052,18 +2227,19 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
             || (!freeScroll && isLastPage != uiView.targetIsLastPage)
             || freeScroll != uiView.allowFreeScroll
             || requestedScrollTop
+            || requestedScrollOrigin
             || enteredFreeScroll
             || originChangedNeedingSync
             || (!freeScroll && abs(uiView.targetVisibleHeight - pageVisibleHeight) > 0.5)
             || uiView.bounds.width <= 40
-        if needsWindowSync && (!hasActiveSelection || chapterTextChanged || pageRange != uiView.targetRange || requestedScrollTop || enteredFreeScroll) {
+        if needsWindowSync && (!hasActiveSelection || chapterTextChanged || pageRange != uiView.targetRange || requestedScrollTop || requestedScrollOrigin || enteredFreeScroll) {
             uiView.applyPageWindow(
                 pageRange: pageRange,
                 isLastPage: isLastPage,
                 originY: requestedScrollTop ? 0 : pageOriginY,
                 visibleHeight: pageVisibleHeight,
                 allowFreeScroll: freeScroll,
-                resetFreeScrollToOrigin: requestedScrollTop || enteredFreeScroll || (freeScroll && chapterTextChanged)
+                resetFreeScrollToOrigin: requestedScrollTop || requestedScrollOrigin || enteredFreeScroll || (freeScroll && chapterTextChanged)
             )
         }
         if requestedFocusScroll, let targetPara = focusedParagraphIndex {
@@ -2120,7 +2296,7 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
     private func computeRenderSignature() -> String {
         var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
         textColor.getRed(&r, green: &g, blue: &b, alpha: &a)
-        let hlSig = highlights.map { "\($0.id):\($0.color.rawValue):\($0.style.rawValue):\($0.quote.count)" }.joined(separator: ",")
+        let hlSig = highlights.map { "\($0.id):\($0.startOffset):\($0.length):\($0.color.rawValue):\($0.style.rawValue):\($0.quote.count)" }.joined(separator: ",")
         let focusSig = (focusDimmingEnabled ? focusedParagraphIndex : nil).map(String.init) ?? "none"
         // 注意：故意不再包含 activeSpokenAnchor/activeSpokenText，避免听书每切一句就全量重建整章富文本并触发全章 TextKit 重排。
         return "\(spec.signature)|\(isDark)|\(Int(r * 255))-\(Int(g * 255))-\(Int(b * 255))|\(hlSig.hashValue)|\(focusSig)|\(listeningParagraphs.hashValue)"
@@ -2151,7 +2327,15 @@ struct PureReadSelectableTextCanvas: UIViewRepresentable {
             case .underline: 1
             case .wavy: 2
             }
-            return PureReadInlineHighlight(quote: hl.quote, styleRaw: styleRaw, tint: tint)
+            return PureReadInlineHighlight(
+                quote: hl.quote,
+                startOffset: hl.startOffset,
+                length: hl.length,
+                prefix: hl.prefix,
+                suffix: hl.suffix,
+                styleRaw: styleRaw,
+                tint: tint
+            )
         }
         // 朗读句级高亮改由 `applySpokenHighlightIncremental` 增量写入 textStorage，此处只构建基础章节富文本。
         return PureReadPaginator.buildAttributedString(
@@ -2188,6 +2372,7 @@ struct PureReadFloatingSelectionCallout: View {
     let onQuoteCard: () -> Void
     let onSearchInBook: () -> Void
     let onReplaceRule: () -> Void
+    var onTypoFix: (() -> Void)? = nil
     let onCancel: () -> Void
     var showRecommendedAction = false
     var onAskWho: (() -> Void)? = nil
@@ -2287,6 +2472,9 @@ struct PureReadFloatingSelectionCallout: View {
                 gridAction("金句卡", icon: "quote.opening", action: onQuoteCard)
                 gridAction("搜本书", icon: "magnifyingglass", action: onSearchInBook)
                 gridAction("净化", icon: "line.3.horizontal.decrease.circle", action: onReplaceRule)
+                if let onTypoFix {
+                    gridAction("纠错", icon: "character.textbox", action: onTypoFix)
+                }
                 gridAction("取消", icon: "xmark", muted: true, action: onCancel)
             }
         }
@@ -2390,7 +2578,7 @@ enum PureReadPaginatedPanGate {
 
         if let window = host.window {
             let startWinX = startInWindow?.x ?? liveLoc.x
-            let edgeZone: CGFloat = 18
+            let edgeZone = PureReadEdgeBackSettings.edgeZoneWidth
             if startWinX <= edgeZone && horizontalDirection > 0 {
                 return false
             }

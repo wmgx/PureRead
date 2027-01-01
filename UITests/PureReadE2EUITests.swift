@@ -248,12 +248,12 @@ final class PureReadE2EUITests: XCTestCase {
         // 从阅读页切档，进入沉浸页后应继续使用同一档位。
         let levelButton = app.buttons["精听"].firstMatch
         levelButton.tap()
-        let brief = app.buttons["速读"].firstMatch
+        let brief = app.buttons["速览"].firstMatch
         XCTAssertTrue(brief.waitForExistence(timeout: 4))
         brief.tap()
         XCTAssertTrue(brief.isSelected)
         app.buttons["完成"].firstMatch.tap()
-        XCTAssertEqual(levelButton.value as? String, "速读")
+        XCTAssertEqual(levelButton.value as? String, "速览")
 
         if immersiveBtn.exists {
             immersiveBtn.tap()
@@ -272,8 +272,8 @@ final class PureReadE2EUITests: XCTestCase {
         XCTAssertTrue(brief.waitForExistence(timeout: 4))
         XCTAssertTrue(brief.isSelected)
         saveScreenshot(named: "03d-listening-levels")
-        app.buttons["去杂"].firstMatch.tap()
-        XCTAssertTrue(app.buttons["去杂"].firstMatch.isSelected)
+        app.buttons["全文"].firstMatch.tap()
+        XCTAssertTrue(app.buttons["全文"].firstMatch.isSelected)
         app.buttons["完成"].firstMatch.tap()
 
         // 验证「声源」直达声音选择页（不再与「设置」重复）
@@ -286,7 +286,7 @@ final class PureReadE2EUITests: XCTestCase {
         XCTAssertTrue(collapseAudio.waitForExistence(timeout: 4), "全屏听书缺少顶部收起按钮")
         collapseAudio.tap()
         sleep(1)
-        XCTAssertEqual(levelButton.value as? String, "去杂")
+        XCTAssertEqual(levelButton.value as? String, "全文")
 
         // 关闭阅读菜单后验证页内悬浮听书胶囊
         centerCoord.tap()
@@ -306,12 +306,15 @@ final class PureReadE2EUITests: XCTestCase {
         let send = app.buttons["发送"].firstMatch
         XCTAssertTrue(send.exists)
         XCTAssertFalse(send.isEnabled)
-        let speculation = app.buttons["允许推测"].firstMatch
-        let initialSpeculation = speculation.value as? String
-        speculation.tap()
-        XCTAssertNotEqual(speculation.value as? String, initialSpeculation)
-        speculation.tap()
-        XCTAssertEqual(speculation.value as? String, initialSpeculation)
+        let more = app.buttons["更多提问选项"].firstMatch
+        more.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        let speculationLabels = ["允许推测", "只按原文回答"]
+        let before = speculationLabels.first { app.buttons[$0].firstMatch.waitForExistence(timeout: 2) } ?? ""
+        let after = before == speculationLabels[0] ? speculationLabels[1] : speculationLabels[0]
+        app.buttons[before].firstMatch.tap()
+        more.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        XCTAssertTrue(app.buttons[after].firstMatch.waitForExistence(timeout: 4))
+        app.buttons[after].firstMatch.tap()
         saveScreenshot(named: "04-ai-companion")
         sessions.tap()
         let closeSessions = app.buttons["关闭会话列表"]

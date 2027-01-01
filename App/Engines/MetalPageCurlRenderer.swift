@@ -65,12 +65,19 @@ enum MetalPageCurlGeometry {
 
 /// 全局共享的 Metal 翻页渲染管线状态（按需懒加载，避免每次翻页重复编译管线）。
 @MainActor
-private final class MetalPageCurlPipeline {
+final class MetalPageCurlPipeline {
     private static var cached: MetalPageCurlPipeline?
+    private static var didAttemptCreate = false
+
+    static var isAvailable: Bool {
+        !ProcessInfo.processInfo.isLowPowerModeEnabled && current() != nil
+    }
 
     static func current() -> MetalPageCurlPipeline? {
         guard !ProcessInfo.processInfo.isLowPowerModeEnabled else { return nil }
         if let cached { return cached }
+        guard !didAttemptCreate else { return nil }
+        didAttemptCreate = true
         let created = MetalPageCurlPipeline()
         cached = created
         return created

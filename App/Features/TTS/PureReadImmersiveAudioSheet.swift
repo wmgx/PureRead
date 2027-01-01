@@ -1,17 +1,74 @@
 import AVKit
+import CoreImage
 import PureReadAI
 import PureReadModels
 import PureReadTTS
 import SwiftUI
 
+/// 封面主色提取缓存（使用 `CIAreaAverage`，无封面时按书名稳定映射温润色相，用于沉浸听书动态氛围背景）。
+@MainActor
+private final class PureReadCoverAccentExtractor {
+    static let shared = PureReadCoverAccentExtractor()
+    private var cache: [String: Color] = [:]
+
+    func accentColor(for book: PureReadBook) async -> Color {
+        if let cached = cache[book.bookUrl] { return cached }
+        let fallback = Self.deterministicColor(for: book.name)
+        guard let urlString = book.resolvedCoverUrl,
+              let url = URL(string: urlString) else {
+            cache[book.bookUrl] = fallback
+            return fallback
+        }
+        let extracted: Color? = await Task.detached(priority: .utility) {
+            let data: Data?
+            if url.isFileURL {
+                data = try? Data(contentsOf: url)
+            } else if let cachedResp = URLCache.shared.cachedResponse(for: URLRequest(url: url)) {
+                data = cachedResp.data
+            } else {
+                data = try? await URLSession.shared.data(from: url).0
+            }
+            guard let data, let uiImage = UIImage(data: data), let ciImage = CIImage(image: uiImage) else {
+                return nil
+            }
+            let extent = ciImage.extent
+            guard !extent.isEmpty,
+                  let filter = CIFilter(name: "CIAreaAverage", parameters: [
+                    kCIInputImageKey: ciImage,
+                    kCIInputExtentKey: CIVector(cgRect: extent)
+                  ]),
+                  let output = filter.outputImage else { return nil }
+            var bitmap = [UInt8](repeating: 0, count: 4)
+            let context = CIContext(options: [.workingColorSpace: kCFNull as Any])
+            context.render(output, toBitmap: &bitmap, rowBytes: 4, bounds: CGRect(x: 0, y: 0, width: 1, height: 1), format: .RGBA8, colorSpace: nil)
+            let r = Double(bitmap[0]) / 255.0
+            let g = Double(bitmap[1]) / 255.0
+            let b = Double(bitmap[2]) / 255.0
+            return Color(red: r, green: g, blue: b)
+        }.value
+        let final = extracted ?? fallback
+        cache[book.bookUrl] = final
+        return final
+    }
+
+    private static func deterministicColor(for title: String) -> Color {
+        let hash = title.unicodeScalars.reduce(UInt64(5381)) { ($0 &<< 5) &+ $0 &+ UInt64($1.value) }
+        let hue = Double(hash % 360) / 360.0
+        return Color(hue: hue, saturation: 0.42, brightness: 0.65)
+    }
+}
+
 /// 全屏沉浸听书播放器。
 struct PureReadImmersiveAudioSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @EnvironmentObject private var container: PureReadAppContainer
     @ObservedObject var audio: PureReadAudioPlaybackController
+    @AppStorage("pureread.audioSubtitleFontSize") private var subtitleFontSize: Double = 17
+    @AppStorage("pureread.audioDynamicCoverBackdrop") private var dynamicCoverBackdrop: Bool = true
 
     let book: PureReadBook
     let chapterTitle: String
@@ -27,17 +84,33 @@ struct PureReadImmersiveAudioSheet: View {
     @State private var showTimerSheet = false
     @State private var showSpeechLevels = false
     @State private var followActiveSentence = true
-    @State private var expandedBrief: Int?
+    @State private var expandedGroups: Set<Int> = []
     @GestureState(resetTransaction: Transaction(animation: PRMotion.standard))
     private var dismissDragY: CGFloat? = nil
     @State private var recenterToken = UUID()
     @State private var scrubbingSegmentIndex: Double? = nil
     @State private var sleepRecord: PureReadListeningRecord? = nil
     @State private var recapContext: PureReadRecapContextItem? = nil
+    @State private var coverAccentColor: Color = ReadingTheme.accent
 
     var body: some View {
         ZStack {
             ReadingTheme.canvas.ignoresSafeArea()
+
+            if dynamicCoverBackdrop {
+                let dark = colorScheme == .dark
+                LinearGradient(
+                    colors: [
+                        coverAccentColor.opacity(dark ? 0.24 : 0.14),
+                        coverAccentColor.opacity(dark ? 0.08 : 0.04),
+                        Color.clear
+                    ],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
+            }
 
             VStack(spacing: 0) {
                 topChromeBar
@@ -77,7 +150,7 @@ struct PureReadImmersiveAudioSheet: View {
         }
         .sheet(isPresented: $showTTSSettings) {
             ReadingNavigationStack {
-                PureReadTTSSettingsView()
+                PureReadTTSSettingsView(book: book)
                     .toolbar {
                         ToolbarItem(placement: .confirmationAction) {
                             Button("完成") { showTTSSettings = false }
@@ -101,29 +174,15 @@ struct PureReadImmersiveAudioSheet: View {
             }
             Button("取消", role: .cancel) {}
         }
-        .confirmationDialog("睡眠定时关闭", isPresented: $showTimerSheet, titleVisibility: .visible) {
-            Button("关闭定时") {
-                audio.stopAfterCurrentChapter = false
-                audio.setSleepTimer(minutes: nil)
-            }
-            Button("播完本章停止") {
-                audio.setSleepTimer(minutes: nil)
-                audio.stopAfterCurrentChapter = true
-                Toast.show("将在本章朗读结束后自动停止")
-            }
-            ForEach([15, 30, 45, 60, 90], id: \.self) { mins in
-                Button("\(mins) 分钟后停止") {
-                    audio.stopAfterCurrentChapter = false
-                    audio.setSleepTimer(minutes: mins)
-                }
-            }
-            Button("取消", role: .cancel) {}
+        .sheet(isPresented: $showTimerSheet) {
+            PureReadQuickTimerHalfSheet(audio: audio)
         }
         .sheet(item: $recapContext) { item in
             PureReadCompanionPanel(context: item.context, opening: .recap)
         }
-        .task {
+        .task(id: book.bookUrl) {
             sleepRecord = audio.pendingSleepRecovery(for: book)
+            coverAccentColor = await PureReadCoverAccentExtractor.shared.accentColor(for: book)
         }
         .onAppear {
             guard !audio.hasActiveSession || audio.activeBook?.bookUrl == book.bookUrl else { return }
@@ -197,6 +256,35 @@ struct PureReadImmersiveAudioSheet: View {
                     Label("目录", systemImage: "list.bullet").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
                 }
             }
+            Menu {
+                Section("字幕字号（\(Int(subtitleFontSize)) pt）") {
+                    Button {
+                        subtitleFontSize = min(26, subtitleFontSize + 2)
+                    } label: {
+                        Label("增大字幕", systemImage: "textformat.size.larger")
+                    }
+                    .disabled(subtitleFontSize >= 26)
+                    Button {
+                        subtitleFontSize = max(14, subtitleFontSize - 2)
+                    } label: {
+                        Label("减小字幕", systemImage: "textformat.size.smaller")
+                    }
+                    .disabled(subtitleFontSize <= 14)
+                    Button {
+                        subtitleFontSize = 17
+                    } label: {
+                        Label("恢复默认字号", systemImage: "arrow.counterclockwise")
+                    }
+                }
+                Section {
+                    Toggle("封面氛围背景", isOn: $dynamicCoverBackdrop)
+                }
+            } label: {
+                Image(systemName: "textformat.size")
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("字幕字号与背景")
             Button { showTTSSettings = true } label: {
                 Label("设置", systemImage: "gearshape").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
             }
@@ -217,7 +305,7 @@ struct PureReadImmersiveAudioSheet: View {
         if !audio.segments.isEmpty {
             return audio.displaySegments
         }
-        return chapterBody
+        return audio.sanitizeTextForSpeech(chapterBody, book: book)
             .components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
@@ -243,59 +331,144 @@ struct PureReadImmersiveAudioSheet: View {
         return attr
     }
 
-    @ViewBuilder
-    private func transcriptRow(_ line: String, at index: Int) -> some View {
-        let current = index == (audio.segments.isEmpty ? 0 : audio.currentSegmentIndex)
-        let brief = audio.transcriptBrief(at: index)
-        if (brief?.first ?? index) == index {
-            let skipped = !(current && audio.isPlaying) && audio.shouldSkip(index)
-            let highlighted = current && !skipped
-            let expanded = expandedBrief == index
-            VStack(alignment: .leading, spacing: PRSpacing.xxs) {
-                if let brief {
-                    Button {
-                        withAnimation(reduceMotion ? nil : PRMotion.fade) { expandedBrief = expanded ? nil : index }
-                    } label: {
-                        HStack(spacing: PRSpacing.xs) {
-                            Text(brief.paragraphRange.count > 1 ? "AI 简述 · 合 \(brief.paragraphRange.count) 段" : "AI 简述")
-                            Spacer()
-                            Text(expanded ? "收起原文" : "原文")
-                            Image(systemName: expanded ? "chevron.up" : "chevron.down").font(.caption2)
-                        }
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel(expanded ? "收起原文" : "查看原文")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(ReadingTheme.accent)
+    private enum TranscriptItem: Identifiable {
+        case normal(segmentIndex: Int, text: String)
+        case brief(firstSegment: Int, brief: PureReadAudioPlaybackController.SpeechBrief)
+        case skippedGroup(firstSegment: Int, segmentIndices: [Int], paragraphCount: Int)
+
+        var id: Int {
+            switch self {
+            case .normal(let i, _), .brief(let i, _), .skippedGroup(let i, _, _): return i
+            }
+        }
+    }
+
+    private func isSkippedByCut(segmentIndex: Int) -> Bool {
+        guard audio.speechEntries.indices.contains(segmentIndex),
+              let cut = audio.speechCuts[audio.speechEntries[segmentIndex].paragraphIndex] else {
+            return false
+        }
+        return audio.speechMode(for: audio.activeBook ?? book).skips(cut)
+    }
+
+    private var transcriptItems: [TranscriptItem] {
+        let lines = displayParagraphs
+        var items: [TranscriptItem] = []
+        items.reserveCapacity(lines.count)
+        var i = 0
+        while i < lines.count {
+            if let brief = audio.transcriptBrief(at: i) {
+                items.append(.brief(firstSegment: brief.first, brief: brief))
+                i += 1
+                while i < lines.count, audio.transcriptBrief(at: i)?.first == brief.first {
+                    i += 1
                 }
+                continue
+            }
+            if isSkippedByCut(segmentIndex: i) {
+                let start = i
+                var indices: [Int] = []
+                var paragraphs = Set<Int>()
+                while i < lines.count,
+                      audio.transcriptBrief(at: i) == nil,
+                      isSkippedByCut(segmentIndex: i) {
+                    indices.append(i)
+                    if audio.speechEntries.indices.contains(i) {
+                        paragraphs.insert(audio.speechEntries[i].paragraphIndex)
+                    }
+                    i += 1
+                }
+                items.append(.skippedGroup(
+                    firstSegment: start,
+                    segmentIndices: indices,
+                    paragraphCount: max(1, paragraphs.count)
+                ))
+                continue
+            }
+            items.append(.normal(segmentIndex: i, text: lines[i]))
+            i += 1
+        }
+        return items
+    }
+
+    private func scrollTargetID(for segmentIndex: Int) -> Int {
+        if let brief = audio.transcriptBrief(at: segmentIndex) {
+            return brief.first
+        }
+        return segmentIndex
+    }
+
+    @ViewBuilder
+    private func transcriptItemView(_ item: TranscriptItem) -> some View {
+        let currentIndex = audio.segments.isEmpty ? 0 : audio.currentSegmentIndex
+        switch item {
+        case .normal(let index, let line):
+            let highlighted = index == currentIndex
+            Button {
+                if audio.segments.isEmpty {
+                    handlePlayPauseTap()
+                } else {
+                    followActiveSentence = true
+                    audio.seekToSegment(index)
+                }
+            } label: {
+                Text(styledTranscriptLine(line, isCurrent: highlighted))
+                    .font(.system(size: subtitleFontSize, weight: highlighted ? .semibold : .regular))
+                    .foregroundStyle(ReadingTheme.ink.opacity(highlighted ? 1 : 0.62))
+                    .lineSpacing(max(PRSpacing.xs, subtitleFontSize * 0.35))
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(PureReadPressStyle())
+            .padding(.leading, PRSpacing.sm)
+            .overlay(alignment: .leading) {
+                if highlighted {
+                    Capsule().fill(ReadingTheme.accent).frame(width: 3)
+                }
+            }
+            .id(index)
+
+        case .brief(let firstSegment, let brief):
+            let highlighted = audio.transcriptBrief(at: currentIndex)?.first == firstSegment || currentIndex == firstSegment
+            let expanded = expandedGroups.contains(firstSegment)
+            let span = brief.paragraphRange.count
+            let badgeText = expanded
+                ? (span > 1 ? "收起 \(span) 段 ▴" : "收起原文 ▴")
+                : (span > 1 ? "AI 简述 · 合 \(span) 段 ▾" : "AI 简述 ▾")
+            VStack(alignment: .leading, spacing: PRSpacing.xxs) {
+                Button {
+                    withAnimation(reduceMotion ? nil : PRMotion.fade) {
+                        if expanded {
+                            expandedGroups.remove(firstSegment)
+                        } else {
+                            expandedGroups.insert(firstSegment)
+                        }
+                    }
+                } label: {
+                    Text(badgeText)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(ReadingTheme.accent.opacity(0.78))
+                        .padding(.vertical, 4)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel(expanded ? "收起原文" : "查看原文")
+
                 Button {
                     if audio.segments.isEmpty {
                         handlePlayPauseTap()
                     } else {
                         followActiveSentence = true
-                        audio.seekToSegment(index, includeSkipped: skipped)
+                        audio.seekToSegment(firstSegment)
                     }
                 } label: {
-                    Text(styledTranscriptLine(brief?.text ?? line, isCurrent: highlighted && brief == nil))
-                        .strikethrough(skipped)
-                        .font(.body.weight(highlighted ? .semibold : .regular))
-                        .foregroundStyle(ReadingTheme.ink.opacity(highlighted ? 1 : (skipped ? 0.42 : 0.62)))
+                    Text(expanded ? brief.original : brief.text)
+                        .font(.body.weight(highlighted && !expanded ? .semibold : .regular))
+                        .foregroundStyle(ReadingTheme.ink.opacity(expanded ? 0.62 : (highlighted ? 1 : 0.66)))
                         .lineSpacing(PRSpacing.xs)
                         .multilineTextAlignment(.leading)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .contentShape(Rectangle())
-                }
-                .accessibilityValue(skipped ? "已略过" : "")
-                .accessibilityHint(skipped ? "补听这一段" : "")
-                if let brief, expanded {
-                    Text(brief.original)
-                        .font(.subheadline)
-                        .foregroundStyle(ReadingTheme.secondaryInk)
-                        .lineSpacing(PRSpacing.xxs)
-                        .padding(PRSpacing.sm)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: PRRadius.control, style: .continuous))
                 }
             }
             .buttonStyle(PureReadPressStyle())
@@ -305,6 +478,70 @@ struct PureReadImmersiveAudioSheet: View {
                     Capsule().fill(ReadingTheme.accent).frame(width: 3)
                 }
             }
+            .id(firstSegment)
+
+        case .skippedGroup(let firstSegment, let segmentIndices, let paragraphCount):
+            let lines = displayParagraphs
+            let replayingInside = audio.replayingParagraph.map { replayPara in
+                segmentIndices.contains { idx in
+                    audio.speechEntries.indices.contains(idx) && audio.speechEntries[idx].paragraphIndex == replayPara
+                }
+            } ?? false
+            let playingInside = audio.isPlaying && segmentIndices.contains(currentIndex)
+            let expanded = expandedGroups.contains(firstSegment) || replayingInside || playingInside
+            let label = expanded
+                ? (paragraphCount > 1 ? "收起 \(paragraphCount) 段 ▴" : "收起原文 ▴")
+                : "已略过 \(paragraphCount) 段 ▾"
+            VStack(alignment: .leading, spacing: PRSpacing.sm) {
+                Button {
+                    withAnimation(reduceMotion ? nil : PRMotion.fade) {
+                        if expandedGroups.contains(firstSegment) {
+                            expandedGroups.remove(firstSegment)
+                        } else {
+                            expandedGroups.insert(firstSegment)
+                        }
+                    }
+                } label: {
+                    Text(label)
+                        .font(.caption)
+                        .foregroundStyle(ReadingTheme.secondaryInk.opacity(expanded ? 0.68 : 0.58))
+                        .padding(.vertical, 4)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel(expanded ? "收起已略过原文" : "展开已略过 \(paragraphCount) 段")
+
+                if expanded {
+                    ForEach(segmentIndices, id: \.self) { segIdx in
+                        if lines.indices.contains(segIdx) {
+                            let isCurrent = segIdx == currentIndex && (audio.isPlaying || replayingInside)
+                            Button {
+                                followActiveSentence = true
+                                audio.seekToSegment(segIdx, includeSkipped: true)
+                            } label: {
+                                Text(styledTranscriptLine(lines[segIdx], isCurrent: isCurrent))
+                                    .font(.body.weight(isCurrent ? .semibold : .regular))
+                                    .foregroundStyle(ReadingTheme.ink.opacity(isCurrent ? 1 : 0.56))
+                                    .lineSpacing(PRSpacing.xs)
+                                    .multilineTextAlignment(.leading)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .contentShape(Rectangle())
+                            }
+                            .accessibilityHint("补听这一段")
+                            .padding(.leading, PRSpacing.sm)
+                            .overlay(alignment: .leading) {
+                                if isCurrent {
+                                    Capsule().fill(ReadingTheme.accent).frame(width: 3)
+                                }
+                            }
+                            .id(segIdx)
+                        }
+                    }
+                }
+            }
+            .buttonStyle(PureReadPressStyle())
+            .padding(.leading, expanded ? 0 : PRSpacing.sm)
+            .id(expanded ? -(firstSegment + 1) : firstSegment)
         }
     }
 
@@ -313,9 +550,8 @@ struct PureReadImmersiveAudioSheet: View {
             ScrollViewReader { proxy in
                 ScrollView(showsIndicators: false) {
                     LazyVStack(alignment: .leading, spacing: PRSpacing.lg) {
-                        ForEach(Array(displayParagraphs.enumerated()), id: \.offset) { idx, line in
-                            transcriptRow(line, at: idx)
-                                .id(idx)
+                        ForEach(transcriptItems) { item in
+                            transcriptItemView(item)
                         }
                     }
                     .padding(.vertical, PRSpacing.xl)
@@ -328,17 +564,21 @@ struct PureReadImmersiveAudioSheet: View {
                             }
                         }
                 )
-                .onChange(of: audio.currentChapterIndex) { _ in expandedBrief = nil }
-                .onChange(of: audio.speechLevel) { _ in expandedBrief = nil }
+                .onChange(of: audio.currentChapterIndex) { _ in expandedGroups.removeAll() }
+                .onReceive(audio.bookSpeechSettingsDidChange) { changedKey in
+                    if changedKey == PureReadAppContainer.companionBookKey(for: book) {
+                        expandedGroups.removeAll()
+                    }
+                }
                 .onChange(of: audio.currentSegmentIndex) { newIdx in
                     if followActiveSentence {
                         withAnimation(reduceMotion ? nil : PRMotion.standard) {
-                            proxy.scrollTo(newIdx, anchor: .center)
+                            proxy.scrollTo(scrollTargetID(for: newIdx), anchor: .center)
                         }
                     }
                 }
                 .onAppear {
-                    let target = audio.segments.isEmpty ? 0 : audio.currentSegmentIndex
+                    let target = audio.segments.isEmpty ? 0 : scrollTargetID(for: audio.currentSegmentIndex)
                     if target > 0 {
                         DispatchQueue.main.async {
                             proxy.scrollTo(target, anchor: .center)
@@ -346,7 +586,7 @@ struct PureReadImmersiveAudioSheet: View {
                     }
                 }
                 .onChange(of: recenterToken) { _ in
-                    let target = audio.segments.isEmpty ? 0 : audio.currentSegmentIndex
+                    let target = audio.segments.isEmpty ? 0 : scrollTargetID(for: audio.currentSegmentIndex)
                     withAnimation(reduceMotion ? nil : PRMotion.standard) {
                         proxy.scrollTo(target, anchor: .center)
                     }
@@ -489,14 +729,19 @@ struct PureReadImmersiveAudioSheet: View {
                             } else {
                                 nil
                             }
+                            let sameBook = audio.activeBook?.bookUrl == book.bookUrl
+                            let currentIdx = sameBook ? (audio.currentChapterIndex ?? book.currentChapterIndex) : book.currentChapterIndex
+                            audio.onRequestNextChapter = onRequestNextChapter
+                            audio.onRequestPreviousChapter = prevLoader
                             audio.startReading(
                                 book: book,
                                 bookTitle: book.name,
                                 chapterTitle: prev.title,
-                                chapterIndex: audio.currentChapterIndex.map { max(0, $0 - 1) },
+                                chapterIndex: max(0, currentIdx - 1),
                                 text: prev.body,
                                 engine: engine,
-                                apiKey: apiKey
+                                apiKey: apiKey,
+                                preserveSleepTimer: true
                             )
                         }
                     }
@@ -573,7 +818,8 @@ struct PureReadImmersiveAudioSheet: View {
                                 chapterIndex: index,
                                 text: next.body,
                                 engine: engine,
-                                apiKey: apiKey
+                                apiKey: apiKey,
+                                preserveSleepTimer: true
                             )
                         }
                     }
@@ -621,7 +867,7 @@ struct PureReadImmersiveAudioSheet: View {
                     .font(.system(size: 18, weight: .regular))
             } action: { showAmbientSheet = true }
 
-            PureReadSpeechLevelButton(audio: audio, isPresented: $showSpeechLevels)
+            PureReadSpeechModeButton(audio: audio, book: book, isPresented: $showSpeechLevels)
 
             PureReadSpeechTool(label: "声源") {
                 Image(systemName: "waveform.circle")
@@ -691,7 +937,8 @@ struct PureReadImmersiveAudioSheet: View {
                     chapterIndex: audio.activeBook?.bookUrl == book.bookUrl ? audio.currentChapterIndex : book.currentChapterIndex,
                     text: chapterBody,
                     engine: engine,
-                    apiKey: key
+                    apiKey: key,
+                    preserveSleepTimer: true
                 )
             }
         } else {
@@ -727,27 +974,32 @@ struct PureReadSpeechTool<Icon: View>: View {
 }
 
 /// 阅读菜单与沉浸听书共用同一个档位入口。
-struct PureReadSpeechLevelButton: View {
+struct PureReadSpeechModeButton: View {
     @ObservedObject var audio: PureReadAudioPlaybackController
+    let book: PureReadBook
     @Binding var isPresented: Bool
     var label: String = "精听"
     var presentsSheet: Bool = true
 
+    private var mode: PureReadSpeechMode {
+        audio.speechMode(for: book)
+    }
+
     var body: some View {
         let tool = PureReadSpeechTool(label: label) {
-            Text(audio.speechLevel.title)
+            Text(mode.title)
                 .font(.subheadline.weight(.semibold))
-                .foregroundStyle(audio.speechLevel == .original ? ReadingTheme.ink : ReadingTheme.accent)
+                .foregroundStyle(mode == .full ? ReadingTheme.ink : ReadingTheme.accent)
                 .accessibilityHidden(true)
         } action: {
             isPresented = true
         }
-        .accessibilityValue(audio.speechLevel.title)
+        .accessibilityValue(mode.title)
 
         if presentsSheet {
             tool.sheet(isPresented: $isPresented) {
                 ReadingNavigationStack {
-                    PureReadSpeechLevelPicker(audio: audio)
+                    PureReadSpeechModePicker(audio: audio, book: book)
                         .toolbar {
                             ToolbarItem(placement: .confirmationAction) {
                                 Button("完成") { isPresented = false }

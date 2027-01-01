@@ -327,6 +327,8 @@ struct ReadingNavigationStack<Content: View>: View {
 enum PureReadEdgeBackSettings {
     static let enabledKey = "pureread.edgeBackEnabled"
     static let bothSidesKey = "pureread.edgeBackBothSides"
+    /// 左右侧边返回共享热区宽度（与阅读器边距、目录抽屉前缘、下拉书签避让区保持一致，避免死区与误触）。
+    static let edgeZoneWidth: CGFloat = 24
     /// 当阅读器内有菜单/抽屉/设置/选区浮层展开时临时抑制导航栈全局边缘返回，避免拖动滑块误退回书架。
     @MainActor static var suppressGlobalEdgeBack: Bool = false
 
@@ -336,6 +338,102 @@ enum PureReadEdgeBackSettings {
 
     static var allowBothSides: Bool {
         UserDefaults.standard.object(forKey: bothSidesKey) as? Bool ?? true
+    }
+}
+
+enum PureReadEdgeBackSide: Equatable, Sendable {
+    case left
+    case right
+}
+
+/// 侧边返回统一几何与方向门控（使用 `shouldReceive` 捕获的真实落指坐标，规避 UIKit 在 `shouldBegin` 瞬间 `translation` 为 0 或低速 `velocity` 接近 0 导致的误拒）。
+enum PureReadEdgeBackGate {
+    static func detectEdgeSide(
+        startX: CGFloat,
+        containerWidth: CGFloat,
+        edgeZoneWidth: CGFloat = PureReadEdgeBackSettings.edgeZoneWidth,
+        allowLeftEdge: Bool,
+        allowRightEdge: Bool
+    ) -> PureReadEdgeBackSide? {
+        guard containerWidth > 0, edgeZoneWidth > 0 else { return nil }
+        if allowLeftEdge && startX <= edgeZoneWidth {
+            return .left
+        }
+        if allowRightEdge && startX >= containerWidth - edgeZoneWidth {
+            return .right
+        }
+        return nil
+    }
+
+    static func shouldBeginEdgeSwipe(
+        side: PureReadEdgeBackSide,
+        start: CGPoint,
+        current: CGPoint,
+        velocity: CGPoint,
+        horizontalDominanceRatio: CGFloat = 1.1
+    ) -> Bool {
+        let rawDX = current.x - start.x
+        let rawDY = current.y - start.y
+        let horizontalDominant: Bool
+        let horizontalDirection: CGFloat
+
+        if abs(rawDX) + abs(rawDY) >= 4 {
+            horizontalDominant = abs(rawDX) > abs(rawDY) * horizontalDominanceRatio
+            horizontalDirection = rawDX
+        } else if abs(velocity.x) + abs(velocity.y) >= 15 {
+            horizontalDominant = abs(velocity.x) > abs(velocity.y) * horizontalDominanceRatio
+            horizontalDirection = velocity.x
+        } else {
+            return false
+        }
+        guard horizontalDominant else { return false }
+
+        switch side {
+        case .left:
+            return horizontalDirection > 0
+        case .right:
+            return horizontalDirection < 0
+        }
+    }
+
+    static func pullDistance(
+        side: PureReadEdgeBackSide,
+        startX: CGFloat?,
+        currentX: CGFloat,
+        translationX: CGFloat
+    ) -> CGFloat {
+        let deltaX = startX.map { currentX - $0 } ?? translationX
+        switch side {
+        case .left:
+            return max(0, deltaX)
+        case .right:
+            return max(0, -deltaX)
+        }
+    }
+
+    static func shouldCommitBack(
+        side: PureReadEdgeBackSide,
+        pullDistance: CGFloat,
+        velocityX: CGFloat,
+        distanceThreshold: CGFloat,
+        flickVelocityThreshold: CGFloat,
+        flickMinPull: CGFloat
+    ) -> Bool {
+        if pullDistance >= distanceThreshold {
+            return true
+        }
+        let inwardVelocity = side == .right ? -velocityX : velocityX
+        return inwardVelocity > flickVelocityThreshold && pullDistance > flickMinPull
+    }
+
+    @MainActor
+    static func isTouchingSlider(_ touch: UITouch) -> Bool {
+        var view = touch.view
+        while let current = view {
+            if current is UISlider { return true }
+            view = current.superview
+        }
+        return false
     }
 }
 
@@ -454,22 +552,38 @@ private struct PureReadInteractivePopEnabler: UIViewControllerRepresentable {
 
         override func didMove(toParent parent: UIViewController?) {
             super.didMove(toParent: parent)
-            tryAttach()
+            tryAttach(scheduleAsyncFollowUp: false)
         }
 
         override func viewWillAppear(_ animated: Bool) {
             super.viewWillAppear(animated)
-            tryAttach()
+            tryAttach(scheduleAsyncFollowUp: false)
         }
 
         override func viewDidAppear(_ animated: Bool) {
             super.viewDidAppear(animated)
-            tryAttach()
+            tryAttach(scheduleAsyncFollowUp: false)
         }
 
-        private func tryAttach() {
+        override func viewWillDisappear(_ animated: Bool) {
+            super.viewWillDisappear(animated)
+            tryAttach(scheduleAsyncFollowUp: true)
+        }
+
+        override func viewDidDisappear(_ animated: Bool) {
+            super.viewDidDisappear(animated)
+            tryAttach(scheduleAsyncFollowUp: true)
+        }
+
+        private func tryAttach(scheduleAsyncFollowUp: Bool) {
             if let nav = findNavigationController() {
                 onAttach?(nav)
+                if scheduleAsyncFollowUp {
+                    DispatchQueue.main.async { [weak self, weak nav] in
+                        guard let self, let nav else { return }
+                        self.onAttach?(nav)
+                    }
+                }
             } else {
                 DispatchQueue.main.async { [weak self] in
                     guard let self, let nav = self.findNavigationController() else { return }
@@ -478,7 +592,7 @@ private struct PureReadInteractivePopEnabler: UIViewControllerRepresentable {
             }
         }
 
-        private func findNavigationController() -> UINavigationController? {
+        func findNavigationController() -> UINavigationController? {
             if let nav = navigationController { return nav }
             var current = parent
             while let p = current {
@@ -495,17 +609,17 @@ private struct PureReadInteractivePopEnabler: UIViewControllerRepresentable {
         weak var edgePanGesture: UIPanGestureRecognizer?
         weak var bubbleView: PureReadEdgeBackBubbleView?
         var onRootEdgeBack: (@MainActor () -> Void)?
-        private var activeIsRightEdge = false
+        private var touchStartLocation: CGPoint?
+        private var pendingEdgeSide: PureReadEdgeBackSide?
+        private var activeEdgeSide: PureReadEdgeBackSide = .left
         private var wasArmed = false
         private let triggerThreshold: CGFloat = 58
-        private let edgeZoneWidth: CGFloat = 18
 
         @MainActor
         func attach(to nav: UINavigationController) {
             guard let hostView = nav.view else { return }
             navController = nav
-            nav.interactivePopGestureRecognizer?.isEnabled = true
-            nav.interactivePopGestureRecognizer?.delegate = self
+            ensureInteractivePopAttached(on: nav)
 
             if bubbleView == nil || bubbleView?.superview !== hostView {
                 bubbleView?.removeFromSuperview()
@@ -518,12 +632,43 @@ private struct PureReadInteractivePopEnabler: UIViewControllerRepresentable {
                 let pan = UIPanGestureRecognizer(target: self, action: #selector(handleEdgePan(_:)))
                 pan.maximumNumberOfTouches = 1
                 pan.cancelsTouchesInView = true
+                pan.delaysTouchesBegan = false
+                pan.delaysTouchesEnded = false
                 pan.delegate = self
                 hostView.addGestureRecognizer(pan)
                 edgePanGesture = pan
             }
         }
 
+        @MainActor
+        func detach() {
+            resetPendingTouch()
+            if let pan = edgePanGesture {
+                pan.view?.removeGestureRecognizer(pan)
+                edgePanGesture = nil
+            }
+            bubbleView?.removeFromSuperview()
+            bubbleView = nil
+        }
+
+        @MainActor
+        private func ensureInteractivePopAttached(on nav: UINavigationController) {
+            guard let pop = nav.interactivePopGestureRecognizer else { return }
+            if !pop.isEnabled {
+                pop.isEnabled = true
+            }
+            if pop.delegate !== self {
+                pop.delegate = self
+            }
+        }
+
+        @MainActor
+        private func resetPendingTouch() {
+            touchStartLocation = nil
+            pendingEdgeSide = nil
+        }
+
+        @MainActor
         private func isSuppressed(for nav: UINavigationController) -> Bool {
             if nav.presentedViewController != nil { return true }
             if nav.presentingViewController == nil && PureReadEdgeBackSettings.suppressGlobalEdgeBack {
@@ -532,10 +677,59 @@ private struct PureReadInteractivePopEnabler: UIViewControllerRepresentable {
             return false
         }
 
+        @MainActor
         private func canGoBack(in nav: UINavigationController) -> Bool {
             nav.viewControllers.count > 1 || nav.presentingViewController != nil || onRootEdgeBack != nil
         }
 
+        @MainActor
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            guard let nav = navController, let hostView = nav.view else { return false }
+            ensureInteractivePopAttached(on: nav)
+            let suppressed = isSuppressed(for: nav)
+
+            if gestureRecognizer === nav.interactivePopGestureRecognizer {
+                guard nav.viewControllers.count > 1,
+                      nav.transitionCoordinator == nil,
+                      !suppressed,
+                      !PureReadEdgeBackGate.isTouchingSlider(touch) else {
+                    return false
+                }
+                let loc = touch.location(in: hostView)
+                let leadingTolerance: CGFloat = 44
+                let nearLeadingEdge = hostView.effectiveUserInterfaceLayoutDirection == .rightToLeft
+                    ? loc.x >= hostView.bounds.width - leadingTolerance
+                    : loc.x <= leadingTolerance
+                return nearLeadingEdge
+            }
+
+            if gestureRecognizer === edgePanGesture {
+                resetPendingTouch()
+                guard PureReadEdgeBackSettings.isEnabled,
+                      !suppressed,
+                      canGoBack(in: nav),
+                      nav.transitionCoordinator == nil,
+                      !PureReadEdgeBackGate.isTouchingSlider(touch) else {
+                    return false
+                }
+                let loc = touch.location(in: hostView)
+                guard let side = PureReadEdgeBackGate.detectEdgeSide(
+                    startX: loc.x,
+                    containerWidth: hostView.bounds.width,
+                    allowLeftEdge: true,
+                    allowRightEdge: PureReadEdgeBackSettings.allowBothSides
+                ) else {
+                    return false
+                }
+                touchStartLocation = loc
+                pendingEdgeSide = side
+                return true
+            }
+
+            return true
+        }
+
+        @MainActor
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
             guard let nav = navController, let hostView = nav.view, canGoBack(in: nav) else { return false }
             let dampedEnabled = PureReadEdgeBackSettings.isEnabled
@@ -544,57 +738,99 @@ private struct PureReadInteractivePopEnabler: UIViewControllerRepresentable {
                 return nav.viewControllers.count > 1 && nav.transitionCoordinator == nil && !suppressed
             }
             if let pan = gestureRecognizer as? UIPanGestureRecognizer, pan === edgePanGesture {
-                guard dampedEnabled && !suppressed else { return false }
-                let loc = pan.location(in: hostView)
-                let startX = loc.x - pan.translation(in: hostView).x
+                guard dampedEnabled && !suppressed && nav.transitionCoordinator == nil else {
+                    resetPendingTouch()
+                    return false
+                }
+                let liveLoc = pan.location(in: hostView)
+                let translation = pan.translation(in: hostView)
+                let start = touchStartLocation ?? CGPoint(x: liveLoc.x - translation.x, y: liveLoc.y - translation.y)
+                let side = pendingEdgeSide ?? PureReadEdgeBackGate.detectEdgeSide(
+                    startX: start.x,
+                    containerWidth: hostView.bounds.width,
+                    allowLeftEdge: true,
+                    allowRightEdge: PureReadEdgeBackSettings.allowBothSides
+                )
+                guard let side else {
+                    resetPendingTouch()
+                    return false
+                }
                 let vel = pan.velocity(in: hostView)
-                guard abs(vel.x) > abs(vel.y) * 1.15 else { return false }
-                if nav.viewControllers.count == 1 && startX <= edgeZoneWidth && vel.x > 0 {
-                    activeIsRightEdge = false
-                    return true
+                guard PureReadEdgeBackGate.shouldBeginEdgeSwipe(
+                    side: side,
+                    start: start,
+                    current: liveLoc,
+                    velocity: vel
+                ) else {
+                    resetPendingTouch()
+                    return false
                 }
-                if PureReadEdgeBackSettings.allowBothSides
-                    && startX >= hostView.bounds.width - edgeZoneWidth
-                    && vel.x < 0 {
-                    activeIsRightEdge = true
-                    return true
-                }
-                return false
+                activeEdgeSide = side
+                return true
             }
             return true
         }
 
+        @MainActor
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRequireFailureOf otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            guard let nav = navController,
+                  gestureRecognizer === edgePanGesture,
+                  otherGestureRecognizer === nav.interactivePopGestureRecognizer else {
+                return false
+            }
+            // 二级及以上页面左边缘优先交由系统 interactivePopGestureRecognizer，仅在其未触发时由阻尼手势无缝兜底。
+            return nav.viewControllers.count > 1 && pendingEdgeSide == .left
+        }
+
+        @MainActor
         func gestureRecognizer(
             _ gestureRecognizer: UIGestureRecognizer,
             shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
         ) -> Bool {
             guard let nav = navController,
                   !isSuppressed(for: nav),
-                  canGoBack(in: nav),
-                  let pan = gestureRecognizer as? UIPanGestureRecognizer,
-                  pan === edgePanGesture,
-                  let hostView = nav.view,
-                  otherGestureRecognizer is UIPanGestureRecognizer,
-                  otherGestureRecognizer !== pan else {
+                  canGoBack(in: nav) else {
                 return false
             }
-            guard pan.numberOfTouches > 0 else { return false }
-            let loc = pan.location(in: hostView)
-            let startX = loc.x - pan.translation(in: hostView).x
-            let onLeft = nav.viewControllers.count == 1 && startX <= edgeZoneWidth
-            let onRight = PureReadEdgeBackSettings.allowBothSides && startX >= hostView.bounds.width - edgeZoneWidth
-            return onLeft || onRight
+            if gestureRecognizer === nav.interactivePopGestureRecognizer {
+                return nav.viewControllers.count > 1
+                    && nav.transitionCoordinator == nil
+                    && otherGestureRecognizer !== gestureRecognizer
+                    && otherGestureRecognizer !== edgePanGesture
+                    && otherGestureRecognizer is UIPanGestureRecognizer
+            }
+            guard let pan = gestureRecognizer as? UIPanGestureRecognizer,
+                  pan === edgePanGesture,
+                  PureReadEdgeBackSettings.isEnabled,
+                  pendingEdgeSide != nil,
+                  pan.numberOfTouches > 0,
+                  otherGestureRecognizer is UIPanGestureRecognizer,
+                  otherGestureRecognizer !== pan,
+                  otherGestureRecognizer !== nav.interactivePopGestureRecognizer else {
+                return false
+            }
+            return true
         }
 
         @MainActor @objc func handleEdgePan(_ gesture: UIPanGestureRecognizer) {
             guard let nav = navController, let hostView = nav.view, canGoBack(in: nav) else {
                 bubbleView?.hideAnimated()
+                resetPendingTouch()
                 return
             }
-            let isRight = activeIsRightEdge
-            let translation = gesture.translation(in: hostView)
-            let rawPull = isRight ? -translation.x : translation.x
+            let side = activeEdgeSide
+            let isRight = side == .right
             let location = gesture.location(in: hostView)
+            let translation = gesture.translation(in: hostView)
+            let rawPull = PureReadEdgeBackGate.pullDistance(
+                side: side,
+                startX: touchStartLocation?.x,
+                currentX: location.x,
+                translationX: translation.x
+            )
             let armed = rawPull >= triggerThreshold
 
             switch gesture.state {
@@ -603,7 +839,7 @@ private struct PureReadInteractivePopEnabler: UIViewControllerRepresentable {
                 PRHaptics.prepare()
                 if let bubble = bubbleView {
                     hostView.bringSubviewToFront(bubble)
-                    bubble.update(anchorY: location.y, rawPull: max(0, rawPull), armed: armed, isRightEdge: isRight, containerSize: hostView.bounds.size)
+                    bubble.update(anchorY: location.y, rawPull: rawPull, armed: armed, isRightEdge: isRight, containerSize: hostView.bounds.size)
                 }
             case .changed:
                 if armed != wasArmed {
@@ -612,14 +848,22 @@ private struct PureReadInteractivePopEnabler: UIViewControllerRepresentable {
                 }
                 if let bubble = bubbleView {
                     hostView.bringSubviewToFront(bubble)
-                    bubble.update(anchorY: location.y, rawPull: max(0, rawPull), armed: armed, isRightEdge: isRight, containerSize: hostView.bounds.size)
+                    bubble.update(anchorY: location.y, rawPull: rawPull, armed: armed, isRightEdge: isRight, containerSize: hostView.bounds.size)
                 }
             case .ended:
                 let velocity = gesture.velocity(in: hostView).x
-                let quickFlick = isRight ? (velocity < -480 && rawPull > 24) : (velocity > 480 && rawPull > 24)
+                let shouldBack = PureReadEdgeBackGate.shouldCommitBack(
+                    side: side,
+                    pullDistance: rawPull,
+                    velocityX: velocity,
+                    distanceThreshold: triggerThreshold,
+                    flickVelocityThreshold: 480,
+                    flickMinPull: 24
+                )
                 bubbleView?.hideAnimated()
                 wasArmed = false
-                if armed || quickFlick {
+                resetPendingTouch()
+                if shouldBack {
                     if nav.viewControllers.count > 1 {
                         nav.popViewController(animated: true)
                     } else if nav.presentingViewController != nil {
@@ -631,6 +875,7 @@ private struct PureReadInteractivePopEnabler: UIViewControllerRepresentable {
             case .cancelled, .failed:
                 bubbleView?.hideAnimated()
                 wasArmed = false
+                resetPendingTouch()
             default:
                 break
             }
@@ -657,13 +902,17 @@ private struct PureReadInteractivePopEnabler: UIViewControllerRepresentable {
         uiViewController.onAttach = { [coord = context.coordinator] nav in
             coord.attach(to: nav)
         }
-        if let nav = uiViewController.navigationController {
+        if let nav = uiViewController.findNavigationController() {
             context.coordinator.attach(to: nav)
         }
     }
+
+    static func dismantleUIViewController(_ uiViewController: HostViewController, coordinator: Coordinator) {
+        coordinator.detach()
+    }
 }
 
-/// 用于模态/阅读器等独立全屏页面的侧边阻尼返回宿主（平滑回调触发退出动画，绝不吞噬正文翻页）。
+/// 用于模态/阅读器等独立全屏页面的侧边阻尼返回宿主（透传点击不遮挡边缘按钮，平滑回调触发退出动画，绝不吞噬正文翻页）。
 struct PureReadDampedEdgeBackOverlay: UIViewRepresentable {
     var enabled: Bool = true
     var allowRightEdge: Bool = true
@@ -675,72 +924,208 @@ struct PureReadDampedEdgeBackOverlay: UIViewRepresentable {
         var allowRightEdge: Bool = true
         var onProgress: ((CGFloat) -> Void)?
         var onTriggerBack: () -> Void
+        weak var overlayView: OverlayHostView?
         weak var bubbleView: PureReadEdgeBackBubbleView?
+        weak var gestureHostView: UIView?
+        weak var owningViewController: UIViewController?
         weak var edgePanGesture: UIPanGestureRecognizer?
-        private var activeIsRightEdge = false
+        private var touchStartLocation: CGPoint?
+        private var pendingEdgeSide: PureReadEdgeBackSide?
+        private var activeEdgeSide: PureReadEdgeBackSide = .left
         private var wasArmed = false
         private let triggerThreshold: CGFloat = 62
-        private let edgeZoneWidth: CGFloat = 18
 
         init(onTriggerBack: @escaping () -> Void) {
             self.onTriggerBack = onTriggerBack
         }
 
-        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        @MainActor
+        func attach(to hostView: UIView?, owningVC: UIViewController?) {
+            owningViewController = owningVC
+            guard let hostView else {
+                detach()
+                return
+            }
+            if gestureHostView === hostView, let pan = edgePanGesture, pan.view === hostView {
+                pan.isEnabled = enabled && PureReadEdgeBackSettings.isEnabled
+                return
+            }
+            detach()
+            gestureHostView = hostView
+            owningViewController = owningVC
+            let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+            pan.maximumNumberOfTouches = 1
+            pan.cancelsTouchesInView = true
+            pan.delaysTouchesBegan = false
+            pan.delaysTouchesEnded = false
+            pan.isEnabled = enabled && PureReadEdgeBackSettings.isEnabled
+            pan.delegate = self
+            hostView.addGestureRecognizer(pan)
+            edgePanGesture = pan
+        }
+
+        @MainActor
+        func detach() {
+            resetPendingTouch()
+            if let pan = edgePanGesture {
+                pan.view?.removeGestureRecognizer(pan)
+                edgePanGesture = nil
+            }
+            gestureHostView = nil
+            owningViewController = nil
+            bubbleView?.hideAnimated()
+        }
+
+        @MainActor
+        private func resetPendingTouch() {
+            touchStartLocation = nil
+            pendingEdgeSide = nil
+        }
+
+        @MainActor
+        private var hasPresentedModal: Bool {
+            owningViewController?.presentedViewController != nil
+                || owningViewController?.navigationController?.presentedViewController != nil
+        }
+
+        @MainActor
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            guard gestureRecognizer === edgePanGesture else { return true }
+            resetPendingTouch()
             guard enabled && PureReadEdgeBackSettings.isEnabled,
-                  let pan = gestureRecognizer as? UIPanGestureRecognizer,
-                  let host = pan.view else {
+                  !hasPresentedModal,
+                  let host = gestureHostView,
+                  !PureReadEdgeBackGate.isTouchingSlider(touch) else {
                 return false
             }
-            let loc = pan.location(in: host)
-            let startX = loc.x - pan.translation(in: host).x
+            let loc = touch.location(in: host)
+            guard let side = PureReadEdgeBackGate.detectEdgeSide(
+                startX: loc.x,
+                containerWidth: host.bounds.width,
+                allowLeftEdge: true,
+                allowRightEdge: allowRightEdge && PureReadEdgeBackSettings.allowBothSides
+            ) else {
+                return false
+            }
+            touchStartLocation = loc
+            pendingEdgeSide = side
+            return true
+        }
+
+        @MainActor
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard enabled && PureReadEdgeBackSettings.isEnabled,
+                  !hasPresentedModal,
+                  let pan = gestureRecognizer as? UIPanGestureRecognizer,
+                  pan === edgePanGesture,
+                  let host = pan.view else {
+                resetPendingTouch()
+                return false
+            }
+            let liveLoc = pan.location(in: host)
+            let translation = pan.translation(in: host)
+            let start = touchStartLocation ?? CGPoint(x: liveLoc.x - translation.x, y: liveLoc.y - translation.y)
+            let side = pendingEdgeSide ?? PureReadEdgeBackGate.detectEdgeSide(
+                startX: start.x,
+                containerWidth: host.bounds.width,
+                allowLeftEdge: true,
+                allowRightEdge: allowRightEdge && PureReadEdgeBackSettings.allowBothSides
+            )
+            guard let side else {
+                resetPendingTouch()
+                return false
+            }
             let vel = pan.velocity(in: host)
-            guard abs(vel.x) > abs(vel.y) * 1.15 else { return false }
-            if startX <= edgeZoneWidth && vel.x > 0 {
-                activeIsRightEdge = false
-                return true
+            guard PureReadEdgeBackGate.shouldBeginEdgeSwipe(
+                side: side,
+                start: start,
+                current: liveLoc,
+                velocity: vel
+            ) else {
+                resetPendingTouch()
+                return false
             }
-            if allowRightEdge && PureReadEdgeBackSettings.allowBothSides
-                && startX >= host.bounds.width - edgeZoneWidth
-                && vel.x < 0 {
-                activeIsRightEdge = true
-                return true
+            activeEdgeSide = side
+            return true
+        }
+
+        @MainActor
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            guard enabled && PureReadEdgeBackSettings.isEnabled,
+                  !hasPresentedModal,
+                  let pan = gestureRecognizer as? UIPanGestureRecognizer,
+                  pan === edgePanGesture,
+                  pendingEdgeSide != nil,
+                  pan.numberOfTouches > 0,
+                  otherGestureRecognizer is UIPanGestureRecognizer,
+                  otherGestureRecognizer !== pan else {
+                return false
             }
-            return false
+            return true
         }
 
         @MainActor @objc func handlePan(_ gesture: UIPanGestureRecognizer) {
-            guard let host = gesture.view else { return }
-            let isRight = activeIsRightEdge
-            let translation = gesture.translation(in: host)
-            let rawPull = isRight ? -translation.x : translation.x
+            guard let host = gesture.view else {
+                bubbleView?.hideAnimated()
+                resetPendingTouch()
+                return
+            }
+            let side = activeEdgeSide
+            let isRight = side == .right
             let loc = gesture.location(in: host)
+            let translation = gesture.translation(in: host)
+            let rawPull = PureReadEdgeBackGate.pullDistance(
+                side: side,
+                startX: touchStartLocation?.x,
+                currentX: loc.x,
+                translationX: translation.x
+            )
             let armed = rawPull >= triggerThreshold
+            let bubbleContainer = overlayView ?? host
+            let bubbleLoc = overlayView.map { $0.convert(loc, from: host) } ?? loc
 
             switch gesture.state {
             case .began:
                 wasArmed = false
                 PRHaptics.prepare()
-                bubbleView?.update(anchorY: loc.y, rawPull: max(0, rawPull), armed: armed, isRightEdge: isRight, containerSize: host.bounds.size)
+                if let bubble = bubbleView {
+                    bubbleContainer.bringSubviewToFront(bubble)
+                    bubble.update(anchorY: bubbleLoc.y, rawPull: rawPull, armed: armed, isRightEdge: isRight, containerSize: bubbleContainer.bounds.size)
+                }
             case .changed:
                 if armed != wasArmed {
                     wasArmed = armed
                     PRHaptics.tap(intensity: armed ? 0.85 : 0.45)
                 }
-                bubbleView?.update(anchorY: loc.y, rawPull: max(0, rawPull), armed: armed, isRightEdge: isRight, containerSize: host.bounds.size)
+                if let bubble = bubbleView {
+                    bubbleContainer.bringSubviewToFront(bubble)
+                    bubble.update(anchorY: bubbleLoc.y, rawPull: rawPull, armed: armed, isRightEdge: isRight, containerSize: bubbleContainer.bounds.size)
+                }
                 onProgress?(max(0, min(1, rawPull / 140)))
             case .ended:
                 let velocity = gesture.velocity(in: host).x
-                let quickFlick = isRight ? (velocity < -520 && rawPull > 26) : (velocity > 520 && rawPull > 26)
+                let shouldBack = PureReadEdgeBackGate.shouldCommitBack(
+                    side: side,
+                    pullDistance: rawPull,
+                    velocityX: velocity,
+                    distanceThreshold: triggerThreshold,
+                    flickVelocityThreshold: 520,
+                    flickMinPull: 26
+                )
                 bubbleView?.hideAnimated()
                 wasArmed = false
+                resetPendingTouch()
                 onProgress?(0)
-                if armed || quickFlick {
+                if shouldBack {
                     onTriggerBack()
                 }
             case .cancelled, .failed:
                 bubbleView?.hideAnimated()
                 wasArmed = false
+                resetPendingTouch()
                 onProgress?(0)
             default:
                 break
@@ -748,47 +1133,76 @@ struct PureReadDampedEdgeBackOverlay: UIViewRepresentable {
         }
     }
 
-    final class PassThroughEdgeView: UIView {
-        var isOverlayEnabled: Bool = true
-        var allowRightEdge: Bool = true
-        override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
-            guard isOverlayEnabled && PureReadEdgeBackSettings.isEnabled else { return nil }
-            let edgeWidth: CGFloat = 16
-            if point.x <= edgeWidth { return self }
-            if allowRightEdge && PureReadEdgeBackSettings.allowBothSides && point.x >= bounds.width - edgeWidth {
-                return self
+    final class OverlayHostView: UIView {
+        var onHostResolved: ((UIView?, UIViewController?) -> Void)?
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            isUserInteractionEnabled = false
+            backgroundColor = .clear
+        }
+
+        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window != nil {
+                let resolved = resolveHost()
+                onHostResolved?(resolved.0, resolved.1)
+            } else {
+                onHostResolved?(nil, nil)
             }
-            return nil
+        }
+
+        func resolveHost() -> (UIView?, UIViewController?) {
+            var responder: UIResponder? = next
+            while let current = responder {
+                if let vc = current as? UIViewController, let host = vc.view {
+                    return (host, vc)
+                }
+                responder = current.next
+            }
+            return (superview, nil)
         }
     }
 
     func makeCoordinator() -> Coordinator { Coordinator(onTriggerBack: onTriggerBack) }
 
-    func makeUIView(context: Context) -> PassThroughEdgeView {
-        let view = PassThroughEdgeView()
-        view.backgroundColor = .clear
-        view.isOverlayEnabled = enabled
-        view.allowRightEdge = allowRightEdge
+    func makeUIView(context: Context) -> OverlayHostView {
+        let view = OverlayHostView()
         let bubble = PureReadEdgeBackBubbleView()
         view.addSubview(bubble)
+        context.coordinator.overlayView = view
         context.coordinator.bubbleView = bubble
-
-        let pan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePan(_:)))
-        pan.maximumNumberOfTouches = 1
-        pan.cancelsTouchesInView = false
-        pan.delegate = context.coordinator
-        view.addGestureRecognizer(pan)
-        context.coordinator.edgePanGesture = pan
-        return view
-    }
-
-    func updateUIView(_ uiView: PassThroughEdgeView, context: Context) {
-        uiView.isOverlayEnabled = enabled
-        uiView.allowRightEdge = allowRightEdge
         context.coordinator.enabled = enabled
         context.coordinator.allowRightEdge = allowRightEdge
         context.coordinator.onProgress = onProgress
         context.coordinator.onTriggerBack = onTriggerBack
+        view.onHostResolved = { [coord = context.coordinator] host, vc in
+            coord.attach(to: host, owningVC: vc)
+        }
+        return view
+    }
+
+    func updateUIView(_ uiView: OverlayHostView, context: Context) {
+        context.coordinator.overlayView = uiView
+        context.coordinator.enabled = enabled
+        context.coordinator.allowRightEdge = allowRightEdge
+        context.coordinator.onProgress = onProgress
+        context.coordinator.onTriggerBack = onTriggerBack
+        uiView.onHostResolved = { [coord = context.coordinator] host, vc in
+            coord.attach(to: host, owningVC: vc)
+        }
+        if uiView.window != nil {
+            let resolved = uiView.resolveHost()
+            context.coordinator.attach(to: resolved.0, owningVC: resolved.1)
+        }
+        context.coordinator.edgePanGesture?.isEnabled = enabled && PureReadEdgeBackSettings.isEnabled
+    }
+
+    static func dismantleUIView(_ uiView: OverlayHostView, coordinator: Coordinator) {
+        uiView.onHostResolved = nil
+        coordinator.detach()
     }
 }
 
@@ -1275,76 +1689,6 @@ protocol ReaderPageCurlRigProtocol: AnyObject {
 extension ReaderPageCurlRigProtocol {
     func layout(fraction rawFraction: CGFloat) {
         layout(fraction: rawFraction, anchorY: nil)
-    }
-}
-
-/// 对话配音角色性别分类。
-enum DialogueGender: String, Codable, CaseIterable, Hashable, Sendable {
-    case male = "男"
-    case female = "女"
-    case unknown = "未知"
-}
-
-/// 对话配音角色年龄段分类。
-enum DialogueAge: String, Codable, CaseIterable, Hashable, Sendable {
-    case child, teen, young, adult, elder, unknown
-
-    var label: String {
-        switch self {
-        case .child: return "儿童"
-        case .teen: return "少年"
-        case .young: return "青年"
-        case .adult: return "成年"
-        case .elder: return "老年"
-        case .unknown: return "未知"
-        }
-    }
-}
-
-/// 音色候选项。
-struct DialogueVoiceOption: Identifiable, Hashable, Sendable {
-    let id: String
-    let name: String
-    let gender: DialogueGender
-    var defaultGender: DialogueGender?
-
-    init(id: String, name: String, gender: DialogueGender, defaultGender: DialogueGender? = nil) {
-        self.id = id
-        self.name = name
-        self.gender = gender
-        self.defaultGender = defaultGender
-    }
-}
-
-/// 对话角色配音名册数据结构。
-enum DialogueAIStore {
-    struct CharacterInfo: Codable, Hashable, Sendable {
-        var name: String
-        var sex: DialogueGender
-
-        init(name: String, sex: DialogueGender = .unknown) {
-            self.name = name
-            self.sex = sex
-        }
-    }
-
-    struct Role: Codable, Hashable, Sendable {
-        var character: CharacterInfo
-        var gender: DialogueGender?
-        var age: DialogueAge
-        var voices: [String: String]
-
-        init(
-            character: CharacterInfo,
-            gender: DialogueGender? = nil,
-            age: DialogueAge = .unknown,
-            voices: [String: String] = [:]
-        ) {
-            self.character = character
-            self.gender = gender
-            self.age = age
-            self.voices = voices
-        }
     }
 }
 

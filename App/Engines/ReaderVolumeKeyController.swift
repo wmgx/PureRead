@@ -65,7 +65,8 @@ final class ReaderVolumeKeyController: ObservableObject {
             self.sceneIsActive = sceneIsActive
         }
         if let window { preferredWindow = window }
-        reconcileActivation(restoreVolumeOnDeactivate: !suspended)
+        let restoreOnDeactivate = !isSuspended || !isEnabled || !self.sceneIsActive
+        reconcileActivation(restoreVolumeOnDeactivate: restoreOnDeactivate)
     }
 
     func activate() {
@@ -94,10 +95,10 @@ final class ReaderVolumeKeyController: ObservableObject {
         let clamped = min(max(current, Self.minBaselineVolume), Self.maxBaselineVolume)
         baselineVolume = clamped
         if abs(clamped - current) > 0.005 {
-            savedOriginalVolume = current
+            if savedOriginalVolume == nil {
+                savedOriginalVolume = current
+            }
             resetSliderToBaseline(clamped, allowDeferredRetry: true)
-        } else {
-            savedOriginalVolume = nil
         }
 
         kvoBridge.start(on: session) { [weak self] newVolume, oldVolume in
@@ -119,14 +120,35 @@ final class ReaderVolumeKeyController: ObservableObject {
         let wasActive = isActive
         isActive = false
 
-        let originalToRestore = restoreVolume ? savedOriginalVolume : nil
-        savedOriginalVolume = nil
+        let originalToRestore: Float?
+        if restoreVolume {
+            originalToRestore = savedOriginalVolume
+            savedOriginalVolume = nil
+        } else {
+            originalToRestore = nil
+        }
 
-        if let original = originalToRestore, let slider = volumeViewHost.slider() {
-            slider.setValue(original, animated: false)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
-                guard let self, self.lifecycleGeneration == generation, !self.isActive else { return }
-                self.volumeViewHost.detach()
+        if let original = originalToRestore {
+            volumeViewHost.attachIfNeeded(in: preferredWindow)
+            if let slider = volumeViewHost.slider() {
+                slider.setValue(original, animated: false)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+                    guard let self, self.lifecycleGeneration == generation, !self.isActive else { return }
+                    self.volumeViewHost.detach()
+                }
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                    guard let self, self.lifecycleGeneration == generation, !self.isActive else { return }
+                    if let slider = self.volumeViewHost.slider() {
+                        slider.setValue(original, animated: false)
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+                            guard let self, self.lifecycleGeneration == generation, !self.isActive else { return }
+                            self.volumeViewHost.detach()
+                        }
+                    } else {
+                        self.volumeViewHost.detach()
+                    }
+                }
             }
         } else {
             volumeViewHost.detach()
@@ -149,7 +171,7 @@ final class ReaderVolumeKeyController: ObservableObject {
             } else {
                 volumeViewHost.attachIfNeeded(in: preferredWindow)
             }
-        } else if isActive {
+        } else if isActive || (restoreVolumeOnDeactivate && savedOriginalVolume != nil) {
             deactivate(restoreVolume: restoreVolumeOnDeactivate)
         }
     }
@@ -234,6 +256,7 @@ final class ReaderVolumeKeyController: ObservableObject {
 /// SwiftUI modifier that wires hardware volume-button page turning into a reader view.
 struct ReaderVolumeKeyModifier: ViewModifier {
     let isSuspended: Bool
+    var enabledOverride: Bool? = nil
     let onTurnPage: (Int) -> Void
 
     @AppStorage(ReaderVolumeKeyController.enabledStorageKey) private var enabled = false
@@ -241,12 +264,16 @@ struct ReaderVolumeKeyModifier: ViewModifier {
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var controller = ReaderVolumeKeyController()
 
+    private var effectiveEnabled: Bool {
+        enabledOverride ?? enabled
+    }
+
     func body(content: Content) -> some View {
         content
             .background {
                 ReaderVolumeKeyAnchor(
                     controller: controller,
-                    enabled: enabled,
+                    enabled: effectiveEnabled,
                     isSuspended: isSuspended,
                     invertDirection: invertDirection,
                     sceneIsActive: scenePhase == .active,
@@ -256,6 +283,7 @@ struct ReaderVolumeKeyModifier: ViewModifier {
             }
             .onAppear { sync() }
             .onChange(of: enabled) { _ in sync() }
+            .onChange(of: enabledOverride) { _ in sync() }
             .onChange(of: invertDirection) { _ in sync() }
             .onChange(of: isSuspended) { _ in sync() }
             .onChange(of: scenePhase) { _ in sync() }
@@ -265,7 +293,7 @@ struct ReaderVolumeKeyModifier: ViewModifier {
     private func sync() {
         controller.onTurnPage = onTurnPage
         controller.update(
-            enabled: enabled,
+            enabled: effectiveEnabled,
             suspended: isSuspended,
             invertDirection: invertDirection,
             sceneIsActive: scenePhase == .active
@@ -276,9 +304,10 @@ struct ReaderVolumeKeyModifier: ViewModifier {
 extension View {
     func readerVolumeKeyTurning(
         isSuspended: Bool,
+        enabledOverride: Bool? = nil,
         onTurnPage: @escaping (Int) -> Void
     ) -> some View {
-        modifier(ReaderVolumeKeyModifier(isSuspended: isSuspended, onTurnPage: onTurnPage))
+        modifier(ReaderVolumeKeyModifier(isSuspended: isSuspended, enabledOverride: enabledOverride, onTurnPage: onTurnPage))
     }
 }
 

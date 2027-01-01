@@ -58,47 +58,30 @@ struct PureReadCompanionQuote: View {
     }
 }
 
-/// 胶囊式能力切换按钮（对齐主流 AI 应用的联网搜索 / 推测开关体验）。
-struct PureReadCompanionSwitch: View {
+/// 可直接点的问题：一行文字加细分隔线，空白页和回答后的追问共用。
+struct PureReadCompanionQuestionRow: View {
     let title: String
-    var icon: String? = nil
-    let isOn: Bool
     let action: () -> Void
 
     var body: some View {
-        Button {
-            PRHaptics.selection()
-            action()
-        } label: {
-            HStack(spacing: 4) {
-                if let icon {
-                    Image(systemName: icon)
-                        .font(.system(size: 11, weight: .semibold))
-                }
+        Button(action: action) {
+            HStack(spacing: PRSpacing.xs) {
                 Text(title)
-                    .font(.caption.weight(.medium))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.85)
+                    .font(.subheadline)
+                    .foregroundStyle(ReadingTheme.ink)
+                    .multilineTextAlignment(.leading)
+                Spacer(minLength: PRSpacing.xs)
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(ReadingTheme.companionMuted.opacity(0.7))
             }
-            .foregroundStyle(isOn ? ReadingTheme.companionBlue : ReadingTheme.companionMuted)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(
-                isOn ? ReadingTheme.companionBlueSoft : ReadingTheme.companionChip.opacity(0.45),
-                in: Capsule()
-            )
-            .overlay {
-                Capsule()
-                    .strokeBorder(
-                        isOn ? ReadingTheme.companionBlue.opacity(0.38) : ReadingTheme.companionBorder,
-                        lineWidth: 0.75
-                    )
-            }
-            .frame(minHeight: 44)
+            .padding(.vertical, PRSpacing.xs)
+            .frame(minHeight: 46)
             .contentShape(Rectangle())
         }
-        .accessibilityLabel(title)
-        .accessibilityValue(isOn ? "已开启" : "已关闭")
+        .overlay(alignment: .top) {
+            Rectangle().fill(ReadingTheme.companionBorder).frame(height: 0.5)
+        }
     }
 }
 

@@ -755,30 +755,48 @@ final class WiFiTransferServer: @unchecked Sendable {
         return components.queryItems?.first(where: { $0.name == name })?.value
     }
 
-    private func isAuthorized(_ request: WiFiHTTPRequest) -> Bool {
+    private enum AuthCheckResult {
+        case authorized
+        case missingToken
+        case invalidToken
+        case lockedOut(remainingSeconds: Int)
+    }
+
+    private func evaluateAuthorization(_ request: WiFiHTTPRequest, countMissingAsFailure: Bool) -> AuthCheckResult {
         tokenLock.lock()
         guard let expectedToken = _accessToken else {
             tokenLock.unlock()
-            return true
+            return .authorized
         }
         let now = Date()
         if let lockedUntil = authLockedUntil, now < lockedUntil {
+            let remaining = max(1, Int(ceil(lockedUntil.timeIntervalSince(now))))
             tokenLock.unlock()
-            return false
+            return .lockedOut(remainingSeconds: remaining)
         }
         tokenLock.unlock()
 
         if allowLoopbackWithoutToken && request.isLoopbackClient {
-            return true
+            return .authorized
         }
         let providedHeader = request.headers["x-pureread-token"]?.trimmingCharacters(in: .whitespacesAndNewlines)
         let providedQuery = Self.queryParameter("token", in: request.path)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if providedHeader == expectedToken || providedQuery == expectedToken {
+        let provided: String? = (providedHeader?.isEmpty == false)
+            ? providedHeader
+            : ((providedQuery?.isEmpty == false) ? providedQuery : nil)
+
+        if provided == expectedToken {
             tokenLock.lock()
             consecutiveAuthFailures = 0
             authLockedUntil = nil
             tokenLock.unlock()
-            return true
+            return .authorized
+        }
+
+        // 仅当客户端显式提交了错误配对码，或在需要强制计数（如未鉴权 /upload）时才累计爆破失败次数；
+        // 未填写配对码的 /status 轮询绝不触发锁定或配对码轮换。
+        if provided == nil && !countMissingAsFailure {
+            return .missingToken
         }
 
         // 防爆破：连续 5 次配对码错误后锁定 60 秒并自动轮换新配对码
@@ -796,7 +814,7 @@ final class WiFiTransferServer: @unchecked Sendable {
         if let rotated {
             onTokenRotated?(rotated)
         }
-        return false
+        return .invalidToken
     }
 
     private func handleRequest(
@@ -830,14 +848,22 @@ final class WiFiTransferServer: @unchecked Sendable {
                 completion(WiFiHTTPResponse(statusCode: 403, reason: "Forbidden", contentType: "application/json; charset=utf-8", body: Self.jsonError("拒绝跨站访问")))
                 return
             }
-            guard isAuthorized(request) else {
-                completion(WiFiHTTPResponse(statusCode: 401, reason: "Unauthorized", contentType: "application/json; charset=utf-8", body: Self.jsonError("请输入手机端显示的 6 位配对码")))
-                return
+            let authRequired = accessToken != nil
+            switch evaluateAuthorization(request, countMissingAsFailure: false) {
+            case .authorized:
+                let snapshot = statusItems
+                let payload = StatusPayload(ok: true, authRequired: authRequired, authorized: true, files: snapshot)
+                let data = (try? JSONEncoder().encode(payload)) ?? Data("{\"ok\":true,\"authRequired\":false,\"authorized\":true,\"files\":[]}".utf8)
+                completion(WiFiHTTPResponse(statusCode: 200, reason: "OK", contentType: "application/json; charset=utf-8", body: data))
+            case .missingToken:
+                let payload = StatusPayload(ok: true, authRequired: true, authorized: false, files: [])
+                let data = (try? JSONEncoder().encode(payload)) ?? Data("{\"ok\":true,\"authRequired\":true,\"authorized\":false,\"files\":[]}".utf8)
+                completion(WiFiHTTPResponse(statusCode: 200, reason: "OK", contentType: "application/json; charset=utf-8", body: data))
+            case .invalidToken:
+                completion(WiFiHTTPResponse(statusCode: 401, reason: "Unauthorized", contentType: "application/json; charset=utf-8", body: Self.jsonError("配对码无效，请核对手机端 6 位配对码")))
+            case .lockedOut(let remaining):
+                completion(WiFiHTTPResponse(statusCode: 429, reason: "Too Many Requests", contentType: "application/json; charset=utf-8", body: Self.jsonError("多次配对码错误，请 \(remaining) 秒后使用手机端新配对码重试")))
             }
-            let snapshot = statusItems
-            let payload = StatusPayload(ok: true, files: snapshot)
-            let data = (try? JSONEncoder().encode(payload)) ?? Data("{\"ok\":true,\"files\":[]}".utf8)
-            completion(WiFiHTTPResponse(statusCode: 200, reason: "OK", contentType: "application/json; charset=utf-8", body: data))
             return
         }
 
@@ -847,12 +873,16 @@ final class WiFiTransferServer: @unchecked Sendable {
                 completion(WiFiHTTPResponse(statusCode: 403, reason: "Forbidden", contentType: "application/json; charset=utf-8", body: Self.jsonError("拒绝跨站上传请求")))
                 return
             }
-            guard isAuthorized(request) else {
+            switch evaluateAuthorization(request, countMissingAsFailure: true) {
+            case .authorized:
+                handleUpload(request: request, completion: completion)
+            case .missingToken, .invalidToken:
                 if let bodyURL = request.bodyFileURL { try? FileManager.default.removeItem(at: bodyURL) }
                 completion(WiFiHTTPResponse(statusCode: 401, reason: "Unauthorized", contentType: "application/json; charset=utf-8", body: Self.jsonError("配对码无效，请核对手机端 6 位配对码")))
-                return
+            case .lockedOut(let remaining):
+                if let bodyURL = request.bodyFileURL { try? FileManager.default.removeItem(at: bodyURL) }
+                completion(WiFiHTTPResponse(statusCode: 429, reason: "Too Many Requests", contentType: "application/json; charset=utf-8", body: Self.jsonError("多次配对码错误，请 \(remaining) 秒后使用手机端新配对码重试")))
             }
-            handleUpload(request: request, completion: completion)
             return
         }
 
@@ -976,6 +1006,8 @@ final class WiFiTransferServer: @unchecked Sendable {
 
     private struct StatusPayload: Encodable {
         let ok: Bool
+        let authRequired: Bool
+        let authorized: Bool
         let files: [WiFiTransferStatusItem]
     }
 
@@ -1031,9 +1063,8 @@ final class WiFiTransferServer: @unchecked Sendable {
         <p class="sub">拖拽或选择文件即可直接传输到本机书架，支持多文件连续上传（单文件最大 128 MB）。</p>
         <div class="chips">
           <span class="chip">TXT / EPUB / PDF / CBZ / MOBI / AZW3 / DOCX / MD / HTML 电子书</span>
-          <span class="chip">JSON 书源 / 规则 / 朗读</span>
-          <span class="chip">TTF / OTF / TTC 字体</span>
-          <span class="chip">ZIP 备份包</span>
+          <span class="chip">JSON 书源 / 净化规则 / 在线朗读</span>
+          <span class="chip">ZIP 备份包 / 书籍压缩包</span>
         </div>
       </header>
       <div id="tokenBox" class="item" style="display:none;margin-bottom:16px">
@@ -1049,7 +1080,7 @@ final class WiFiTransferServer: @unchecked Sendable {
         <p class="drop-title">将文件拖到这里</p>
         <p class="drop-hint">或点击下方按钮从电脑 / 手机中选择多个文件</p>
         <button id="pickBtn" class="btn" type="button">选择文件上传</button>
-        <input id="fileInput" type="file" multiple accept=".txt,.epub,.pdf,.cbz,.md,.markdown,.html,.htm,.docx,.mobi,.azw3,.json,.ttf,.otf,.ttc,.zip">
+        <input id="fileInput" type="file" multiple accept=".txt,.epub,.pdf,.cbz,.md,.markdown,.html,.htm,.docx,.mobi,.azw3,.prc,.json,.zip">
       </div>
       <div class="section-title">传输记录</div>
       <div id="list" class="list"><div class="empty">暂无传输记录</div></div>
@@ -1098,17 +1129,28 @@ final class WiFiTransferServer: @unchecked Sendable {
       }).join('');
     }
     async function refreshStatus(){
+      if(requiresToken&&!authToken){tokenBox.style.display='block';return;}
       try{
         const headers=authToken?{'X-PureRead-Token':authToken}:{};
         const res=await fetch('/status',{cache:'no-store',headers});
-        if(res.status===401){if(requiresToken)tokenBox.style.display='block';return;}
+        if(res.status===401||res.status===429){if(requiresToken)tokenBox.style.display='block';return;}
         if(!res.ok)return;
         const json=await res.json();
+        if(json.authRequired&&!json.authorized){tokenBox.style.display='block';return;}
+        if(requiresToken&&json.authorized){tokenBox.style.display='none';}
         if(Array.isArray(json.files)){serverItems=json.files;render();}
       }catch(e){}
     }
     function uploadOne(file){
       return new Promise(resolve=>{
+        if(requiresToken&&!authToken){
+          tokenBox.style.display='block';
+          tokenInput.focus();
+          activeItems.unshift({filename:file.name,byteCount:file.size,uploading:false,succeeded:false,status:'需验证',progress:0,message:'请先输入手机端 6 位配对码'});
+          render();
+          resolve();
+          return;
+        }
         const entry={filename:file.name,byteCount:file.size,uploading:true,succeeded:true,status:'上传中 0%',progress:0,message:''};
         activeItems.unshift(entry);
         render();

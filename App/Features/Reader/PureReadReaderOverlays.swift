@@ -19,6 +19,7 @@ struct PureReadChangeSourceSheet: View {
     let onSwitchCompleted: (PureReadBook, [PureReadChapter], Int) -> Void
 
     @State private var candidates: [PureReadSearchResult] = []
+    @State private var filteredOutRawCount: Int = 0
     @State private var latenciesMs: [String: Int] = [:]
     @State private var searchedSourceCount: Int = 0
     @State private var totalSearchableSourceCount: Int = 0
@@ -74,12 +75,18 @@ struct PureReadChangeSourceSheet: View {
                         .padding(.vertical, 8)
                     } else if candidates.isEmpty {
                         VStack(alignment: .leading, spacing: 6) {
-                            Text("暂未找到其它可用书源")
+                            Text(filteredOutRawCount > 0 ? "未找到同名可用书源" : "暂未找到其它可用书源")
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle(ReadingTheme.ink)
-                            Text(enabledSources.isEmpty ? "请先在「我的 → 书源管理」导入或启用书源。" : "可点击右上角刷新重试，或在书源管理中补充更多书源。")
-                                .font(.caption)
-                                .foregroundStyle(ReadingTheme.secondaryInk)
+                            Text(
+                                enabledSources.isEmpty
+                                    ? "请先在「我的 → 书源管理」导入或启用书源。"
+                                    : (filteredOutRawCount > 0
+                                        ? "已自动过滤 \(filteredOutRawCount) 条与《\(currentBook.name)》不匹配的书源结果，可点击右上角刷新重试，或在书源管理中补充更多书源。"
+                                        : "可点击右上角刷新重试，或在书源管理中补充更多书源。")
+                            )
+                            .font(.caption)
+                            .foregroundStyle(ReadingTheme.secondaryInk)
                         }
                         .padding(.vertical, 6)
                     } else {
@@ -141,7 +148,11 @@ struct PureReadChangeSourceSheet: View {
     private func candidateRow(_ item: PureReadSearchResult) -> some View {
         let isCurrent = item.sourceID == currentBook.origin && item.bookUrl == currentBook.bookUrl
         let isSwitchingThis = switchingID == item.id
-        let host = URL(string: item.sourceID)?.host ?? item.sourceID
+        let extractedHost = PureReadSourceDeduplication.extractHost(from: item.sourceID)
+        let host = extractedHost.isEmpty ? item.sourceID : extractedHost
+        let normalizedTargetTitle = PureReadSearchQuery(keyword: currentBook.name).normalized
+        let normalizedItemTitle = PureReadSearchQuery(keyword: item.title).normalized
+        let titleDiffers = !normalizedItemTitle.isEmpty && !normalizedTargetTitle.isEmpty && normalizedItemTitle != normalizedTargetTitle
 
         return Button {
             guard !isCurrent, switchingID == nil else { return }
@@ -167,17 +178,30 @@ struct PureReadChangeSourceSheet: View {
                         }
                     }
                     HStack(spacing: 6) {
+                        Text("《\(item.title)》")
+                            .font(.caption.weight(titleDiffers ? .semibold : .medium))
+                            .foregroundStyle(titleDiffers ? ReadingTheme.statusWarning : ReadingTheme.ink)
+                            .lineLimit(1)
+                        if titleDiffers {
+                            Text("书名不同")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(ReadingTheme.statusWarning)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(ReadingTheme.statusWarning.opacity(0.14), in: Capsule())
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
                         if !item.author.isEmpty {
                             Text(item.author)
                                 .font(.caption)
                                 .foregroundStyle(ReadingTheme.secondaryInk)
                                 .lineLimit(1)
                         }
-                        Text(host)
-                            .font(.caption2)
-                            .foregroundStyle(ReadingTheme.tertiaryInk)
-                            .lineLimit(1)
                     }
+                    Text(host)
+                        .font(.caption2)
+                        .foregroundStyle(ReadingTheme.tertiaryInk)
+                        .lineLimit(1)
                     if let latest = item.latestChapter, !latest.isEmpty {
                         Text("最新：\(latest)")
                             .font(.caption)
@@ -227,6 +251,7 @@ struct PureReadChangeSourceSheet: View {
         let sources = searchableSources
         guard !targetName.isEmpty, !sources.isEmpty else {
             candidates = []
+            filteredOutRawCount = 0
             latenciesMs = [:]
             searchedSourceCount = 0
             totalSearchableSourceCount = sources.count
@@ -237,12 +262,19 @@ struct PureReadChangeSourceSheet: View {
         let generation = UUID()
         searchGeneration = generation
         candidates = []
+        filteredOutRawCount = 0
         latenciesMs = [:]
         searchedSourceCount = 0
         totalSearchableSourceCount = sources.count
         isSearching = true
 
         let targetAuthor = currentBook.author
+        let titleQuery = PureReadSearchQuery(keyword: targetName)
+        let placeholderAuthors: Set<String> = ["未知", "未知作者", "佚名", "不详", "无", "unknown", "none"]
+        let normalizedTargetAuthor: String = {
+            let norm = PureReadSearchQuery(keyword: targetAuthor).normalized
+            return placeholderAuthors.contains(norm) ? "" : norm
+        }()
         let concurrency = container.searchConcurrency
         let sourceService = container.sourceService
 
@@ -259,23 +291,83 @@ struct PureReadChangeSourceSheet: View {
             var measuredLatencies: [String: Int] = [:]
             var completed = 0
             var lastFlush = Date.distantPast
-            var flushedHitCount = 0
+            var flushedCandidateCount = 0
+
+            enum AuthorMatch: Int, Comparable {
+                case exact = 0
+                case compatible = 1
+                case unknown = 2
+                case mismatch = 3
+
+                static func < (lhs: Self, rhs: Self) -> Bool {
+                    lhs.rawValue < rhs.rawValue
+                }
+            }
+
+            func evaluateAuthorMatch(_ hitAuthor: String) -> AuthorMatch {
+                guard !normalizedTargetAuthor.isEmpty else { return .unknown }
+                let normHit = PureReadSearchQuery(keyword: hitAuthor).normalized
+                guard !normHit.isEmpty, !placeholderAuthors.contains(normHit) else { return .unknown }
+                if normHit == normalizedTargetAuthor {
+                    return .exact
+                }
+                if (normHit.count >= 2 && normalizedTargetAuthor.contains(normHit))
+                    || (normalizedTargetAuthor.count >= 2 && normHit.contains(normalizedTargetAuthor)) {
+                    return .compatible
+                }
+                return .mismatch
+            }
 
             func rank(_ hits: [PureReadSearchResult], latencies: [String: Int]) -> [PureReadSearchResult] {
-                let filtered = hits.filter { hit in
-                    hit.title.localizedCaseInsensitiveContains(targetName)
-                        || targetName.localizedCaseInsensitiveContains(hit.title)
+                var matched: [(hit: PureReadSearchResult, relevance: PureReadSearchRelevance, authorMatch: AuthorMatch)] = []
+                matched.reserveCapacity(hits.count)
+
+                for hit in hits {
+                    // 仅对书名评估关联度（清空作者/简介），避免仅命中作者或简介的无关书混入换源列表
+                    let titleOnlyHit = PureReadSearchResult(
+                        bookUrl: hit.bookUrl,
+                        title: hit.title,
+                        author: "",
+                        sourceID: hit.sourceID,
+                        sourceName: hit.sourceName
+                    )
+                    let rel = PureReadSearchAggregator<PureReadSearchResult>.evaluateRelevance(
+                        hit: titleOnlyHit,
+                        query: titleQuery
+                    )
+                    guard rel.tier == .exactTitle
+                        || rel.tier == .titlePrefix
+                        || rel.tier == .titleContains
+                        || rel.tier == .titleStrongPartial else {
+                        continue
+                    }
+                    let authorMatch = evaluateAuthorMatch(hit.author)
+                    if authorMatch == .mismatch {
+                        continue
+                    }
+                    matched.append((hit: hit, relevance: rel, authorMatch: authorMatch))
                 }
-                return (filtered.isEmpty ? hits : filtered).sorted { lhs, rhs in
-                    let lExact = lhs.title == targetName && (targetAuthor.isEmpty || lhs.author.contains(targetAuthor))
-                    let rExact = rhs.title == targetName && (targetAuthor.isEmpty || rhs.author.contains(targetAuthor))
-                    if lExact != rExact { return lExact }
-                    if lhs.originCount != rhs.originCount { return lhs.originCount > rhs.originCount }
-                    let lMs = latencies[lhs.sourceID] ?? Int.max
-                    let rMs = latencies[rhs.sourceID] ?? Int.max
+
+                // 绝不兜底展示无关书：若无匹配项，直接返回空数组并由空状态提示用户
+                return matched.sorted { lhs, rhs in
+                    if lhs.relevance.tier != rhs.relevance.tier {
+                        return lhs.relevance.tier < rhs.relevance.tier
+                    }
+                    if lhs.authorMatch != rhs.authorMatch {
+                        return lhs.authorMatch < rhs.authorMatch
+                    }
+                    if lhs.relevance.detailScore != rhs.relevance.detailScore {
+                        return lhs.relevance.detailScore > rhs.relevance.detailScore
+                    }
+                    if lhs.hit.originCount != rhs.hit.originCount {
+                        return lhs.hit.originCount > rhs.hit.originCount
+                    }
+                    let lMs = latencies[lhs.hit.sourceID] ?? Int.max
+                    let rMs = latencies[rhs.hit.sourceID] ?? Int.max
                     if lMs != rMs { return lMs < rMs }
-                    return lhs.sourceName < rhs.sourceName
+                    return lhs.hit.sourceName < rhs.hit.sourceName
                 }
+                .map(\.hit)
             }
 
             for await outcome in stream {
@@ -289,18 +381,23 @@ struct PureReadChangeSourceSheet: View {
                     }
                 }
                 let now = Date()
-                let firstBatchArrived = flushedHitCount == 0 && !rawHits.isEmpty
-                if firstBatchArrived || now.timeIntervalSince(lastFlush) >= 0.15 {
-                    lastFlush = now
-                    flushedHitCount = rawHits.count
+                let shouldCheckFirstBatch = flushedCandidateCount == 0 && !rawHits.isEmpty
+                if shouldCheckFirstBatch || now.timeIntervalSince(lastFlush) >= 0.15 {
                     let ranked = rank(rawHits, latencies: measuredLatencies)
-                    let snapLatencies = measuredLatencies
-                    let snapCompleted = completed
-                    await MainActor.run {
-                        guard self.searchGeneration == generation else { return }
-                        self.candidates = ranked
-                        self.latenciesMs = snapLatencies
-                        self.searchedSourceCount = snapCompleted
+                    let firstMatchedArrived = flushedCandidateCount == 0 && !ranked.isEmpty
+                    if firstMatchedArrived || now.timeIntervalSince(lastFlush) >= 0.15 {
+                        lastFlush = now
+                        flushedCandidateCount = ranked.count
+                        let filteredOut = max(0, rawHits.count - ranked.count)
+                        let snapLatencies = measuredLatencies
+                        let snapCompleted = completed
+                        await MainActor.run {
+                            guard self.searchGeneration == generation else { return }
+                            self.candidates = ranked
+                            self.filteredOutRawCount = filteredOut
+                            self.latenciesMs = snapLatencies
+                            self.searchedSourceCount = snapCompleted
+                        }
                     }
                 }
             }
@@ -314,11 +411,13 @@ struct PureReadChangeSourceSheet: View {
                 return
             }
             let finalRanked = rank(rawHits, latencies: measuredLatencies)
+            let finalFilteredOut = max(0, rawHits.count - finalRanked.count)
             let finalLatencies = measuredLatencies
             let finalCompleted = completed
             await MainActor.run {
                 guard self.searchGeneration == generation else { return }
                 self.candidates = finalRanked
+                self.filteredOutRawCount = finalFilteredOut
                 self.latenciesMs = finalLatencies
                 self.searchedSourceCount = finalCompleted
                 self.isSearching = false
@@ -807,6 +906,7 @@ struct PureReadQuickRateHalfSheet: View {
 struct PureReadQuickTimerHalfSheet: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var audio: PureReadAudioPlaybackController
+    @State private var customMinutes: Int = 25
 
     private let options: [(String, Int?)] = [
         ("关闭定时", nil),
@@ -818,52 +918,58 @@ struct PureReadQuickTimerHalfSheet: View {
     ]
 
     var body: some View {
-        VStack(spacing: 12) {
-            HStack {
-                Text("定时关闭")
-                    .font(.headline)
-                    .foregroundStyle(ReadingTheme.ink)
-                Spacer()
-                Button("完成") { dismiss() }
-                    .font(.subheadline.weight(.semibold))
-            }
-
-            VStack(spacing: 8) {
-                Button {
-                    audio.setSleepTimer(minutes: nil)
-                    audio.stopAfterCurrentChapter = true
-                    dismiss()
-                } label: {
-                    HStack {
-                        Text("播完本章停止")
-                            .font(.subheadline.weight(audio.stopAfterCurrentChapter ? .semibold : .regular))
-                            .foregroundStyle(ReadingTheme.ink)
-                        Spacer()
-                        if audio.stopAfterCurrentChapter {
-                            Image(systemName: "checkmark")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(ReadingTheme.accent)
-                        }
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 12)
-                    .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        ScrollView {
+            VStack(spacing: 12) {
+                HStack {
+                    Text("定时关闭")
+                        .font(.headline)
+                        .foregroundStyle(ReadingTheme.ink)
+                    Spacer()
+                    Button("完成") { dismiss() }
+                        .font(.subheadline.weight(.semibold))
                 }
-                .buttonStyle(.plain)
 
-                ForEach(options, id: \.0) { label, mins in
-                    let active = !audio.stopAfterCurrentChapter && audio.sleepMinutesRemaining == mins
+                VStack(spacing: 8) {
+                    if let lastMins = audio.lastSleepTimerMinutes,
+                       audio.sleepMinutesRemaining != lastMins {
+                        Button {
+                            PRHaptics.selection()
+                            audio.stopAfterCurrentChapter = false
+                            audio.setSleepTimer(minutes: lastMins)
+                            Toast.show("已按上次定时设置：\(lastMins) 分钟后停止")
+                            dismiss()
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "clock.arrow.circlepath")
+                                    .font(.subheadline)
+                                    .foregroundStyle(ReadingTheme.accent)
+                                Text("上次定时 · \(lastMins) 分钟")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(ReadingTheme.ink)
+                                Spacer()
+                                Text("一键开启")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(ReadingTheme.accent)
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 12)
+                            .background(ReadingTheme.accentSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
+
                     Button {
-                        audio.stopAfterCurrentChapter = false
-                        audio.setSleepTimer(minutes: mins)
+                        audio.setSleepTimer(minutes: nil)
+                        audio.stopAfterCurrentChapter = true
+                        Toast.show("将在本章朗读结束后自动停止")
                         dismiss()
                     } label: {
                         HStack {
-                            Text(label)
-                                .font(.subheadline.weight(active ? .semibold : .regular))
+                            Text("播完本章停止")
+                                .font(.subheadline.weight(audio.stopAfterCurrentChapter ? .semibold : .regular))
                                 .foregroundStyle(ReadingTheme.ink)
                             Spacer()
-                            if active {
+                            if audio.stopAfterCurrentChapter {
                                 Image(systemName: "checkmark")
                                     .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(ReadingTheme.accent)
@@ -874,13 +980,79 @@ struct PureReadQuickTimerHalfSheet: View {
                         .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
                     .buttonStyle(.plain)
+
+                    ForEach(options, id: \.0) { label, mins in
+                        let active = !audio.stopAfterCurrentChapter && audio.sleepMinutesRemaining == mins
+                        Button {
+                            audio.stopAfterCurrentChapter = false
+                            audio.setSleepTimer(minutes: mins)
+                            dismiss()
+                        } label: {
+                            HStack {
+                                Text(label)
+                                    .font(.subheadline.weight(active ? .semibold : .regular))
+                                    .foregroundStyle(ReadingTheme.ink)
+                                Spacer()
+                                if active {
+                                    Image(systemName: "checkmark")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(ReadingTheme.accent)
+                                }
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 12)
+                            .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("自定义时长")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(ReadingTheme.ink)
+                            Spacer()
+                            Text("\(customMinutes) 分钟")
+                                .font(.subheadline.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(ReadingTheme.accent)
+                        }
+                        HStack(spacing: 12) {
+                            Slider(
+                                value: Binding(
+                                    get: { Double(customMinutes) },
+                                    set: { customMinutes = max(5, min(180, Int(($0 / 5).rounded()) * 5)) }
+                                ),
+                                in: 5...180,
+                                step: 5
+                            )
+                            .tint(ReadingTheme.accent)
+
+                            Button("启动") {
+                                PRHaptics.selection()
+                                audio.stopAfterCurrentChapter = false
+                                audio.setSleepTimer(minutes: customMinutes)
+                                Toast.show("已定时 \(customMinutes) 分钟后停止")
+                                dismiss()
+                            }
+                            .font(.caption.weight(.semibold))
+                            .buttonStyle(.borderedProminent)
+                            .tint(ReadingTheme.accent)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+                    .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
             }
-            Spacer(minLength: 0)
+            .padding(18)
         }
-        .padding(18)
         .background(ReadingTheme.canvas.ignoresSafeArea())
-        .readingScrollableHalfSheet(fraction: 0.58)
+        .onAppear {
+            if let last = audio.lastSleepTimerMinutes {
+                customMinutes = max(5, min(180, last))
+            }
+        }
+        .readingScrollableHalfSheet(fraction: 0.72)
     }
 }
 
@@ -1946,6 +2118,11 @@ struct PureReadParagraphCommentSheet: View {
     @State private var isLoading = true
     @State private var isLoadingMore = false
     @State private var errorMessage: String? = nil
+    @State private var expandedReplyCommentIDs: Set<String> = []
+
+    private var isWholeChapterReview: Bool {
+        request.badge.paragraphKey == "__chapter__"
+    }
 
     private var supportedSorts: [PureReadParagraphCommentSort] {
         let configured = request.source.ruleParaComments?.supportedSorts ?? [.hot, .latest]
@@ -1983,7 +2160,7 @@ struct PureReadParagraphCommentSheet: View {
     private var headerBar: some View {
         HStack(spacing: 10) {
             HStack(spacing: 6) {
-                Text("段评")
+                Text(isWholeChapterReview ? "本章热评" : "段评")
                     .font(.headline)
                     .foregroundStyle(ReadingTheme.ink)
                 if totalCount > 0 {
@@ -2254,8 +2431,10 @@ struct PureReadParagraphCommentSheet: View {
                 .padding(.top, 1)
 
                 if !item.topReplies.isEmpty {
+                    let isExpanded = expandedReplyCommentIDs.contains(item.id)
+                    let visibleReplies = isExpanded ? item.topReplies : Array(item.topReplies.prefix(3))
                     VStack(alignment: .leading, spacing: 5) {
-                        ForEach(item.topReplies.prefix(3)) { reply in
+                        ForEach(visibleReplies) { reply in
                             HStack(alignment: .firstTextBaseline, spacing: 4) {
                                 Text("\(reply.authorName)：")
                                     .font(.caption.weight(.medium))
@@ -2267,7 +2446,21 @@ struct PureReadParagraphCommentSheet: View {
                             .lineSpacing(2)
                             .fixedSize(horizontal: false, vertical: true)
                         }
-                        if item.replyCount > item.topReplies.count {
+                        if item.topReplies.count > 3 {
+                            Button {
+                                if isExpanded {
+                                    expandedReplyCommentIDs.remove(item.id)
+                                } else {
+                                    expandedReplyCommentIDs.insert(item.id)
+                                }
+                            } label: {
+                                Text(isExpanded ? "收起回复" : "展开全部 \(item.topReplies.count) 条回复")
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(accentColor.opacity(0.9))
+                                    .padding(.top, 1)
+                            }
+                            .buttonStyle(.plain)
+                        } else if item.replyCount > item.topReplies.count {
                             Text("共 \(item.replyCount) 条回复")
                                 .font(.caption2.weight(.medium))
                                 .foregroundStyle(accentColor.opacity(0.88))
@@ -2446,5 +2639,545 @@ struct PureReadParagraphCommentSheet: View {
         ]
         let hash = abs(name.hashValue)
         return palette[hash % palette.count]
+    }
+}
+
+// MARK: - 书籍封面页（第 0 页）
+
+struct PureReadBookCoverPageView: View {
+    let book: PureReadBook
+    let totalChapters: Int
+    let currentChapterIndex: Int
+    let themeBackground: Color
+    let themeText: Color
+    let onStartReading: () -> Void
+    let onCloseReader: () -> Void
+
+    @State private var expandIntro = false
+
+    var body: some View {
+        ZStack {
+            themeBackground.ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                HStack {
+                    Button {
+                        onCloseReader()
+                    } label: {
+                        Image(systemName: "chevron.backward")
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(themeText.opacity(0.75))
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("返回书架")
+
+                    Spacer()
+
+                    Text("封面页")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(themeText.opacity(0.5))
+
+                    Spacer()
+
+                    Button {
+                        onStartReading()
+                    } label: {
+                        Text("进入正文")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(ReadingTheme.accent)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 12)
+                .padding(.top, 8)
+
+                ScrollView(showsIndicators: false) {
+                    VStack(spacing: 20) {
+                        PureReadBookCoverView(
+                            title: book.name,
+                            author: book.author,
+                            coverURL: book.resolvedCoverUrl,
+                            cornerRadius: 10
+                        )
+                        .frame(width: 148, height: 204)
+                        .shadow(color: .black.opacity(0.18), radius: 16, y: 10)
+                        .padding(.top, 20)
+
+                        VStack(spacing: 8) {
+                            Text(book.name)
+                                .font(.system(.title2, design: .serif).weight(.bold))
+                                .foregroundStyle(themeText)
+                                .multilineTextAlignment(.center)
+                                .onLongPressGesture {
+                                    UIPasteboard.general.string = book.name
+                                    PRHaptics.selection()
+                                    Toast.show("已复制书名")
+                                }
+
+                            let authorText = book.author.isEmpty ? "佚名" : book.author
+                            Text(authorText)
+                                .font(.subheadline)
+                                .foregroundStyle(themeText.opacity(0.68))
+
+                            HStack(spacing: 8) {
+                                if let cat = book.category, !cat.isEmpty {
+                                    coverMetaTag(cat)
+                                }
+                                if totalChapters > 0 {
+                                    coverMetaTag("共 \(totalChapters) 章")
+                                }
+                                if let wc = book.wordCount, !wc.isEmpty {
+                                    coverMetaTag(wc)
+                                }
+                                coverMetaTag(book.isLocal ? "本地书籍" : (book.originName.isEmpty ? "在线书源" : book.originName))
+                            }
+                            .padding(.top, 2)
+                        }
+
+                        if let intro = book.intro?.trimmingCharacters(in: .whitespacesAndNewlines), !intro.isEmpty {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("内容简介")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(themeText.opacity(0.55))
+                                Text(intro)
+                                    .font(.subheadline)
+                                    .foregroundStyle(themeText.opacity(0.84))
+                                    .lineSpacing(6)
+                                    .lineLimit(expandIntro ? nil : 5)
+                                if intro.count > 120 {
+                                    Button(expandIntro ? "收起简介" : "展开全部") {
+                                        withAnimation(PRMotion.snappy) { expandIntro.toggle() }
+                                    }
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(ReadingTheme.accent)
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(16)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(themeText.opacity(0.05), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        }
+
+                        Button {
+                            PRHaptics.tap(intensity: 0.7)
+                            onStartReading()
+                        } label: {
+                            HStack(spacing: 6) {
+                                Text(currentChapterIndex > 0 ? "继续阅读 · 第 \(currentChapterIndex + 1) 章" : "开始阅读")
+                                    .font(.subheadline.weight(.semibold))
+                                Image(systemName: "arrow.right")
+                                    .font(.caption.weight(.bold))
+                            }
+                            .foregroundStyle(ReadingTheme.canvas)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 14)
+                            .background(ReadingTheme.accent, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        }
+                        .buttonStyle(PureReadPressStyle())
+                        .padding(.top, 4)
+
+                        Text("向左滑动即可进入正文 · 长按书名可复制")
+                            .font(.caption2)
+                            .foregroundStyle(themeText.opacity(0.42))
+                            .padding(.bottom, 24)
+                    }
+                    .padding(.horizontal, 26)
+                    .frame(maxWidth: 520)
+                    .frame(maxWidth: .infinity)
+                }
+            }
+        }
+        .gesture(
+            DragGesture(minimumDistance: 24)
+                .onEnded { val in
+                    if val.translation.width < -50 && abs(val.translation.width) > abs(val.translation.height) * 1.25 {
+                        onStartReading()
+                    }
+                }
+        )
+    }
+
+    private func coverMetaTag(_ text: String) -> some View {
+        Text(text)
+            .font(.caption2)
+            .foregroundStyle(themeText.opacity(0.66))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(themeText.opacity(0.07), in: Capsule())
+    }
+}
+
+// MARK: - 书尾完结仪式页（BookEnd）
+
+struct PureReadBookEndRitualView: View {
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var container: PureReadAppContainer
+
+    let book: PureReadBook
+    let totalChapters: Int
+    let highlightCount: Int
+    let bookmarkCount: Int
+    let themeBackground: Color
+    let themeText: Color
+    let onOpenAICompletion: (() -> Void)?
+    let onReturnToBookshelf: () -> Void
+
+    @State private var bookTotalSeconds: Int = 0
+    @State private var bookTotalWords: Int = 0
+    @State private var isMarkedFinished: Bool = false
+    @State private var reviewDraft: String = ""
+    @State private var didSaveReview: Bool = false
+    @State private var didTrimCache: Bool = false
+    @State private var sharePosterImage: UIImage? = nil
+    @State private var showPosterShare = false
+
+    private var formattedDuration: String {
+        let mins = max(1, bookTotalSeconds / 60)
+        if mins >= 60 {
+            return "\(mins / 60) 小时 \(mins % 60) 分"
+        }
+        return "\(mins) 分钟"
+    }
+
+    private var formattedWords: String {
+        if bookTotalWords >= 10_000 {
+            return String(format: "%.1f 万字", Double(bookTotalWords) / 10_000.0)
+        }
+        if bookTotalWords > 0 {
+            return "\(bookTotalWords) 字"
+        }
+        return "\(max(1, totalChapters)) 章"
+    }
+
+    var body: some View {
+        ZStack {
+            themeBackground.ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                HStack {
+                    Button {
+                        dismiss()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "chevron.backward")
+                                .font(.caption.weight(.semibold))
+                            Text("回正文")
+                                .font(.subheadline)
+                        }
+                        .foregroundStyle(themeText.opacity(0.75))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                    }
+                    .buttonStyle(.plain)
+
+                    Spacer()
+
+                    Button {
+                        onReturnToBookshelf()
+                    } label: {
+                        Text("返回书架")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(ReadingTheme.accent)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 12)
+                .padding(.top, 8)
+
+                ScrollView(showsIndicators: false) {
+                    VStack(spacing: 20) {
+                        VStack(spacing: 12) {
+                            PureReadBookCoverView(
+                                title: book.name,
+                                author: book.author,
+                                coverURL: book.resolvedCoverUrl,
+                                cornerRadius: 8
+                            )
+                            .frame(width: 96, height: 132)
+                            .shadow(color: .black.opacity(0.16), radius: 12, y: 6)
+
+                            Text("全书完")
+                                .font(.caption.weight(.semibold))
+                                .tracking(4)
+                                .foregroundStyle(ReadingTheme.coral)
+
+                            Text("恭喜读完《\(book.name)》")
+                                .font(.system(.title3, design: .serif).weight(.bold))
+                                .foregroundStyle(themeText)
+                                .multilineTextAlignment(.center)
+
+                            if !book.author.isEmpty {
+                                Text(book.author)
+                                    .font(.caption)
+                                    .foregroundStyle(themeText.opacity(0.62))
+                            }
+                        }
+                        .padding(.top, 12)
+
+                        HStack(spacing: 0) {
+                            statCell(value: bookTotalSeconds > 0 ? formattedDuration : "已读完", label: "累计阅读")
+                            Divider().frame(height: 30)
+                            statCell(value: formattedWords, label: bookTotalWords > 0 ? "阅读字数" : "全书体量")
+                            Divider().frame(height: 30)
+                            statCell(value: "\(highlightCount + bookmarkCount)", label: "划线与书签")
+                        }
+                        .padding(.vertical, 14)
+                        .background(themeText.opacity(0.05), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack {
+                                Label("写一句读后感", systemImage: "square.and.pencil")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(themeText)
+                                Spacer()
+                                if didSaveReview {
+                                    Text("已存入笔记")
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(ReadingTheme.statusHealthy)
+                                }
+                            }
+                            TextField("记录读完此刻的心情或一句话书评…", text: $reviewDraft)
+                                .font(.subheadline)
+                                .padding(10)
+                                .background(themeText.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            HStack {
+                                Spacer()
+                                Button("存为本书结语笔记") {
+                                    Task { await saveFinishReviewNote() }
+                                }
+                                .font(.caption.weight(.semibold))
+                                .disabled(reviewDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            }
+                        }
+                        .padding(14)
+                        .background(themeText.opacity(0.05), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+                        VStack(spacing: 10) {
+                            Button {
+                                PRHaptics.selection()
+                                sharePosterImage = renderFinishPoster()
+                                showPosterShare = sharePosterImage != nil
+                            } label: {
+                                Label("生成读完纪念海报", systemImage: "photo.on.rectangle.angled")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(ReadingTheme.canvas)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 13)
+                                    .background(ReadingTheme.accent, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            }
+                            .buttonStyle(PureReadPressStyle())
+
+                            HStack(spacing: 10) {
+                                Button {
+                                    Task { await markBookFinished() }
+                                } label: {
+                                    Label(isMarkedFinished ? "已标记读完" : "标记已读完", systemImage: isMarkedFinished ? "checkmark.circle.fill" : "checkmark.circle")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(isMarkedFinished ? ReadingTheme.statusHealthy : themeText)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 12)
+                                        .background(themeText.opacity(0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(isMarkedFinished)
+
+                                Button {
+                                    Task {
+                                        let allIndices = Set(0..<max(0, totalChapters))
+                                        let result = await container.chapterCacheStore.removeReadDownloads(
+                                            bookUrl: book.bookUrl,
+                                            readIndices: allIndices,
+                                            currentChapterIndex: max(0, totalChapters) + 1
+                                        )
+                                        didTrimCache = true
+                                        if result.removedCount > 0 {
+                                            let mb = Double(result.freedBytes) / 1_048_576.0
+                                            Toast.show(String(format: "已清理 %d 章缓存，释放 %.1f MB（保留笔记与书签）", result.removedCount, mb))
+                                        } else {
+                                            Toast.show("本书当前暂无可清理的已下载章节缓存")
+                                        }
+                                    }
+                                } label: {
+                                    Label(didTrimCache ? "缓存已瘦身" : "瘦身本书缓存", systemImage: didTrimCache ? "checkmark" : "sparkles.rectangle.stack")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(didTrimCache ? ReadingTheme.statusHealthy : themeText)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 12)
+                                        .background(themeText.opacity(0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(didTrimCache)
+                            }
+
+                            if let onOpenAICompletion {
+                                Button {
+                                    dismiss()
+                                    onOpenAICompletion()
+                                } label: {
+                                    Label("查看 AI 全书解读", systemImage: "sparkles")
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(ReadingTheme.companionBlue)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 12)
+                                        .background(ReadingTheme.companionChip.opacity(0.65), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.bottom, 32)
+                    }
+                    .padding(.horizontal, 22)
+                    .frame(maxWidth: 520)
+                    .frame(maxWidth: .infinity)
+                }
+            }
+        }
+        .sheet(isPresented: $showPosterShare) {
+            if let img = sharePosterImage {
+                PureReadActivityShareSheet(items: [img])
+            }
+        }
+        .task {
+            isMarkedFinished = (book.status == .finished)
+            let snap = await container.statsStore.snapshot()
+            if let entry = snap.topBooks.first(where: { $0.bookUrl == book.bookUrl }) {
+                bookTotalSeconds = entry.totalSeconds
+                bookTotalWords = entry.totalWords
+            }
+        }
+    }
+
+    private func statCell(value: String, label: String) -> some View {
+        VStack(spacing: 4) {
+            Text(value)
+                .font(.subheadline.weight(.bold).monospacedDigit())
+                .foregroundStyle(themeText)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+            Text(label)
+                .font(.caption2)
+                .foregroundStyle(themeText.opacity(0.55))
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private func markBookFinished() async {
+        var updated = book
+        updated.status = .finished
+        updated.lastReadAt = Date()
+        await container.upsertBook(updated)
+        isMarkedFinished = true
+        Toast.show("已将《\(book.name)》标记为已读完")
+    }
+
+    private func saveFinishReviewNote() async {
+        let trimmed = reviewDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let hl = ReadingHighlight(
+            bookUrl: book.bookUrl,
+            bookName: book.name,
+            bookAuthor: book.author,
+            chapterIndex: max(0, totalChapters - 1),
+            chapterTitle: "全书完结感言",
+            startOffset: 0,
+            length: 0,
+            quote: "《\(book.name)》读完纪念",
+            note: trimmed,
+            tags: ["读完感言"],
+            color: .amber,
+            style: .marker
+        )
+        try? await container.highlightStore.upsert(hl)
+        didSaveReview = true
+        reviewDraft = ""
+        Toast.show("已保存读后感至笔记与摘录")
+    }
+
+    private func renderFinishPoster() -> UIImage? {
+        let size = CGSize(width: 720, height: 1020)
+        let renderer = UIGraphicsImageRenderer(size: size)
+        return renderer.image { ctx in
+            let rect = CGRect(origin: .zero, size: size)
+            UIColor(red: 0.97, green: 0.95, blue: 0.91, alpha: 1).setFill()
+            ctx.fill(rect)
+
+            let border = UIBezierPath(roundedRect: rect.insetBy(dx: 36, dy: 36), cornerRadius: 20)
+            UIColor(red: 0.16, green: 0.16, blue: 0.16, alpha: 0.15).setStroke()
+            border.lineWidth = 1.5
+            border.stroke()
+
+            let ink = UIColor(red: 0.14, green: 0.14, blue: 0.14, alpha: 1)
+            let muted = UIColor(red: 0.42, green: 0.41, blue: 0.39, alpha: 1)
+            let accent = UIColor(red: 0.76, green: 0.32, blue: 0.24, alpha: 1)
+
+            let centerPara = NSMutableParagraphStyle()
+            centerPara.alignment = .center
+            centerPara.lineSpacing = 8
+
+            let tagAttr: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 22, weight: .semibold),
+                .foregroundColor: accent,
+                .kern: 6,
+                .paragraphStyle: centerPara
+            ]
+            NSString(string: "完 结 纪 念").draw(in: CGRect(x: 64, y: 110, width: size.width - 128, height: 40), withAttributes: tagAttr)
+
+            let titleFont = UIFont(name: "Songti SC", size: 46) ?? UIFont.boldSystemFont(ofSize: 42)
+            let titleAttr: [NSAttributedString.Key: Any] = [
+                .font: titleFont,
+                .foregroundColor: ink,
+                .paragraphStyle: centerPara
+            ]
+            NSString(string: "《\(book.name)》").draw(in: CGRect(x: 72, y: 185, width: size.width - 144, height: 150), withAttributes: titleAttr)
+
+            let authorAttr: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 24, weight: .regular),
+                .foregroundColor: muted,
+                .paragraphStyle: centerPara
+            ]
+            if !book.author.isEmpty {
+                NSString(string: book.author).draw(in: CGRect(x: 72, y: 340, width: size.width - 144, height: 40), withAttributes: authorAttr)
+            }
+
+            let summaryLines = [
+                "阅读时长：\(bookTotalSeconds > 0 ? formattedDuration : "已完结")",
+                "全书体量：\(formattedWords)",
+                "沉淀记录：\(highlightCount) 条划线 · \(bookmarkCount) 个书签"
+            ].joined(separator: "\n")
+            let summaryAttr: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 24, weight: .medium),
+                .foregroundColor: ink.withAlphaComponent(0.85),
+                .paragraphStyle: centerPara
+            ]
+            NSString(string: summaryLines).draw(in: CGRect(x: 80, y: 450, width: size.width - 160, height: 180), withAttributes: summaryAttr)
+
+            let quoteText = reviewDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !quoteText.isEmpty {
+                let quoteAttr: [NSAttributedString.Key: Any] = [
+                    .font: UIFont.italicSystemFont(ofSize: 22),
+                    .foregroundColor: muted,
+                    .paragraphStyle: centerPara
+                ]
+                NSString(string: "“\(quoteText)”").draw(in: CGRect(x: 90, y: 660, width: size.width - 180, height: 160), withAttributes: quoteAttr)
+            }
+
+            let df = DateFormatter()
+            df.dateFormat = "yyyy.MM.dd"
+            let footerAttr: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 20, weight: .medium),
+                .foregroundColor: muted.withAlphaComponent(0.75),
+                .paragraphStyle: centerPara
+            ]
+            NSString(string: "PureRead 纯阅 · \(df.string(from: Date()))").draw(
+                in: CGRect(x: 64, y: size.height - 110, width: size.width - 128, height: 36),
+                withAttributes: footerAttr
+            )
+        }
     }
 }

@@ -42,6 +42,7 @@ final class PureReadSourceManager: ObservableObject {
     /// 派生索引缓存
     @Published private(set) var membershipsBySubscriptionID: [String: [PureReadSubscriptionMembership]] = [:]
     @Published private(set) var subscriptionIDsBySourceURL: [String: [String]] = [:]
+    @Published private(set) var duplicateNameCountBySourceURL: [String: Int] = [:]
 
     /// 后台体检状态（独立于页面生命周期）
     @Published private(set) var isHealthChecking: Bool = false
@@ -113,6 +114,7 @@ final class PureReadSourceManager: ObservableObject {
     ) async {
         self.sources = sources
         rebuildBookshelfUsageIndex(publicBooks: publicBooks, privateBooks: privateBooks)
+        rebuildDuplicateIndexes()
 
         let library = libraryStore
         let telemetry = telemetryStore
@@ -182,6 +184,13 @@ final class PureReadSourceManager: ObservableObject {
         subscriptionIDsBySourceURL = bySource
     }
 
+    private func rebuildDuplicateIndexes() {
+        duplicateNameCountBySourceURL = PureReadSourceDeduplication.duplicateNameCounts(
+            for: sources,
+            mode: .smartNormalized
+        )
+    }
+
     private func rebuildHealthSummaries() {
         let now = Date()
         var next: [String: PureReadSourceHealthSummary] = [:]
@@ -220,6 +229,13 @@ final class PureReadSourceManager: ObservableObject {
     func isMutedByDisabledSubscription(sourceURL: String) -> Bool {
         guard let state = localStates[sourceURL] else { return false }
         guard state.userEnabled && !state.isStandaloneLocal else { return false }
+        let ownerSubs = subscriptions(for: sourceURL)
+        return !ownerSubs.isEmpty && !ownerSubs.contains(where: \.enabled)
+    }
+
+    /// 判断书源若仅打开 `userEnabled` 而不提升为本地独立源时，是否仍会被停用订阅静音。
+    func wouldBeMutedByDisabledSubscriptions(sourceURL: String) -> Bool {
+        if localStates[sourceURL]?.isStandaloneLocal == true { return false }
         let ownerSubs = subscriptions(for: sourceURL)
         return !ownerSubs.isEmpty && !ownerSubs.contains(where: \.enabled)
     }
@@ -329,22 +345,75 @@ final class PureReadSourceManager: ObservableObject {
         }.count
     }
 
-    func duplicateEnabledHostURLs() -> Set<String> {
-        var hostBuckets: [String: [String]] = [:]
-        for src in sources where src.enabled {
-            let host = src.host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            guard !host.isEmpty else { continue }
-            hostBuckets[host, default: []].append(src.bookSourceUrl)
+    func displayHost(for source: PureReadBookSource) -> String {
+        PureReadSourceDeduplication.displayHost(for: source)
+    }
+
+    func normalizedSiteKey(for source: PureReadBookSource) -> String {
+        PureReadSourceDeduplication.normalizedSiteKey(for: source)
+    }
+
+    func normalizedNameKey(for source: PureReadBookSource) -> String {
+        PureReadSourceDeduplication.normalizedNameKey(for: source.bookSourceName, mode: .smartNormalized)
+    }
+
+    func sameNameCount(for sourceURL: String) -> Int {
+        duplicateNameCountBySourceURL[sourceURL] ?? 1
+    }
+
+    private func buildDuplicateEvaluations(now: Date = Date()) -> [String: PureReadSourceDuplicateEvaluation] {
+        var evals: [String: PureReadSourceDuplicateEvaluation] = [:]
+        evals.reserveCapacity(sources.count)
+        for src in sources {
+            let url = src.bookSourceUrl
+            evals[url] = PureReadSourceDuplicateEvaluation(
+                sourceURL: url,
+                healthGrade: healthSummary(for: url).grade,
+                priorityScore: smartPriorityScore(for: src, now: now),
+                isInUse: inUseSourceURLs.contains(url),
+                customOrder: src.customOrder
+            )
         }
+        return evals
+    }
+
+    func duplicateEnabledHostGroups() -> [PureReadSourceDuplicateGroup] {
+        PureReadSourceDeduplication.duplicateGroups(
+            sources: sources,
+            kind: .sameSite,
+            enabledOnly: true,
+            evaluations: buildDuplicateEvaluations()
+        )
+    }
+
+    func duplicateEnabledHostURLs() -> Set<String> {
         var result = Set<String>()
-        for urls in hostBuckets.values where urls.count > 1 {
-            result.formUnion(urls)
+        for group in duplicateEnabledHostGroups() {
+            result.formUnion(group.sourceURLs)
+        }
+        return result
+    }
+
+    func duplicateEnabledNameGroups() -> [PureReadSourceDuplicateGroup] {
+        PureReadSourceDeduplication.duplicateGroups(
+            sources: sources,
+            kind: .sameName,
+            enabledOnly: true,
+            nameMode: .smartNormalized,
+            evaluations: buildDuplicateEvaluations()
+        )
+    }
+
+    func duplicateEnabledNameURLs() -> Set<String> {
+        var result = Set<String>()
+        for group in duplicateEnabledNameGroups() {
+            result.formUnion(group.sourceURLs)
         }
         return result
     }
 
     /// 融合搜索调度策略评分与健康等级，输出「智能推荐」排序分值。
-    func smartPriorityScore(for source: PureReadBookSource) -> Double {
+    func smartPriorityScore(for source: PureReadBookSource, now: Date = Date()) -> Double {
         let url = source.bookSourceUrl
         let telemetry = telemetryProfiles[url]
         var score = scoringPolicy.priorityScore(
@@ -352,7 +421,7 @@ final class PureReadSourceManager: ObservableObject {
             telemetry: telemetry,
             isPreferred: isSourceInUse(url),
             qualityBonus: source.weight,
-            now: Date()
+            now: now
         )
         let summary = healthSummary(for: url)
         switch summary.grade {
@@ -667,11 +736,38 @@ final class PureReadSourceManager: ObservableObject {
         enabled: Bool,
         promoteToStandaloneIfMuted: Bool = false
     ) async throws {
-        try await libraryStore.batchSetSourcesUserEnabled(
-            sourceURLs: sourceURLs,
-            enabled: enabled,
-            promoteToStandaloneIfMuted: promoteToStandaloneIfMuted
-        )
+        if enabled && promoteToStandaloneIfMuted {
+            // 仅将确实处于「所属订阅全部停用」的源提升为本地独立源，避免误改变已启用订阅内书源的归属属性
+            var mutedURLs: [String] = []
+            var normalURLs: [String] = []
+            for url in sourceURLs {
+                if wouldBeMutedByDisabledSubscriptions(sourceURL: url) {
+                    mutedURLs.append(url)
+                } else {
+                    normalURLs.append(url)
+                }
+            }
+            if !normalURLs.isEmpty {
+                try await libraryStore.batchSetSourcesUserEnabled(
+                    sourceURLs: normalURLs,
+                    enabled: true,
+                    promoteToStandaloneIfMuted: false
+                )
+            }
+            if !mutedURLs.isEmpty {
+                try await libraryStore.batchSetSourcesUserEnabled(
+                    sourceURLs: mutedURLs,
+                    enabled: true,
+                    promoteToStandaloneIfMuted: true
+                )
+            }
+        } else {
+            try await libraryStore.batchSetSourcesUserEnabled(
+                sourceURLs: sourceURLs,
+                enabled: enabled,
+                promoteToStandaloneIfMuted: promoteToStandaloneIfMuted
+            )
+        }
         await notifyReloadContainer()
     }
 
@@ -813,10 +909,12 @@ final class PureReadSourceManager: ObservableObject {
                 self.healthCheckProgress = (doneCount, searchableTargets.count)
             }
             if doneCount > 0 {
+                guard self.healthCheckGeneration == gen else { return }
                 await self.saveHealthReports(merged)
+                guard self.healthCheckGeneration == gen else { return }
                 await self.refreshTelemetry()
             }
-            if !Task.isCancelled {
+            if !Task.isCancelled && self.healthCheckGeneration == gen {
                 let modeLabel = mode == .deep ? "完整体检" : "快速检测"
                 Toast.show("\(modeLabel)完成：\(usableCount) / \(searchableTargets.count) 条书源可用")
             }
@@ -830,7 +928,12 @@ final class PureReadSourceManager: ObservableObject {
     }
 
     func clearHealthReports() async {
+        // 必须先轮换 generation 再取消在途体检任务，防止旧任务退出循环后将残留结果写回复活已清空的报告
+        healthCheckGeneration = UUID()
         stopHealthCheck()
+        healthCheckTask?.cancel()
+        healthCheckTask = nil
+        healthCheckProgress = (0, 0)
         await saveHealthReports([:])
     }
 
@@ -906,34 +1009,49 @@ final class PureReadSourceManager: ObservableObject {
         return (targets.count, skipped)
     }
 
+    func planDuplicateSiteDisable(skipInUse: Bool = true) -> PureReadSourceDuplicatePlan {
+        PureReadSourceDeduplication.planDuplicateDisable(
+            sources: sources,
+            kind: .sameSite,
+            keepPerGroup: 1,
+            skipInUse: skipInUse,
+            requireAssessedAnchor: false,
+            evaluations: buildDuplicateEvaluations()
+        )
+    }
+
+    func planDuplicateNameDisable(
+        keepPerGroup: Int = 1,
+        skipInUse: Bool = true,
+        requireAssessedAnchor: Bool = true
+    ) -> PureReadSourceDuplicatePlan {
+        PureReadSourceDeduplication.planDuplicateDisable(
+            sources: sources,
+            kind: .sameName,
+            keepPerGroup: keepPerGroup,
+            skipInUse: skipInUse,
+            requireAssessedAnchor: requireAssessedAnchor,
+            nameMode: .smartNormalized,
+            evaluations: buildDuplicateEvaluations()
+        )
+    }
+
+    @discardableResult
+    func applyDuplicateDisablePlan(
+        _ plan: PureReadSourceDuplicatePlan
+    ) async -> (disabledCount: Int, skippedInUseCount: Int, skippedUnassessedGroupCount: Int) {
+        guard !plan.urlsToDisable.isEmpty else {
+            return (0, plan.skippedInUseCount, plan.skippedUnassessedGroupCount)
+        }
+        try? await libraryStore.batchSetSourcesUserEnabled(sourceURLs: plan.urlsToDisable, enabled: false)
+        await notifyReloadContainer()
+        return (plan.urlsToDisable.count, plan.skippedInUseCount, plan.skippedUnassessedGroupCount)
+    }
+
     @discardableResult
     func disableDuplicateHostSources(skipInUse: Bool = true) async -> (disabledCount: Int, skippedInUseCount: Int) {
-        let grouped = Dictionary(grouping: sources.filter(\.enabled)) { src -> String in
-            src.host.lowercased()
-        }
-        var toDisable: [String] = []
-        var skipped = 0
-        for (host, group) in grouped where !host.isEmpty && group.count > 1 {
-            let ranked = group.sorted { lhs, rhs in
-                let lInUse = inUseSourceURLs.contains(lhs.bookSourceUrl)
-                let rInUse = inUseSourceURLs.contains(rhs.bookSourceUrl)
-                if lInUse != rInUse { return lInUse }
-                let lScore = smartPriorityScore(for: lhs)
-                let rScore = smartPriorityScore(for: rhs)
-                if abs(lScore - rScore) > 0.01 { return lScore > rScore }
-                return lhs.customOrder < rhs.customOrder
-            }
-            for dup in ranked.dropFirst() where dup.enabled {
-                if skipInUse && inUseSourceURLs.contains(dup.bookSourceUrl) {
-                    skipped += 1
-                    continue
-                }
-                toDisable.append(dup.bookSourceUrl)
-            }
-        }
-        guard !toDisable.isEmpty else { return (0, skipped) }
-        try? await libraryStore.batchSetSourcesUserEnabled(sourceURLs: toDisable, enabled: false)
-        await notifyReloadContainer()
-        return (toDisable.count, skipped)
+        let plan = planDuplicateSiteDisable(skipInUse: skipInUse)
+        let res = await applyDuplicateDisablePlan(plan)
+        return (res.disabledCount, res.skippedInUseCount)
     }
 }

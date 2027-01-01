@@ -14,6 +14,8 @@ struct PureReadSyncAndBackupView: View {
     @AppStorage("pureread.backupIncludeSecrets") private var includeSecrets = false
     @AppStorage("pureread.icloudSyncEnabled") private var iCloudSyncEnabled = true
     @AppStorage("pureread.icloudLastSyncText") private var lastICloudSyncText = "尚未同步"
+    @AppStorage("pureread.webdavAutoSyncProgress") private var webdavAutoSyncProgress = false
+    @AppStorage("pureread.webdavLastSyncText") private var lastWebDAVSyncText = "尚未同步"
 
     @State private var remoteBackups: [WebDAVEntry] = []
     @State private var isBusy = false
@@ -140,6 +142,14 @@ struct PureReadSyncAndBackupView: View {
                     .autocorrectionDisabled()
             }
 
+            Toggle("前后台切换自动通过 WebDAV 同步进度", isOn: $webdavAutoSyncProgress)
+                .tint(ReadingTheme.toggleTint)
+                .disabled(webdavURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+            if webdavAutoSyncProgress {
+                PureReadLabeledRow("上次进度同步", value: lastWebDAVSyncText)
+            }
+
             Button {
                 Task { await saveAndTestWebDAV() }
             } label: {
@@ -148,9 +158,16 @@ struct PureReadSyncAndBackupView: View {
             .disabled(isBusy || webdavURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
             Button {
+                Task { await syncWebDAVProgressNow() }
+            } label: {
+                Label("立即同步阅读进度（WebDAV 增量）", systemImage: "arrow.triangle.2.circlepath")
+            }
+            .disabled(isBusy || webdavURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+            Button {
                 Task { await uploadBackupToWebDAV() }
             } label: {
-                Label("立即上传备份到 WebDAV", systemImage: "icloud.and.arrow.up")
+                Label("立即上传完整备份到 WebDAV", systemImage: "icloud.and.arrow.up")
             }
             .disabled(isBusy || webdavURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
@@ -200,15 +217,18 @@ struct PureReadSyncAndBackupView: View {
 
     private var iCloudSection: some View {
         Section {
-            Toggle("启用 iCloud 阅读进度同步", isOn: $iCloudSyncEnabled).tint(ReadingTheme.toggleTint)
+            Toggle("启用 iCloud 阅读进度同步", isOn: $iCloudSyncEnabled)
+                .tint(ReadingTheme.toggleTint)
+                .onChange(of: iCloudSyncEnabled) { enabled in
+                    if enabled {
+                        Task { await syncICloudNow(showToast: false) }
+                    }
+                }
             if iCloudSyncEnabled {
                 PureReadLabeledRow("上次同步", value: lastICloudSyncText)
                 Button("立即同步阅读进度到 iCloud") {
                     Task {
-                        await syncICloudNow()
-                        let df = DateFormatter()
-                        df.dateFormat = "MM-dd HH:mm"
-                        lastICloudSyncText = df.string(from: Date())
+                        await syncICloudNow(showToast: true)
                     }
                 }
                 .disabled(isBusy)
@@ -217,14 +237,14 @@ struct PureReadSyncAndBackupView: View {
             Text("iCloud 跨设备进度同步")
                 .textCase(nil)
         } footer: {
-            Text("自动保留最新阅读进度。")
+            Text("开启后将在启动、回到前台及远端变更时自动同步，并保留最新阅读进度。")
         }
     }
 
     private var localBackupSection: some View {
         Section {
-            Toggle("备份包含本地书籍清单", isOn: $includeLocalBooks).tint(ReadingTheme.toggleTint)
-            Toggle("导出包含服务凭据（默认脱敏）", isOn: $includeSecrets).tint(ReadingTheme.toggleTint)
+            Toggle("备份包含本地书籍与正文文件", isOn: $includeLocalBooks).tint(ReadingTheme.toggleTint)
+            Toggle("导出包含服务与书源登录凭据（默认脱敏）", isOn: $includeSecrets).tint(ReadingTheme.toggleTint)
 
             Button("导出本地完整备份（.zip）") {
                 Task {
@@ -251,7 +271,7 @@ struct PureReadSyncAndBackupView: View {
             Text("本地 ZIP 完整备份与恢复")
                 .textCase(nil)
         } footer: {
-            Text("包含书架进度、书源、净化规则、朗读配置与划线笔记。")
+            Text("包含书架进度、本地书籍源文件与插图、AI 伴读笔记、自定义分组、书签、书源、净化规则、朗读纠音配置、阅读设置及划线笔记。")
         }
     }
 
@@ -312,24 +332,25 @@ struct PureReadSyncAndBackupView: View {
         }
     }
 
-    private func syncICloudNow() async {
+    private func syncICloudNow(showToast: Bool = true) async {
         isBusy = true
         defer { isBusy = false }
-        let res = await container.syncCoordinator.syncProgressWithICloud(localBooks: container.books)
-        for rec in res.merged {
-            if let existing = container.books.first(where: { $0.bookUrl == rec.bookUrl }),
-               rec.updatedAt > (existing.lastReadAt ?? existing.addedAt) {
-                try? await container.libraryStore.updateReadingProgress(
-                    bookUrl: rec.bookUrl,
-                    chapterIndex: rec.chapterIndex,
-                    chapterPosition: rec.chapterPosition,
-                    chapterTitle: rec.chapterTitle
-                )
-            }
+        let pushed = await container.syncICloudProgressNow(showToast: showToast)
+        statusMessage = "iCloud 已同步合并 \(pushed) 本书的阅读进度"
+    }
+
+    private func syncWebDAVProgressNow() async {
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            let acc = currentAccount
+            try await container.syncCoordinator.saveWebDAVAccount(acc)
+            let pushed = try await container.syncWebDAVProgressNow(showToast: true)
+            statusMessage = "WebDAV 已同步合并 \(pushed) 本书的阅读进度"
+        } catch {
+            statusMessage = "进度同步失败：\(error.localizedDescription)"
+            Toast.show("WebDAV 进度同步失败：\(error.localizedDescription)", kind: .warning)
         }
-        await container.reloadAll()
-        statusMessage = "iCloud 已同步合并 \(res.pushed) 本书的阅读进度"
-        Toast.show("iCloud 进度同步完成")
     }
 
     private func importLocalZIP(from url: URL) async {

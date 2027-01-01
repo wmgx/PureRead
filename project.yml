@@ -19,6 +19,7 @@ targets:
       - path: App
         excludes:
           - "Info.plist"
+          - "PureRead.entitlements"
     settings:
       base:
         PRODUCT_NAME: PureRead
@@ -27,6 +28,7 @@ targets:
         CURRENT_PROJECT_VERSION: "1"
         SWIFT_VERSION: "6.0"
         INFOPLIST_FILE: App/Info.plist
+        CODE_SIGN_ENTITLEMENTS: App/PureRead.entitlements
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         TARGETED_DEVICE_FAMILY: "1,2"
         CODE_SIGN_STYLE: Automatic

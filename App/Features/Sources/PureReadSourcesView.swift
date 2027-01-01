@@ -23,9 +23,18 @@ struct PureReadSourcesView: View {
         case inUse = "书架在用"
         case abnormal = "异常或偏慢"
         case needsLogin = "需登录"
+        case requiresWebView = "需 WebView"
+        case incompatible = "不兼容扩展"
         case conflict = "规则冲突"
         case duplicate = "同站重复"
+        case duplicateName = "同名重复"
         var id: String { rawValue }
+    }
+
+    struct DuplicateNameGovernancePrompt {
+        let top1Safe: PureReadSourceDuplicatePlan
+        let top2Safe: PureReadSourceDuplicatePlan
+        let top1Force: PureReadSourceDuplicatePlan
     }
 
     enum OriginFilter: Hashable {
@@ -67,6 +76,7 @@ struct PureReadSourcesView: View {
     @State private var pendingDeleteSource: PureReadBookSource? = nil
     @State private var pendingMutedToggleSource: PureReadBookSource? = nil
     @State private var pendingDisableUnhealthyPrompt: (all: [String], inUse: [String])? = nil
+    @State private var pendingDuplicateNamePrompt: DuplicateNameGovernancePrompt? = nil
     @State private var debuggingSource: PureReadBookSource? = nil
     @State private var loginSource: PureReadBookSource? = nil
 
@@ -94,6 +104,7 @@ struct PureReadSourcesView: View {
             pendingDeleteSource: $pendingDeleteSource,
             pendingMutedToggleSource: $pendingMutedToggleSource,
             pendingDisableUnhealthyPrompt: $pendingDisableUnhealthyPrompt,
+            pendingDuplicateNamePrompt: $pendingDuplicateNamePrompt,
             debuggingSource: $debuggingSource,
             loginSource: $loginSource
         )
@@ -124,16 +135,15 @@ private struct PureReadSourcesHubBody: View {
     @Binding var pendingDeleteSource: PureReadBookSource?
     @Binding var pendingMutedToggleSource: PureReadBookSource?
     @Binding var pendingDisableUnhealthyPrompt: (all: [String], inUse: [String])?
+    @Binding var pendingDuplicateNamePrompt: PureReadSourcesView.DuplicateNameGovernancePrompt?
     @Binding var debuggingSource: PureReadBookSource?
     @Binding var loginSource: PureReadBookSource?
 
-    private var duplicateHostURLs: Set<String> {
-        manager.duplicateEnabledHostURLs()
-    }
-
-    private var filteredSources: [PureReadBookSource] {
+    private func computeFilteredSources(
+        duplicateHostURLs: Set<String>,
+        duplicateNameURLs: Set<String>
+    ) -> [PureReadBookSource] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let dupSet = duplicateHostURLs
 
         let filtered = manager.sources.filter { src in
             let url = src.bookSourceUrl
@@ -146,11 +156,17 @@ private struct PureReadSourcesHubBody: View {
                 let g = manager.healthSummary(for: url).grade
                 guard g == .unhealthy || g == .flaky || g == .slow else { return false }
             case .needsLogin:
-                guard !(src.loginUrl ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+                guard PureReadSourceCompatibilityAnalyzer.analyze(src).requiresAuth else { return false }
+            case .requiresWebView:
+                guard PureReadSourceCompatibilityAnalyzer.analyze(src).usesWebView else { return false }
+            case .incompatible:
+                guard PureReadSourceCompatibilityAnalyzer.analyze(src).usesRhinoJVM else { return false }
             case .conflict:
                 guard manager.localState(for: url)?.hasPendingConflict == true else { return false }
             case .duplicate:
-                guard dupSet.contains(url) else { return false }
+                guard duplicateHostURLs.contains(url) else { return false }
+            case .duplicateName:
+                guard duplicateNameURLs.contains(url) else { return false }
             }
 
             switch originFilter {
@@ -171,8 +187,10 @@ private struct PureReadSourcesHubBody: View {
             guard !q.isEmpty else { return true }
             let customGrp = manager.localState(for: url)?.customGroupOverride ?? ""
             let subNames = manager.subscriptions(for: url).map(\.name).joined(separator: " ")
+            let displayHost = manager.displayHost(for: src)
             return src.bookSourceName.localizedCaseInsensitiveContains(q)
                 || src.bookSourceUrl.localizedCaseInsensitiveContains(q)
+                || displayHost.localizedCaseInsensitiveContains(q)
                 || (src.bookSourceGroup?.localizedCaseInsensitiveContains(q) ?? false)
                 || customGrp.localizedCaseInsensitiveContains(q)
                 || subNames.localizedCaseInsensitiveContains(q)
@@ -225,7 +243,14 @@ private struct PureReadSourcesHubBody: View {
     }
 
     var body: some View {
-        let currentList = filteredSources
+        let dupHostGroups = manager.duplicateEnabledHostGroups()
+        let dupHostURLs = Set(dupHostGroups.flatMap(\.sourceURLs))
+        let dupNameGroups = manager.duplicateEnabledNameGroups()
+        let dupNameURLs = Set(dupNameGroups.flatMap(\.sourceURLs))
+        let currentList = computeFilteredSources(
+            duplicateHostURLs: dupHostURLs,
+            duplicateNameURLs: dupNameURLs
+        )
         let conflicts = manager.conflictCount()
 
         VStack(spacing: 0) {
@@ -261,7 +286,11 @@ private struct PureReadSourcesHubBody: View {
                     }
                 )
             } else {
-                sourcesMainBody(filtered: currentList)
+                sourcesMainBody(
+                    filtered: currentList,
+                    duplicateHostGroups: dupHostGroups,
+                    duplicateNameGroups: dupNameGroups
+                )
             }
 
             if isSelecting {
@@ -458,17 +487,84 @@ private struct PureReadSourcesHubBody: View {
                 Text("共检测到 \(info.all.count) 条不可用书源，其中 \(info.inUse.count) 条正被书架上的书籍使用。")
             }
         }
+        .confirmationDialog(
+            "同名书源择优停用",
+            isPresented: Binding(
+                get: { pendingDuplicateNamePrompt != nil },
+                set: { if !$0 { pendingDuplicateNamePrompt = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let prompt = pendingDuplicateNamePrompt {
+                if !prompt.top1Safe.urlsToDisable.isEmpty {
+                    Button("每组留最优 1 条（停用 \(prompt.top1Safe.urlsToDisable.count) 条，推荐）") {
+                        let plan = prompt.top1Safe
+                        pendingDuplicateNamePrompt = nil
+                        Task {
+                            let res = await manager.applyDuplicateDisablePlan(plan)
+                            showDuplicateNameResultToast(res)
+                        }
+                    }
+                }
+                if !prompt.top2Safe.urlsToDisable.isEmpty {
+                    Button("每组留最优 2 条热备（停用 \(prompt.top2Safe.urlsToDisable.count) 条）") {
+                        let plan = prompt.top2Safe
+                        pendingDuplicateNamePrompt = nil
+                        Task {
+                            let res = await manager.applyDuplicateDisablePlan(plan)
+                            showDuplicateNameResultToast(res)
+                        }
+                    }
+                }
+                if !prompt.top1Safe.unassessedURLsToCheck.isEmpty && !manager.isHealthChecking {
+                    Button("先快速检测 \(prompt.top1Safe.unassessedURLsToCheck.count) 条未测同名源") {
+                        let urlSet = Set(prompt.top1Safe.unassessedURLsToCheck)
+                        let targets = manager.sources.filter { urlSet.contains($0.bookSourceUrl) }
+                        pendingDuplicateNamePrompt = nil
+                        manager.startHealthCheck(targets: targets, mode: .quick)
+                    }
+                }
+                if prompt.top1Safe.skippedUnassessedGroupCount > 0
+                    && prompt.top1Force.urlsToDisable.count > prompt.top1Safe.urlsToDisable.count {
+                    Button("含未测组强制每组留 1 条（停用 \(prompt.top1Force.urlsToDisable.count) 条）", role: .destructive) {
+                        let plan = prompt.top1Force
+                        pendingDuplicateNamePrompt = nil
+                        Task {
+                            let res = await manager.applyDuplicateDisablePlan(plan)
+                            showDuplicateNameResultToast(res)
+                        }
+                    }
+                }
+                Button("筛选查看同名分组") {
+                    statusFilter = .duplicateName
+                    pendingDuplicateNamePrompt = nil
+                }
+            }
+            Button("取消", role: .cancel) { pendingDuplicateNamePrompt = nil }
+        } message: {
+            if let prompt = pendingDuplicateNamePrompt {
+                Text(duplicateNameGovernanceMessage(for: prompt))
+            }
+        }
     }
 
     // MARK: - 主书源列表区
 
     @ViewBuilder
-    private func sourcesMainBody(filtered: [PureReadBookSource]) -> some View {
+    private func sourcesMainBody(
+        filtered: [PureReadBookSource],
+        duplicateHostGroups: [PureReadSourceDuplicateGroup],
+        duplicateNameGroups: [PureReadSourceDuplicateGroup]
+    ) -> some View {
         if manager.sources.isEmpty {
             emptySourcesView
         } else {
             VStack(spacing: 0) {
-                compactOverviewAndFilters(filtered: filtered)
+                compactOverviewAndFilters(
+                    filtered: filtered,
+                    duplicateHostGroupCount: duplicateHostGroups.count,
+                    duplicateNameGroupCount: duplicateNameGroups.count
+                )
 
                 if filtered.isEmpty {
                     VStack(spacing: PRSpacing.sm) {
@@ -486,6 +582,43 @@ private struct PureReadSourcesHubBody: View {
                         }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if statusFilter == .duplicateName || statusFilter == .duplicate {
+                    let activeGroups = statusFilter == .duplicateName ? duplicateNameGroups : duplicateHostGroups
+                    let groupedSections = buildGroupedSections(from: activeGroups, filtered: filtered)
+                    List {
+                        ForEach(Array(groupedSections.enumerated()), id: \.element.group.id) { index, item in
+                            Section {
+                                ForEach(item.sources) { source in
+                                    sourceRow(source)
+                                }
+                            } header: {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    if index == 0 {
+                                        HStack {
+                                            Text("共 \(groupedSections.count) 组 · \(filtered.count) 条\(statusFilter == .duplicateName ? "同名" : "同站")启用源")
+                                                .font(.caption.monospacedDigit())
+                                                .foregroundStyle(ReadingTheme.secondaryInk)
+                                                .textCase(nil)
+                                            Spacer()
+                                            if hasActiveFilter {
+                                                Button("清除筛选") {
+                                                    searchText = ""
+                                                    statusFilter = .all
+                                                    originFilter = .all
+                                                }
+                                                .font(.caption.weight(.medium))
+                                                .textCase(nil)
+                                            }
+                                        }
+                                        .padding(.bottom, 2)
+                                    }
+                                    duplicateGroupHeader(group: item.group, sources: item.sources)
+                                }
+                            }
+                        }
+                    }
+                    .listStyle(.insetGrouped)
+                    .readingDismissKeyboardOnScroll()
                 } else {
                     List {
                         Section {
@@ -517,6 +650,112 @@ private struct PureReadSourcesHubBody: View {
         }
     }
 
+    private func buildGroupedSections(
+        from groups: [PureReadSourceDuplicateGroup],
+        filtered: [PureReadBookSource]
+    ) -> [(group: PureReadSourceDuplicateGroup, sources: [PureReadBookSource])] {
+        var filteredByURL: [String: PureReadBookSource] = [:]
+        var filteredRankByURL: [String: Int] = [:]
+        filteredByURL.reserveCapacity(filtered.count)
+        filteredRankByURL.reserveCapacity(filtered.count)
+        for (idx, src) in filtered.enumerated() {
+            filteredByURL[src.bookSourceUrl] = src
+            filteredRankByURL[src.bookSourceUrl] = idx
+        }
+
+        let rankedSections: [(group: PureReadSourceDuplicateGroup, sources: [PureReadBookSource], bestRank: Int)] = groups.compactMap { group in
+            let members = group.sourceURLs
+                .compactMap { filteredByURL[$0] }
+                .sorted { lhs, rhs in
+                    (filteredRankByURL[lhs.bookSourceUrl] ?? Int.max)
+                        < (filteredRankByURL[rhs.bookSourceUrl] ?? Int.max)
+                }
+            guard let top = members.first else { return nil }
+            let bestRank = filteredRankByURL[top.bookSourceUrl] ?? Int.max
+            return (group, members, bestRank)
+        }
+
+        return rankedSections
+            .sorted { lhs, rhs in
+                if lhs.bestRank != rhs.bestRank {
+                    return lhs.bestRank < rhs.bestRank
+                }
+                return lhs.group.displayTitle.localizedStandardCompare(rhs.group.displayTitle) == .orderedAscending
+            }
+            .map { ($0.group, $0.sources) }
+    }
+
+    @ViewBuilder
+    private func duplicateGroupHeader(
+        group: PureReadSourceDuplicateGroup,
+        sources: [PureReadBookSource]
+    ) -> some View {
+        let usableCount = sources.reduce(0) { acc, src in
+            let g = manager.healthSummary(for: src.bookSourceUrl).grade
+            return acc + ((g == .healthy || g == .slow) ? 1 : 0)
+        }
+        let abnormalCount = sources.reduce(0) { acc, src in
+            let g = manager.healthSummary(for: src.bookSourceUrl).grade
+            return acc + ((g == .unhealthy || g == .flaky) ? 1 : 0)
+        }
+        HStack(spacing: 6) {
+            Text(group.displayTitle)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(ReadingTheme.ink)
+                .lineLimit(1)
+                .textCase(nil)
+            Text("· \(sources.count) 条")
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(ReadingTheme.secondaryInk)
+                .textCase(nil)
+            if usableCount > 0 {
+                Text("\(usableCount) 可用")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(ReadingTheme.statusHealthy)
+                    .textCase(nil)
+            }
+            if abnormalCount > 0 {
+                Text("\(abnormalCount) 异常")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(ReadingTheme.statusDanger)
+                    .textCase(nil)
+            }
+            Spacer(minLength: 0)
+        }
+    }
+
+    private func duplicateNameGovernanceMessage(for prompt: PureReadSourcesView.DuplicateNameGovernancePrompt) -> String {
+        let plan = prompt.top1Safe
+        var lines: [String] = [
+            "共发现 \(plan.totalDuplicateGroupCount) 组同名启用源（共 \(plan.totalDuplicateSourceCount) 条），将按「书架在用 > 健康可用 > 速度与评分」择优保留并停用其余项（不删除，订阅同步不会恢复）。"
+        ]
+        if plan.skippedInUseCount > 0 {
+            lines.append("已自动保护 \(plan.skippedInUseCount) 条书架在用源。")
+        }
+        if plan.skippedUnassessedGroupCount > 0 {
+            lines.append("另有 \(plan.skippedUnassessedGroupCount) 组尚未体检且无已确认可用源，默认跳过以防误关唯一可用站点。")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private func showDuplicateNameResultToast(
+        _ res: (disabledCount: Int, skippedInUseCount: Int, skippedUnassessedGroupCount: Int)
+    ) {
+        if res.disabledCount == 0 {
+            Toast.show("暂无可停用的同名冗余源", kind: .information)
+            return
+        }
+        var extras: [String] = []
+        if res.skippedInUseCount > 0 {
+            extras.append("保留 \(res.skippedInUseCount) 条在用源")
+        }
+        if res.skippedUnassessedGroupCount > 0 {
+            extras.append("跳过 \(res.skippedUnassessedGroupCount) 组未测源")
+        }
+        let suffix = extras.isEmpty ? "" : "（\(extras.joined(separator: "，"))）"
+        Toast.show("已停用 \(res.disabledCount) 条同名冗余源\(suffix)")
+    }
+
     private var emptySourcesView: some View {
         VStack(spacing: PRSpacing.md) {
             Image(systemName: "globe")
@@ -540,7 +779,11 @@ private struct PureReadSourcesHubBody: View {
 
     // MARK: - 紧凑概览卡 + 搜索与 3 胶囊筛选栏
 
-    private func compactOverviewAndFilters(filtered: [PureReadBookSource]) -> some View {
+    private func compactOverviewAndFilters(
+        filtered: [PureReadBookSource],
+        duplicateHostGroupCount: Int,
+        duplicateNameGroupCount: Int
+    ) -> some View {
         let total = manager.sources.count
         let enabledCount = manager.sources.reduce(0) { $0 + ($1.enabled ? 1 : 0) }
         let abnormalCount = manager.sources.reduce(0) { acc, src in
@@ -689,9 +932,45 @@ private struct PureReadSourcesHubBody: View {
                                     }
                                 }
                             } label: {
-                                Label("停用同站点重复源", systemImage: "doc.on.doc")
+                                let label = duplicateHostGroupCount > 0
+                                    ? "停用同站点重复源（\(duplicateHostGroupCount) 组）"
+                                    : "停用同站点重复源"
+                                Label(label, systemImage: "doc.on.doc")
                             }
-                            .disabled(duplicateHostURLs.isEmpty)
+                            .disabled(duplicateHostGroupCount == 0)
+
+                            Button {
+                                let top1Safe = manager.planDuplicateNameDisable(
+                                    keepPerGroup: 1,
+                                    skipInUse: true,
+                                    requireAssessedAnchor: true
+                                )
+                                if top1Safe.totalDuplicateGroupCount == 0 {
+                                    Toast.show("暂无同名重复启用源", kind: .information)
+                                } else {
+                                    let top2Safe = manager.planDuplicateNameDisable(
+                                        keepPerGroup: 2,
+                                        skipInUse: true,
+                                        requireAssessedAnchor: true
+                                    )
+                                    let top1Force = manager.planDuplicateNameDisable(
+                                        keepPerGroup: 1,
+                                        skipInUse: true,
+                                        requireAssessedAnchor: false
+                                    )
+                                    pendingDuplicateNamePrompt = PureReadSourcesView.DuplicateNameGovernancePrompt(
+                                        top1Safe: top1Safe,
+                                        top2Safe: top2Safe,
+                                        top1Force: top1Force
+                                    )
+                                }
+                            } label: {
+                                let label = duplicateNameGroupCount > 0
+                                    ? "同名书源择优停用（\(duplicateNameGroupCount) 组）…"
+                                    : "同名书源择优停用…"
+                                Label(label, systemImage: "rectangle.stack.badge.minus")
+                            }
+                            .disabled(duplicateNameGroupCount == 0)
 
                             Divider()
 
@@ -760,10 +1039,20 @@ private struct PureReadSourcesHubBody: View {
                                 Button {
                                     statusFilter = item
                                 } label: {
+                                    let menuTitle: String = {
+                                        switch item {
+                                        case .duplicate where duplicateHostGroupCount > 0:
+                                            return "\(item.rawValue)（\(duplicateHostGroupCount) 组）"
+                                        case .duplicateName where duplicateNameGroupCount > 0:
+                                            return "\(item.rawValue)（\(duplicateNameGroupCount) 组）"
+                                        default:
+                                            return item.rawValue
+                                        }
+                                    }()
                                     if statusFilter == item {
-                                        Label(item.rawValue, systemImage: "checkmark")
+                                        Label(menuTitle, systemImage: "checkmark")
                                     } else {
-                                        Text(item.rawValue)
+                                        Text(menuTitle)
                                     }
                                 }
                             }
@@ -838,7 +1127,8 @@ private struct PureReadSourcesHubBody: View {
         let isMuted = manager.isMutedByDisabledSubscription(sourceURL: url)
         let hasConflict = manager.localState(for: url)?.hasPendingConflict == true
         let needsLogin = !(source.loginUrl ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let originCaption: String = {
+        let hostText = manager.displayHost(for: source)
+        let originLabel: String = {
             if let customGroup = manager.localState(for: url)?.customGroupOverride, !customGroup.isEmpty {
                 return customGroup
             }
@@ -846,7 +1136,16 @@ private struct PureReadSourcesHubBody: View {
             if let first = subs.first {
                 return subs.count > 1 ? "\(first.name) 等 \(subs.count) 订阅" : first.name
             }
-            return source.host.isEmpty ? "本地独立" : source.host
+            return "本地独立"
+        }()
+        let originCaption: String = {
+            if hostText.isEmpty {
+                return originLabel
+            }
+            if originLabel == "本地独立" {
+                return hostText
+            }
+            return "\(hostText) · \(originLabel)"
         }()
 
         HStack(spacing: PRSpacing.sm) {
@@ -957,7 +1256,8 @@ private struct PureReadSourcesHubBody: View {
         needsLogin: Bool,
         originCaption: String
     ) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        let compat = PureReadSourceCompatibilityAnalyzer.analyze(source)
+        return VStack(alignment: .leading, spacing: 4) {
             Text(source.bookSourceName)
                 .font(.body)
                 .foregroundStyle(source.enabled ? ReadingTheme.ink : ReadingTheme.secondaryInk)
@@ -966,6 +1266,23 @@ private struct PureReadSourcesHubBody: View {
             HStack(spacing: 6) {
                 if summary.grade != .unassessed {
                     PureReadSourceHealthGradeBadge(summary: summary)
+                }
+                if compat.usesRhinoJVM {
+                    Text("不兼容")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(ReadingTheme.statusDanger)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(ReadingTheme.statusDanger.opacity(0.14), in: Capsule())
+                        .fixedSize(horizontal: true, vertical: false)
+                } else if compat.usesWebView {
+                    Text("WebView")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(ReadingTheme.statusWarning)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(ReadingTheme.statusWarning.opacity(0.14), in: Capsule())
+                        .fixedSize(horizontal: true, vertical: false)
                 }
                 if inUseCount > 0 {
                     Text("在用 \(inUseCount)")
@@ -1028,9 +1345,24 @@ private struct PureReadSourcesHubBody: View {
 
                 Button("启用") {
                     let urls = Array(selectedURLs)
+                    let promotedCount = urls.filter { manager.wouldBeMutedByDisabledSubscriptions(sourceURL: $0) }.count
                     Task {
-                        try? await manager.batchSetSourcesUserEnabled(sourceURLs: urls, enabled: true, promoteToStandaloneIfMuted: false)
-                        Toast.show("已批量启用 \(urls.count) 条书源")
+                        do {
+                            try await manager.batchSetSourcesUserEnabled(
+                                sourceURLs: urls,
+                                enabled: true,
+                                promoteToStandaloneIfMuted: true
+                            )
+                            let urlSet = Set(urls)
+                            let enabledCount = manager.sources.filter { urlSet.contains($0.bookSourceUrl) && $0.enabled }.count
+                            if promotedCount > 0 {
+                                Toast.show("已批量启用 \(enabledCount) 条书源（其中 \(promotedCount) 条已转为本地独立启用）")
+                            } else {
+                                Toast.show("已批量启用 \(enabledCount) 条书源")
+                            }
+                        } catch {
+                            Toast.show("批量启用失败：\(error.localizedDescription)", kind: .warning)
+                        }
                     }
                 }
                 .font(.subheadline)

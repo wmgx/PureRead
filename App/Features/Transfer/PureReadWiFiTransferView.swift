@@ -1,3 +1,4 @@
+import PureReadFoundation
 import SwiftUI
 import UIKit
 
@@ -35,6 +36,7 @@ struct PureReadWiFiTransferView: View {
             if case .running(let host, let port) = serverState {
                 Section("在同局域网浏览器中打开或扫码") {
                     let urlStr = "http://\(host):\(port)"
+                    let expectedQRURL = qrCodeURL(host: host, port: port, pin: requirePIN ? pairingPIN : nil)
                     HStack {
                         Text(urlStr)
                             .font(.system(.subheadline, design: .monospaced))
@@ -47,7 +49,7 @@ struct PureReadWiFiTransferView: View {
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                     }
-                    if let qr = cachedQRCodeImage, cachedQRCodeURL == urlStr {
+                    if let qr = cachedQRCodeImage, cachedQRCodeURL == expectedQRURL {
                         HStack {
                             Spacer()
                             Image(uiImage: qr)
@@ -61,7 +63,7 @@ struct PureReadWiFiTransferView: View {
                         }
                         .padding(.vertical, 6)
                     }
-                    Text("支持拖拽上传 TXT / EPUB / PDF / CBZ 漫画 / MOBI / DOCX 以及书源 JSON 文件。")
+                    Text("支持拖拽上传 TXT / EPUB / PDF / CBZ 漫画 / MOBI / AZW3 / DOCX / MD / HTML、ZIP 备份包，以及书源 / 净化规则 / 朗读 JSON 文件。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -95,27 +97,40 @@ struct PureReadWiFiTransferView: View {
         return false
     }
 
+    private func qrCodeURL(host: String, port: UInt16, pin: String?) -> String {
+        let base = "http://\(host):\(port)"
+        if let pin, !pin.isEmpty {
+            return "\(base)/?token=\(pin)"
+        }
+        return base
+    }
+
+    private func refreshQRCodeIfRunning() {
+        if case .running(let host, let port) = serverState {
+            let nextURL = qrCodeURL(host: host, port: port, pin: requirePIN ? pairingPIN : nil)
+            if cachedQRCodeURL != nextURL || cachedQRCodeImage == nil {
+                cachedQRCodeURL = nextURL
+                cachedQRCodeImage = Self.generateQRCode(for: nextURL)
+            }
+        } else {
+            cachedQRCodeURL = ""
+            cachedQRCodeImage = nil
+        }
+    }
+
     private func startServer() {
         let pin = requirePIN ? pairingPIN : nil
         let srv = WiFiTransferServer(accessToken: pin, allowLoopbackWithoutToken: false)
         srv.onStateChange = { newState in
             Task { @MainActor in
                 self.serverState = newState
-                if case .running(let host, let port) = newState {
-                    let nextURL = "http://\(host):\(port)"
-                    if self.cachedQRCodeURL != nextURL || self.cachedQRCodeImage == nil {
-                        self.cachedQRCodeURL = nextURL
-                        self.cachedQRCodeImage = Self.generateQRCode(for: nextURL)
-                    }
-                } else {
-                    self.cachedQRCodeURL = ""
-                    self.cachedQRCodeImage = nil
-                }
+                self.refreshQRCodeIfRunning()
             }
         }
         srv.onTokenRotated = { newPIN in
             Task { @MainActor in
                 self.pairingPIN = newPIN
+                self.refreshQRCodeIfRunning()
                 self.logs.insert("⚠ 多次配对码错误，已临时锁定 60 秒并自动轮换新配对码", at: 0)
             }
         }
@@ -124,20 +139,37 @@ struct PureReadWiFiTransferView: View {
                 self.logs.insert("收到文件：\(fileURL.lastPathComponent)", at: 0)
             }
             if fileURL.pathExtension.lowercased() == "json" {
-                if let raw = try? String(contentsOf: fileURL, encoding: .utf8),
-                   let count = try? await container.importSourcesJSON(raw) {
+                do {
+                    let rawData = try Data(contentsOf: fileURL)
+                    let rawText = PureReadTextDecoder.decode(data: rawData)
+                    let summary = try await container.importConfigJSON(rawText)
                     await MainActor.run {
-                        self.logs.insert("✓ 已导入 \(count) 条书源：\(fileURL.lastPathComponent)", at: 0)
+                        self.logs.insert("✓ \(summary)：\(fileURL.lastPathComponent)", at: 0)
                     }
-                    return WiFiTransferImportOutcome(succeeded: true, status: "已导入 \(count) 条书源")
+                    return WiFiTransferImportOutcome(succeeded: true, status: summary)
+                } catch {
+                    let reason = error.localizedDescription
+                    await MainActor.run {
+                        self.logs.insert("✗ JSON 导入失败：\(fileURL.lastPathComponent)（\(reason)）", at: 0)
+                    }
+                    return WiFiTransferImportOutcome(succeeded: false, status: "JSON 解析失败", message: reason)
                 }
-                return WiFiTransferImportOutcome(succeeded: false, status: "书源 JSON 解析失败")
             } else {
-                await container.importLocalFile(at: fileURL)
-                await MainActor.run {
-                    self.logs.insert("✓ 已导入书籍：\(fileURL.lastPathComponent)", at: 0)
+                let succeeded = await container.importLocalFile(at: fileURL)
+                let banner = await MainActor.run { container.statusBanner ?? "" }
+                if succeeded {
+                    let okMsg = banner.isEmpty ? "已加入纯阅书架" : banner
+                    await MainActor.run {
+                        self.logs.insert("✓ \(okMsg)：\(fileURL.lastPathComponent)", at: 0)
+                    }
+                    return WiFiTransferImportOutcome(succeeded: true, status: okMsg)
+                } else {
+                    let errMsg = banner.isEmpty ? "不支持的格式或文件解析失败" : banner
+                    await MainActor.run {
+                        self.logs.insert("✗ 导入失败：\(fileURL.lastPathComponent)（\(errMsg)）", at: 0)
+                    }
+                    return WiFiTransferImportOutcome(succeeded: false, status: "导入失败", message: errMsg)
                 }
-                return WiFiTransferImportOutcome(succeeded: true, status: "已加入纯阅书架")
             }
         }
         server = srv

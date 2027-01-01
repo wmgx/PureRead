@@ -466,14 +466,11 @@ struct PureReadThinkingDisclosure: View {
                             Text("正在思考…")
                         }
                     } else {
-                        Image(systemName: "sparkles")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(ReadingTheme.companionMuted)
                         if let duration, duration >= 0.5 {
-                            Text("已深度思考（用时 \(max(1, Int(round(duration)))) 秒）")
+                            Text("思考了 \(max(1, Int(round(duration)))) 秒")
                                 .monospacedDigit()
                         } else {
-                            Text("已深度思考")
+                            Text("思考过程")
                         }
                     }
                     Image(systemName: expanded ? "chevron.up" : "chevron.down")
@@ -482,13 +479,8 @@ struct PureReadThinkingDisclosure: View {
                 }
                 .font(.caption.weight(.medium))
                 .foregroundStyle(isThinking ? ReadingTheme.ink : ReadingTheme.companionMuted)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(
-                    ReadingTheme.companionChip.opacity(isThinking ? 0.9 : 0.6),
-                    in: Capsule()
-                )
-                .contentShape(Capsule())
+                .frame(minHeight: 32)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(expanded ? "收起思考过程" : "展开思考过程")
@@ -519,46 +511,3 @@ struct PureReadThinkingDisclosure: View {
         }
     }
 }
-
-struct PureReadCollapsibleThinkingBox: View {
-    let text: String
-    @State private var expanded = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Button {
-                withAnimation(PRMotion.snappy) { expanded.toggle() }
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "brain.head.profile")
-                        .font(.caption2)
-                    Text(expanded ? "收起思考过程" : "查看思考过程")
-                        .font(.caption2.weight(.medium))
-                    Spacer()
-                    Image(systemName: expanded ? "chevron.up" : "chevron.down")
-                        .font(.caption2)
-                }
-                .foregroundStyle(ReadingTheme.secondaryInk)
-            }
-            .buttonStyle(.plain)
-
-            if expanded {
-                PureReadMarkdownText(
-                    text,
-                    font: .caption,
-                    lineSpacing: 4,
-                    foregroundColor: ReadingTheme.secondaryInk
-                )
-            }
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(ReadingTheme.surface.opacity(0.85), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(ReadingTheme.separator.opacity(0.7), lineWidth: 0.5)
-        }
-    }
-}
-
-// MARK: - 人物小传详情页（编辑 / 重命名 / 合并人物 / 删除 + 流式关系胶囊无限跳转 + FTS 检索）

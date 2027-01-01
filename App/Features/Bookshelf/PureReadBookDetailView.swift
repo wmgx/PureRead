@@ -31,8 +31,10 @@ struct PureReadBookDetailView: View {
     @State private var showAudioSheet = false
     @State private var showFootprintSheet = false
     @State private var audioChapterBody = ""
+    @State private var activeBookUrl: String? = nil
     @State private var currentBookOverride: PureReadBook? = nil
     @State private var pendingReaderChapterIndex: Int? = nil
+    @State private var pendingReaderChapterPosition: Int = 0
     @State private var pendingReaderCorpusAnchor: CorpusAnchor? = nil
     @State private var activeReaderInitialAnchor: CorpusAnchor? = nil
     @State private var pendingReaderBookTarget: PureReadBook? = nil
@@ -45,13 +47,17 @@ struct PureReadBookDetailView: View {
         highlights.count
     }
 
+    private var targetBookUrl: String {
+        activeBookUrl ?? currentBookOverride?.bookUrl ?? book.bookUrl
+    }
+
     private var savedBook: PureReadBook? {
-        container.books.first { $0.bookUrl == (currentBookOverride?.bookUrl ?? book.bookUrl) }
-            ?? container.privateBooks.first { $0.bookUrl == (currentBookOverride?.bookUrl ?? book.bookUrl) }
+        container.books.first { $0.bookUrl == targetBookUrl }
+            ?? container.privateBooks.first { $0.bookUrl == targetBookUrl }
     }
 
     private var displayBook: PureReadBook {
-        currentBookOverride ?? savedBook ?? book
+        savedBook ?? currentBookOverride ?? book
     }
 
     private var isOnShelf: Bool {
@@ -133,9 +139,11 @@ struct PureReadBookDetailView: View {
                         }
                         if isOnShelf {
                             Button {
+                                let wasPrivate = displayBook.isPrivate
+                                let target = displayBook
                                 Task {
-                                    await container.togglePrivate(displayBook)
-                                    Toast.show(displayBook.isPrivate ? "已移回普通书架" : "已移入私密书架")
+                                    await container.togglePrivate(target)
+                                    Toast.show(wasPrivate ? "已移回普通书架" : "已移入私密书架")
                                 }
                             } label: {
                                 Label(displayBook.isPrivate ? "移出私密书架" : "移入私密书架", systemImage: "lock.shield")
@@ -163,9 +171,9 @@ struct PureReadBookDetailView: View {
         .readingPushDestination(item: $activeReaderBook) { target in
             switch target.kind {
             case .localPDF:
-                PureReadPDFReaderView(book: target).environmentObject(container)
+                PureReadPDFReaderView(book: target, usesNavigationPush: true).environmentObject(container)
             case .localComic:
-                PureReadComicReaderView(book: target).environmentObject(container)
+                PureReadComicReaderView(book: target, usesNavigationPush: true).environmentObject(container)
             default:
                 PureReadReaderView(
                     book: target,
@@ -181,6 +189,11 @@ struct PureReadBookDetailView: View {
                 Task { await loadFootprints() }
             }
         }
+        .onChange(of: savedBook) { liveBook in
+            if liveBook != nil && currentBookOverride != nil {
+                currentBookOverride = nil
+            }
+        }
         .sheet(isPresented: $showChangeSourceSheet) {
             PureReadChangeSourceSheet(
                 currentBook: displayBook,
@@ -190,7 +203,11 @@ struct PureReadBookDetailView: View {
                 onSwitchCompleted: { newBook, newChapters, targetIndex in
                     var updated = newBook
                     updated.currentChapterIndex = targetIndex
-                    currentBookOverride = updated
+                    updated.currentChapterPosition = 0
+                    activeBookUrl = newBook.bookUrl
+                    let alreadyOnShelf = container.books.contains { $0.bookUrl == newBook.bookUrl }
+                        || container.privateBooks.contains { $0.bookUrl == newBook.bookUrl }
+                    currentBookOverride = alreadyOnShelf ? nil : updated
                     chapters = newChapters
                     Task {
                         await refreshDownloadedIndices()
@@ -219,15 +236,20 @@ struct PureReadBookDetailView: View {
                 currentChapterIndex: displayBook.currentChapterIndex
             ) { idx in
                 pendingReaderCorpusAnchor = nil
+                pendingReaderChapterPosition = 0
                 pendingReaderChapterIndex = idx
                 showFullTOCSheet = false
             }
         }
         .sheet(isPresented: $showEditInfoSheet) {
             PureReadBookInfoEditorSheet(book: displayBook) { edited in
-                currentBookOverride = edited
+                activeBookUrl = edited.bookUrl
+                currentBookOverride = isOnShelf ? nil : edited
                 Task {
                     await container.upsertBook(edited)
+                    if savedBook != nil {
+                        currentBookOverride = nil
+                    }
                     Toast.show("书籍信息已更新")
                 }
             }
@@ -371,12 +393,16 @@ struct PureReadBookDetailView: View {
 
             HStack(spacing: 8) {
                 Button {
+                    let wasOnShelf = isOnShelf
+                    let wasPinned = displayBook.isPinned
+                    let target = displayBook
                     Task {
-                        if isOnShelf {
-                            await container.togglePin(displayBook)
-                            Toast.show(displayBook.isPinned ? "已取消置顶" : "已置顶到书架")
+                        if wasOnShelf {
+                            await container.togglePin(target)
+                            Toast.show(wasPinned ? "已取消置顶" : "已置顶到书架")
                         } else {
-                            await container.upsertBook(displayBook)
+                            await container.upsertBook(target)
+                            currentBookOverride = nil
                             Toast.show("已加入书架")
                         }
                     }
@@ -758,6 +784,7 @@ struct PureReadBookDetailView: View {
                         ForEach(bookmarks) { bm in
                             Button {
                                 pendingReaderCorpusAnchor = nil
+                                pendingReaderChapterPosition = bm.chapterPosition
                                 pendingReaderChapterIndex = bm.chapterIndex
                                 showFootprintSheet = false
                             } label: {
@@ -778,6 +805,7 @@ struct PureReadBookDetailView: View {
                         ForEach(highlights) { hl in
                             Button {
                                 pendingReaderCorpusAnchor = nil
+                                pendingReaderChapterPosition = max(0, hl.startOffset)
                                 pendingReaderChapterIndex = hl.chapterIndex
                                 showFootprintSheet = false
                             } label: {
@@ -858,8 +886,9 @@ struct PureReadBookDetailView: View {
         Task {
             if !isOnShelf {
                 await container.upsertBook(displayBook)
+                currentBookOverride = nil
             }
-            let target = container.books.first(where: { $0.bookUrl == displayBook.bookUrl }) ?? displayBook
+            let target = savedBook ?? displayBook
             if let onOpenReader {
                 onOpenReader(target)
             } else {
@@ -871,6 +900,7 @@ struct PureReadBookDetailView: View {
     private func openForListening() async {
         if !isOnShelf {
             await container.upsertBook(displayBook)
+            currentBookOverride = nil
         }
         let idx = min(max(0, displayBook.currentChapterIndex), max(0, chapters.count - 1))
         if let body = await container.loadCachedOrLocalChapterBody(book: displayBook, chapterIndex: idx), !body.isEmpty {
@@ -885,14 +915,22 @@ struct PureReadBookDetailView: View {
         showAudioSheet = true
     }
 
-    private func openAtChapter(_ index: Int, preservingAnchor: Bool = false) {
+    private func openAtChapter(_ index: Int, position: Int = 0, preservingAnchor: Bool = false) {
         if !preservingAnchor {
             activeReaderInitialAnchor = nil
         }
         Task {
             var target = displayBook
             target.currentChapterIndex = index
+            target.currentChapterPosition = max(0, position)
+            target.epubLocatorJSON = nil
+            if chapters.indices.contains(index) {
+                target.currentChapterTitle = chapters[index].title
+            }
             await container.upsertBook(target)
+            if savedBook != nil {
+                currentBookOverride = nil
+            }
             if !preservingAnchor, let onOpenReader {
                 onOpenReader(target)
             } else {
@@ -903,25 +941,31 @@ struct PureReadBookDetailView: View {
 
     private func flushPendingModalNavigation() {
         if let idx = pendingReaderChapterIndex {
+            let pos = pendingReaderChapterPosition
             let anchor = pendingReaderCorpusAnchor
             pendingReaderChapterIndex = nil
+            pendingReaderChapterPosition = 0
             pendingReaderCorpusAnchor = nil
             activeReaderInitialAnchor = anchor
-            openAtChapter(idx, preservingAnchor: anchor != nil)
+            openAtChapter(idx, position: pos, preservingAnchor: anchor != nil)
         } else if let target = pendingReaderBookTarget {
             pendingReaderBookTarget = nil
+            pendingReaderChapterPosition = 0
             pendingReaderCorpusAnchor = nil
             activeReaderInitialAnchor = nil
             openAtBook(target)
         } else if pendingOpenFullTOC {
             pendingOpenFullTOC = false
+            pendingReaderChapterPosition = 0
             pendingReaderCorpusAnchor = nil
             showFullTOCSheet = true
         } else if let format = pendingExportFormat {
             pendingExportFormat = nil
+            pendingReaderChapterPosition = 0
             pendingReaderCorpusAnchor = nil
             Task { await exportBook(format: format) }
         } else {
+            pendingReaderChapterPosition = 0
             pendingReaderCorpusAnchor = nil
         }
     }

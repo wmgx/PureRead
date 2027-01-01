@@ -57,10 +57,6 @@ enum PRMotion {
         return (edge == .top || edge == .bottom) ? shifted.combined(with: .opacity) : shifted
     }
 
-    static func pageSlide(duration: Double) -> Animation {
-        .timingCurve(0.18, 0.65, 0.30, 1, duration: duration)
-    }
-
     static let continuousRotation = Animation.linear(duration: 1).repeatForever(autoreverses: false)
 
     /// iOS 风格橡皮筋阻尼：越界越拉越紧，永不超过 `dimension`。
@@ -152,7 +148,7 @@ enum PRHaptics {
 @MainActor
 final class PRFrameAnimator {
     private var link: CADisplayLink?
-    private var advance: ((CFTimeInterval) -> Bool)?
+    private var advance: ((CFTimeInterval, CFTimeInterval) -> Bool)?
     private var onComplete: (() -> Void)?
 
     var isRunning: Bool { link != nil }
@@ -161,20 +157,29 @@ final class PRFrameAnimator {
         from: CGFloat,
         to: CGFloat,
         velocity: CGFloat,
+        duration: CFTimeInterval = PRMotion.standardDuration,
         onFrame: @escaping (CGFloat) -> Void,
         completion: @escaping () -> Void
     ) {
         stop()
-        let startTime = CACurrentMediaTime()
-        let duration = PRMotion.standardDuration
-        let frequency = 7 / duration
+        let safeDuration = max(0.05, duration)
+        let frequency = 7 / safeDuration
         let displacement = from - to
         let slope = velocity + frequency * displacement
-        advance = { timestamp in
-            let elapsed = max(0, timestamp - startTime)
+        var originTime: CFTimeInterval?
+        advance = { targetTimestamp, frameDuration in
+            let start: CFTimeInterval
+            if let existing = originTime {
+                start = existing
+            } else {
+                // 首帧固定从 1 个刷新周期起跑，避免前置快照渲染或手势提交耗时吞掉前几帧。
+                start = targetTimestamp - frameDuration
+                originTime = start
+            }
+            let elapsed = max(0, targetTimestamp - start)
             let remaining = (displacement + slope * elapsed) * exp(-frequency * elapsed)
             let reachedTarget = displacement != 0 && remaining * displacement <= 0
-            let finished = elapsed >= duration || reachedTarget
+            let finished = elapsed >= safeDuration || reachedTarget
             onFrame(finished ? to : to + remaining)
             return finished
         }
@@ -195,7 +200,9 @@ final class PRFrameAnimator {
     }
 
     private func tick(_ link: CADisplayLink) {
-        guard self.link === link, advance?(link.targetTimestamp) == true else { return }
+        let rawFrame = link.targetTimestamp - link.timestamp
+        let frameDuration = rawFrame > 0 ? min(1.0 / 30.0, max(1.0 / 240.0, rawFrame)) : (1.0 / 60.0)
+        guard self.link === link, advance?(link.targetTimestamp, frameDuration) == true else { return }
         let completion = onComplete
         stop()
         completion?()

@@ -20,11 +20,15 @@ struct PureReadPDFReaderView: View {
     @EnvironmentObject private var container: PureReadAppContainer
 
     let book: PureReadBook
+    var usesNavigationPush: Bool = false
 
     @State private var document: PDFDocument?
+    @State private var hasLoadedUnlockedDocument = false
     @State private var currentPageIndex: Int = 0
     @State private var pageCount: Int = 1
     @State private var appearance: PDFAppearance = .original
+    @AppStorage("pureread.pdfTwoUpSpread") private var twoUpSpread: Bool = false
+    @AppStorage("pureread.pdfSinglePagedMode") private var singlePagedMode: Bool = false
     @State private var isOCRRunning = false
     @State private var ocrText: String? = nil
     @State private var showOCRSheet = false
@@ -54,6 +58,8 @@ struct PureReadPDFReaderView: View {
                     document: document,
                     pageIndex: $currentPageIndex,
                     jumpToken: jumpToken,
+                    twoUpSpread: twoUpSpread,
+                    singlePagedMode: singlePagedMode,
                     onToggleChrome: {
                         showChrome.toggle()
                     }
@@ -123,12 +129,25 @@ struct PureReadPDFReaderView: View {
                         .accessibilityLabel("搜索")
                         .disabled(document == nil)
 
+                        Button {
+                            twoUpSpread.toggle()
+                        } label: {
+                            Image(systemName: twoUpSpread ? "book.fill" : "book")
+                                .frame(width: 40, height: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel(twoUpSpread ? "切换为单页模式" : "切换为双页对开")
+                        .disabled(document == nil)
+
                         Menu {
                             Picker("阅读外观", selection: $appearance) {
                                 ForEach(PDFAppearance.allCases) { mode in
                                     Text(mode.rawValue).tag(mode)
                                 }
                             }
+                            Divider()
+                            Toggle("双页对开（iPad 横屏推荐）", isOn: $twoUpSpread)
+                            Toggle("整页横向翻页", isOn: $singlePagedMode)
                             Divider()
                             Button {
                                 showReflowSheet = true
@@ -205,32 +224,41 @@ struct PureReadPDFReaderView: View {
             }
             .animation(PRMotion.adaptive(PRMotion.standard, reduceMotion: reduceMotion), value: showChrome)
 
-            PureReadDampedEdgeBackOverlay(enabled: true, allowRightEdge: true) {
-                dismiss()
+            if !usesNavigationPush {
+                PureReadDampedEdgeBackOverlay(
+                    enabled: !showOutlineSheet && !showSearchSheet && !showReflowSheet && !showOCRSheet,
+                    allowRightEdge: true
+                ) {
+                    dismiss()
+                }
+                .ignoresSafeArea()
             }
-            .ignoresSafeArea()
         }
         .navigationBarBackButtonHidden(true)
         .readingHideNavBar()
         .readingHideTabBar()
         .onAppear {
             container.isReaderPresented = true
+            PureReadEdgeBackSettings.suppressGlobalEdgeBack = false
             PureReadCrashReporter.shared.setBreadcrumb("pdf.open 《\(book.name)》 page=\(book.currentChapterIndex + 1)")
             PureReadDiagnostics.shared.record(.info, category: "reader", message: "打开 PDF：《\(book.name)》")
         }
         .onDisappear {
+            PureReadEdgeBackSettings.suppressGlobalEdgeBack = false
             progressSaveTask?.cancel()
             pdfSearchTask?.cancel()
-            let finalIdx = currentPageIndex
-            let bookUrl = book.bookUrl
-            let store = container.libraryStore
-            Task {
-                try? await store.updateReadingProgress(
-                    bookUrl: bookUrl,
-                    chapterIndex: finalIdx,
-                    chapterPosition: 0,
-                    chapterTitle: "第 \(finalIdx + 1) 页"
-                )
+            if hasLoadedUnlockedDocument, let doc = document, !doc.isLocked, doc.pageCount > 0 {
+                let finalIdx = min(max(0, currentPageIndex), doc.pageCount - 1)
+                let bookUrl = book.bookUrl
+                let store = container.libraryStore
+                Task {
+                    try? await store.updateReadingProgress(
+                        bookUrl: bookUrl,
+                        chapterIndex: finalIdx,
+                        chapterPosition: 0,
+                        chapterTitle: "第 \(finalIdx + 1) 页"
+                    )
+                }
             }
             container.isReaderPresented = false
             PureReadCrashReporter.shared.setBreadcrumb("bookshelf")
@@ -240,12 +268,15 @@ struct PureReadPDFReaderView: View {
             if let doc = PDFDocument(url: url) {
                 document = doc
                 if doc.isLocked {
+                    hasLoadedUnlockedDocument = false
                     showPasswordAlert = true
                 } else {
                     pageCount = max(1, doc.pageCount)
                     jumpToPage(book.currentChapterIndex)
+                    hasLoadedUnlockedDocument = doc.pageCount > 0
                 }
             } else {
+                hasLoadedUnlockedDocument = false
                 PureReadDiagnostics.shared.record(.error, category: "reader", message: "PDF 打开失败：《\(book.name)》（\(url.lastPathComponent)）")
             }
         }
@@ -255,6 +286,7 @@ struct PureReadPDFReaderView: View {
                 if let doc = document, doc.unlock(withPassword: pdfPassword) {
                     pageCount = max(1, doc.pageCount)
                     jumpToPage(book.currentChapterIndex)
+                    hasLoadedUnlockedDocument = doc.pageCount > 0
                     Toast.show("PDF 解锁成功")
                 } else {
                     Toast.show("密码不正确", kind: .warning)
@@ -263,15 +295,17 @@ struct PureReadPDFReaderView: View {
             Button("取消", role: .cancel) {}
         }
         .onChange(of: currentPageIndex) { newIdx in
+            guard hasLoadedUnlockedDocument, let doc = document, !doc.isLocked, doc.pageCount > 0 else { return }
+            let clampedIdx = min(max(0, newIdx), doc.pageCount - 1)
             progressSaveTask?.cancel()
             progressSaveTask = Task {
                 try? await Task.sleep(nanoseconds: 400_000_000)
                 guard !Task.isCancelled else { return }
                 try? await container.libraryStore.updateReadingProgress(
                     bookUrl: book.bookUrl,
-                    chapterIndex: newIdx,
+                    chapterIndex: clampedIdx,
                     chapterPosition: 0,
-                    chapterTitle: "第 \(newIdx + 1) 页"
+                    chapterTitle: "第 \(clampedIdx + 1) 页"
                 )
             }
         }
@@ -457,6 +491,8 @@ private struct PureReadPDFKitRepresentable: UIViewRepresentable {
     let document: PDFDocument
     @Binding var pageIndex: Int
     let jumpToken: UUID
+    let twoUpSpread: Bool
+    let singlePagedMode: Bool
     let onToggleChrome: () -> Void
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
@@ -471,7 +507,7 @@ private struct PureReadPDFKitRepresentable: UIViewRepresentable {
         }
 
         @MainActor @objc func pageChanged(_ notification: Notification) {
-            guard let pdfView, let current = pdfView.currentPage, let doc = pdfView.document else { return }
+            guard let pdfView, let current = pdfView.currentPage, let doc = pdfView.document, !doc.isLocked else { return }
             let idx = doc.index(for: current)
             if idx != NSNotFound && idx != pageIndex {
                 pageIndex = idx
@@ -504,11 +540,25 @@ private struct PureReadPDFKitRepresentable: UIViewRepresentable {
         Coordinator(pageIndex: $pageIndex, onToggleChrome: onToggleChrome)
     }
 
+    private var resolvedDisplayMode: PDFDisplayMode {
+        switch (twoUpSpread, singlePagedMode) {
+        case (true, true): return .twoUp
+        case (true, false): return .twoUpContinuous
+        case (false, true): return .singlePage
+        case (false, false): return .singlePageContinuous
+        }
+    }
+
+    private var resolvedDirection: PDFDisplayDirection {
+        singlePagedMode ? .horizontal : .vertical
+    }
+
     func makeUIView(context: Context) -> PDFView {
         let view = PDFView()
         view.autoScales = true
-        view.displayMode = .singlePageContinuous
-        view.displayDirection = .vertical
+        view.displaysAsBook = true
+        view.displayMode = resolvedDisplayMode
+        view.displayDirection = resolvedDirection
         view.document = document
         context.coordinator.pdfView = view
 
@@ -530,6 +580,17 @@ private struct PureReadPDFKitRepresentable: UIViewRepresentable {
 
     func updateUIView(_ uiView: PDFView, context: Context) {
         context.coordinator.onToggleChrome = onToggleChrome
+        let targetMode = resolvedDisplayMode
+        let targetDir = resolvedDirection
+        if uiView.displayMode != targetMode || uiView.displayDirection != targetDir {
+            let savedPage = uiView.currentPage
+            uiView.displayMode = targetMode
+            uiView.displayDirection = targetDir
+            uiView.autoScales = true
+            if let savedPage {
+                uiView.go(to: savedPage)
+            }
+        }
         if uiView.document !== document {
             uiView.document = document
         }

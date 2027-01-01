@@ -12,8 +12,10 @@ struct PureReadCompanionPanel: View {
     private let onClose: (() -> Void)?
     private let notesInProgress: Bool
     @State private var isPreview: Bool
+    @State private var isLarge: Bool
     @State private var didStart = false
     private let keepsAnsweringWhenDismissed: Bool
+    private let onConfirmListeningProgress: (() -> Void)?
     var onRetryActivityChange: ((Bool) -> Void)?
     var onNotesRetried: (() async -> Void)?
 
@@ -54,6 +56,10 @@ struct PureReadCompanionPanel: View {
 
     @State private var backfillProgress: (analyzed: Int, failed: Int, isProcessing: Bool)?
     @State private var isRetryingNotes = false
+    @State private var missingNotes = 0
+    @State private var notesBackfill: PureReadNotesBackfill?
+    @State private var notesPlan: PureReadNotesPlan?
+    @State private var isPlanningNotes = false
     @State private var dismissedFailureNotice = false
     @State private var showModelMenu = false
     @State private var availableModels: [String] = []
@@ -66,6 +72,7 @@ struct PureReadCompanionPanel: View {
         onSaveAsHighlight: ((PureReadAskTurn, String) -> Void)? = nil,
         conversation: PureReadCompanionConversation? = nil,
         notesInProgress: Bool = false,
+        onConfirmListeningProgress: (() -> Void)? = nil,
         onRetryActivityChange: ((Bool) -> Void)? = nil, onNotesRetried: (() async -> Void)? = nil
     ) {
         self.context = context
@@ -75,8 +82,10 @@ struct PureReadCompanionPanel: View {
         self.notesInProgress = notesInProgress
         _showRecap = State(initialValue: opening == .recap)
         _isPreview = State(initialValue: opening == .explain)
+        _isLarge = State(initialValue: opening != .chat || initialReference != nil)
         self.keepsAnsweringWhenDismissed = conversation != nil
         _conversation = StateObject(wrappedValue: conversation ?? PureReadCompanionConversation())
+        self.onConfirmListeningProgress = onConfirmListeningProgress
         self.onRetryActivityChange = onRetryActivityChange
         self.onNotesRetried = onNotesRetried
         self.onSaveAsHighlight = onSaveAsHighlight
@@ -89,9 +98,10 @@ struct PureReadCompanionPanel: View {
     }
 
     private var hasAPIKey: Bool { requestStatus != .unconfigured }
-    private func isVisible(_ turn: PureReadAskTurn) -> Bool {
-        context.source.isRead(turn.anchor.chapterIndex, at: context.anchor)
-            && (turn.anchor.chapterIndex != context.anchor.chapterIndex || turn.anchor.charOffset <= context.anchor.charOffset)
+    private func isVisible(_ turn: PureReadAskTurn, at anchor: PureReadReadingAnchor? = nil) -> Bool {
+        let limit = anchor ?? context.anchor
+        return context.source.isRead(turn.anchor.chapterIndex, at: limit)
+            && (turn.anchor.chapterIndex != limit.chapterIndex || turn.anchor.charOffset <= limit.charOffset)
     }
 
     private var visiblePendingAsk: PureReadAskTurn? {
@@ -200,27 +210,6 @@ struct PureReadCompanionPanel: View {
             .opacity(canStartNewChat ? 1 : 0.35)
             .accessibilityLabel("发起新对话")
 
-            Menu {
-                Button("续读回顾") { showRecap = true }
-                if !context.isPrivate {
-                    Button("人物与设定") { showArchive = true }
-                    if !context.readHighlights.isEmpty {
-                        Button("用我的划线和批注提问", action: attachHighlights)
-                            .disabled(!canManageSessions)
-                    }
-                }
-                Divider()
-                ForEach(PureReadQuickQuestion.allCases) { quick in
-                    Button(quick.rawValue) { askQuickQuestion(quick) }
-                        .disabled(!canStartAsk)
-                }
-            } label: {
-                Image(systemName: "book")
-                    .frame(width: 40, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .accessibilityLabel("续读回顾与快捷提问")
-
             Button { close() } label: {
                 Image(systemName: onClose == nil ? "chevron.down" : "chevron.forward")
                     .font(.body.weight(.semibold))
@@ -267,6 +256,9 @@ struct PureReadCompanionPanel: View {
         }
         if recapStreamer.isRunning { return "正在生成回顾…" }
         let chapter = "读到第 \(totalChapters) 章"
+        if let job = notesBackfill, job.isRunning {
+            return "\(chapter) · 整理前情 \(job.done + job.failed)/\(job.total)"
+        }
         if let progress = backfillProgress, progress.isProcessing || isRetryingNotes {
             return "\(chapter) · 正在整理前情"
         }
@@ -307,6 +299,27 @@ struct PureReadCompanionPanel: View {
         })
     }
 
+    private var listeningProgressNotice: some View {
+        HStack(spacing: 8) {
+            Text("为防剧透，只聊到第 \(context.anchor.chapterIndex + 1) 章")
+                .foregroundStyle(ReadingTheme.ink)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button("听到这里了") {
+                onConfirmListeningProgress?()
+            }
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(ReadingTheme.companionBlue)
+            .frame(minHeight: 36)
+            .contentShape(Rectangle())
+        }
+        .font(.caption)
+        .buttonStyle(.plain)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 2)
+        .background(ReadingTheme.companionWarning, in: RoundedRectangle(cornerRadius: PRRadius.control, style: .continuous))
+        .padding(.horizontal, 16)
+    }
+
     private func retryNotes() {
         isRetryingNotes = true
         onRetryActivityChange?(true)
@@ -324,7 +337,84 @@ struct PureReadCompanionPanel: View {
         }
     }
 
+    private func planNotes() {
+        isPlanningNotes = true
+        Task {
+            notesPlan = await context.engine.planNotesBackfill(
+                bookKey: context.bookKey, source: context.source, anchor: context.anchor
+            )
+            isPlanningNotes = false
+        }
+    }
+
+    private func startNotes(_ plan: PureReadNotesPlan) {
+        Task {
+            await context.engine.startNotesBackfill(
+                bookKey: context.bookKey, source: context.source, chapters: plan.chapters
+            )
+            await refreshBackfillProgress()
+        }
+    }
+
+    private func pauseNotes() {
+        Task {
+            await context.engine.pauseNotesBackfill(bookKey: context.bookKey)
+            await refreshBackfillProgress()
+        }
+    }
+
+    private static func planMessage(_ plan: PureReadNotesPlan) -> String {
+        let skipped = plan.unavailable > 0 ? "另有 \(plan.unavailable) 章正文不在本机，会跳过。" : ""
+        guard !plan.chapters.isEmpty else { return "缺笔记的章节正文都不在本机，请先下载后再整理。" }
+        let tokens = plan.estimatedTokens >= 10_000
+            ? "\(Int((Double(plan.estimatedTokens) / 10_000).rounded())) 万" : "\(plan.estimatedTokens)"
+        return "每章请求一次模型，预计约 \(tokens) Token。\(skipped)可随时暂停，已完成的会保留。"
+    }
+
+    @ViewBuilder
+    private var notesRow: some View {
+        HStack(spacing: 6) {
+            if context.isPrivate {
+                Text("私密书籍不分析")
+            } else if let job = notesBackfill, job.isRunning {
+                Text("正在整理 \(job.done + job.failed)/\(job.total)").monospacedDigit()
+            } else if let progress = backfillProgress {
+                Text("已整理 \(progress.analyzed) 章")
+            } else {
+                Text("正在读取分析进度…")
+            }
+            Spacer()
+            if context.isPrivate {
+                EmptyView()
+            } else if notesBackfill?.isRunning == true {
+                Button("暂停", action: pauseNotes).foregroundStyle(ReadingTheme.companionBlue)
+            } else if missingNotes > 0 {
+                Button(isPlanningNotes ? "正在估算…" : "整理其余 \(missingNotes) 章", action: planNotes)
+                    .foregroundStyle(ReadingTheme.companionBlue)
+                    .disabled(!canRetryNotes || isPlanningNotes)
+            } else if failedChapters > 0 {
+                Button("重试 \(failedChapters)", action: retryNotes)
+                    .foregroundStyle(ReadingTheme.companionBlue)
+                    .disabled(!canRetryNotes)
+            }
+        }
+        .padding(.horizontal, PRSpacing.md)
+        .frame(minHeight: 44)
+        if let reason = notesBackfill?.stopReason {
+            Text("整理已停止：\(reason)")
+                .font(.caption)
+                .foregroundStyle(ReadingTheme.statusDanger)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, PRSpacing.md)
+                .padding(.bottom, 8)
+        }
+    }
+
     private func refreshBackfillProgress() async {
+        notesBackfill = await context.engine.notesBackfill(bookKey: context.bookKey)
+        missingNotes = await context.engine.chaptersMissingNotes(
+            bookKey: context.bookKey, source: context.source, anchor: context.anchor
+        ).count
         backfillProgress = await context.engine.backfillProgress(
             bookKey: context.bookKey, through: context.anchor.chapterIndex, readChapters: context.source.readChapters
         )
@@ -337,10 +427,17 @@ struct PureReadCompanionPanel: View {
     var body: some View {
         if #available(iOS 16.0, *), onClose == nil {
             panel
-                .presentationDetents(isPreview ? [.height(316), .large] : [.large], selection: Binding(
-                    get: { isPreview ? .height(316) : .large },
-                    set: { if $0 == .large { isPreview = false } }
+                // 空白页只占半屏，上方仍能看到正文；开始对话或打字后展开。
+                .presentationDetents(isPreview ? [.height(316), .large] : [.medium, .large], selection: Binding(
+                    get: { isPreview ? .height(316) : (isLarge ? .large : .medium) },
+                    set: {
+                        if $0 == .large { isPreview = false }
+                        isLarge = $0 == .large
+                    }
                 ))
+                .onChange(of: hasChatContent || isInputFocused || showModelMenu || showRecap || showArchive || showSessions || !isPreview && opening == .explain) {
+                    if $0 { isLarge = true }
+                }
                 .presentationDragIndicator(.visible)
         } else {
             panel
@@ -383,6 +480,31 @@ struct PureReadCompanionPanel: View {
                         pendingAnswer
                     } else if let turn = turns.last, turn.reference == initialReference, turn.anchor == context.anchor {
                         answerRow(turn, preceding: [])
+                    } else if didStart && !askStreamer.isRunning {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("尚未生成解释")
+                                .font(.subheadline)
+                                .foregroundStyle(ReadingTheme.secondaryInk)
+                            if initialReference != nil {
+                                Button {
+                                    PRHaptics.tap(intensity: 0.8)
+                                    restartPreviewExplain()
+                                } label: {
+                                    Label("重新解释", systemImage: "arrow.clockwise")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(ReadingTheme.companionBlue)
+                                        .padding(.horizontal, 14)
+                                        .frame(minHeight: 40)
+                                        .background(
+                                            ReadingTheme.companionBlueSoft,
+                                            in: RoundedRectangle(cornerRadius: PRRadius.control, style: .continuous)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(!canStartAsk)
+                            }
+                        }
+                        .padding(.vertical, 4)
                     } else {
                         PureReadCompanionLoading(text: "正在读上文…")
                     }
@@ -469,6 +591,10 @@ struct PureReadCompanionPanel: View {
                     .font(.footnote).foregroundStyle(ReadingTheme.companionBlue)
                     .frame(minHeight: 44)
             }
+            if onConfirmListeningProgress != nil {
+                listeningProgressNotice
+                    .padding(.bottom, 4)
+            }
             inputBar
         }
     }
@@ -492,6 +618,26 @@ struct PureReadCompanionPanel: View {
         }
         .task(id: "\(context.anchor.chapterIndex)-\(notesInProgress)") {
             if !context.isPrivate { await refreshBackfillProgress() }
+        }
+        .task(id: notesBackfill?.isRunning == true) {
+            guard notesBackfill?.isRunning == true else { return }
+            while !Task.isCancelled, notesBackfill?.isRunning == true {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard !Task.isCancelled else { return }
+                await refreshBackfillProgress()
+            }
+            // 状态变化会重启本任务，刷新人物名须独立执行。
+            Task { await onNotesRetried?() }
+        }
+        .alert(
+            notesPlan.map { $0.chapters.isEmpty ? "暂时无法整理" : "整理 \($0.chapters.count) 章已读内容？" } ?? "",
+            isPresented: Binding(get: { notesPlan != nil }, set: { if !$0 { notesPlan = nil } }),
+            presenting: notesPlan
+        ) { plan in
+            if !plan.chapters.isEmpty { Button("开始整理") { startNotes(plan) } }
+            Button(plan.chapters.isEmpty ? "知道了" : "取消", role: .cancel) {}
+        } message: { plan in
+            Text(Self.planMessage(plan))
         }
         .onChange(of: askStreamer.isRunning || recapStreamer.isRunning || notesInProgress) { running in
             if !running { Task { await refreshRequestStatus() } }
@@ -527,10 +673,18 @@ struct PureReadCompanionPanel: View {
         }
         .sheet(isPresented: $showAISettings, onDismiss: {
             Task {
+                let hadErroredEmptyPreview = isPreview
+                    && !askStreamer.isRunning
+                    && conversation.pendingAsk?.reference == initialReference
+                    && askStreamer.errorMessage != nil
+                    && askStreamer.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 await refreshRequestStatus()
                 if !askStreamer.isRunning {
                     finishPendingAsk()
                     if conversation.pendingWrites == 0 { await loadHistory() }
+                }
+                if hadErroredEmptyPreview && hasAPIKey {
+                    didStart = false
                 }
                 startIfNeeded()
             }
@@ -618,6 +772,18 @@ struct PureReadCompanionPanel: View {
         }
     }
 
+    private func restartPreviewExplain() {
+        guard let initialReference, canStartAsk else { return }
+        didStart = true
+        reference = nil
+        draft = ""
+        if conversation.pendingAsk != nil { conversation.discardPendingAsk() }
+        selectSession(nil)
+        conversation.webForNewSession = false
+        let question = initialReference.suggestedQuestion
+        ask(question, display: question, usesTools: false, reference: initialReference)
+    }
+
     private var chatList: some View {
         GeometryReader { geo in
             let viewportHeight = geo.size.height
@@ -640,7 +806,11 @@ struct PureReadCompanionPanel: View {
                                     if isPending {
                                         pendingAnswer
                                     } else {
-                                        answerRow(turn, preceding: messages[..<index])
+                                        answerRow(
+                                            turn,
+                                            preceding: messages[..<index],
+                                            isLatest: index == messages.count - 1 && !streamingHere
+                                        )
                                     }
                                 }
                                 .padding(.vertical, 2)
@@ -720,7 +890,14 @@ struct PureReadCompanionPanel: View {
                     if followsLatest && streamingHere { proxy.scrollTo("latest", anchor: .bottom) }
                 }
                 .task(id: turns.last?.id) {
-                    guard let last = turns.last, last.attachments?.isEmpty == false else { return }
+                    guard let last = turns.last else { return }
+                    guard last.attachments?.isEmpty == false else {
+                        // 追问行在回答落定后才排版出来，等它出现再贴底。
+                        try? await Task.sleep(nanoseconds: 200_000_000)
+                        guard followsLatest, !Task.isCancelled else { return }
+                        withAnimation(reduceMotion ? nil : PRMotion.fade) { proxy.scrollTo("latest", anchor: .bottom) }
+                        return
+                    }
                     await Task.yield()
                     if followsLatest && !Task.isCancelled { proxy.scrollTo(last.id, anchor: .top) }
                 }
@@ -839,70 +1016,74 @@ struct PureReadCompanionPanel: View {
             .transition(reduceMotion ? .opacity : .offset(y: 6).combined(with: .opacity))
     }
 
+    /// 内容贴近输入栏排布，单手就能点到。
     private var emptyConversation: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: PRSpacing.xl) {
-                if hasAPIKey {
-                    Text("读到这里，想问点什么？")
-                        .font(.system(.title2, design: .serif).weight(.semibold))
-                } else {
-                    VStack(alignment: .leading, spacing: PRSpacing.xs) {
-                        Text("和 AI 一起读这本书")
-                            .font(.system(.title2, design: .serif).weight(.semibold))
-                        Text("接入模型后，可以追问选段、回顾前情，或聊聊书里的人物。")
-                            .font(.subheadline)
-                            .foregroundStyle(ReadingTheme.secondaryInk)
-                        Button("配置 AI 后开始对话") { showAISettings = true }
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(ReadingTheme.companionBlue)
-                            .frame(minHeight: 44)
-                    }
-                }
-
-                VStack(spacing: 0) {
-                    readingAction("续读回顾", icon: "clock.arrow.circlepath", separator: !context.isPrivate) { showRecap = true }
-                    if !context.isPrivate {
-                        readingAction("人物与设定", icon: "books.vertical", separator: !context.readHighlights.isEmpty) { showArchive = true }
-                        if !context.readHighlights.isEmpty {
-                            readingAction("问我的划线", icon: "highlighter", separator: false, action: attachHighlights)
-                        }
-                    }
-                }
-                .background(ReadingTheme.surface, in: RoundedRectangle(cornerRadius: PRRadius.card, style: .continuous))
-
-                if hasAPIKey {
-                    VStack(alignment: .leading, spacing: 0) {
-                        Text("聊聊这一章")
-                            .font(.footnote.weight(.semibold))
-                            .foregroundStyle(ReadingTheme.secondaryInk)
-                            .padding(.bottom, PRSpacing.xxs)
-                        ForEach(suggestedQuestions) { quick in
-                            Button { askQuickQuestion(quick) } label: {
-                                HStack {
-                                    Text(quick.rawValue).font(.subheadline)
-                                    Spacer()
-                                    Image(systemName: "arrow.up.left")
-                                        .font(.caption).foregroundStyle(ReadingTheme.secondaryInk)
-                                }
-                                .frame(minHeight: 44)
-                                .contentShape(Rectangle())
+        GeometryReader { geo in
+            ScrollView {
+                VStack(alignment: .leading, spacing: PRSpacing.md) {
+                    Spacer(minLength: 0)
+                    if hasAPIKey {
+                        Text("读到这里，想问点什么？")
+                            .font(.system(.title3, design: .serif).weight(.semibold))
+                        VStack(alignment: .leading, spacing: 0) {
+                            ForEach(suggestedQuestions.prefix(isLarge ? 4 : (onConfirmListeningProgress == nil ? 3 : 2))) { quick in
+                                PureReadCompanionQuestionRow(title: quick.rawValue) { askQuickQuestion(quick) }
+                                    .disabled(!canStartAsk)
                             }
-                            .disabled(!canStartAsk)
+                        }
+                    } else {
+                        VStack(alignment: .leading, spacing: PRSpacing.xs) {
+                            Text("和 AI 一起读这本书")
+                                .font(.system(.title3, design: .serif).weight(.semibold))
+                            Text("接入模型后，可以追问选段、回顾前情，或聊聊书里的人物。")
+                                .font(.subheadline)
+                                .foregroundStyle(ReadingTheme.secondaryInk)
+                            Button("配置 AI 后开始对话") { showAISettings = true }
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(ReadingTheme.companionBlue)
+                                .frame(minHeight: 44)
                         }
                     }
+
+                    HStack(spacing: PRSpacing.xs) {
+                        readingAction("续读回顾", icon: "clock.arrow.circlepath") { showRecap = true }
+                        if !context.isPrivate {
+                            readingAction("人物与设定", icon: "person.2") { showArchive = true }
+                        }
+                    }
+
+                    if hasAPIKey, !context.isPrivate, missingNotes > 0 || notesBackfill?.isRunning == true {
+                        VStack(alignment: .leading, spacing: 0) {
+                            notesRow
+                            Text("整理后，问前面的情节会更准。")
+                                .font(.caption)
+                                .foregroundStyle(ReadingTheme.companionMuted)
+                                .padding(.horizontal, PRSpacing.md)
+                                .padding(.bottom, PRSpacing.sm)
+                        }
+                        .font(.footnote)
+                        .background(ReadingTheme.surface, in: RoundedRectangle(cornerRadius: PRRadius.card, style: .continuous))
+                    }
                 }
+                .foregroundStyle(ReadingTheme.ink)
+                .frame(maxWidth: 540, alignment: .leading)
+                .padding(.horizontal, PRSpacing.page)
+                .padding(.vertical, PRSpacing.md)
+                .frame(maxWidth: .infinity, minHeight: geo.size.height, alignment: .bottom)
             }
-            .foregroundStyle(ReadingTheme.ink)
-            .frame(maxWidth: 540, alignment: .leading)
-            .padding(.horizontal, PRSpacing.page)
-            .padding(.vertical, PRSpacing.xl)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PureReadPressStyle(scale: 0.985))
     }
 
-    private func readingAction(_ title: String, icon: String, separator: Bool, action: @escaping () -> Void) -> some View {
+    private func readingAction(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            PureReadSettingsRow(title: title, icon: icon, showsSeparator: separator)
+            Label(title, systemImage: icon)
+                .font(.subheadline.weight(.medium))
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+                .frame(maxWidth: .infinity, minHeight: 48)
+                .background(ReadingTheme.surface, in: RoundedRectangle(cornerRadius: PRRadius.card, style: .continuous))
+                .contentShape(Rectangle())
         }
     }
 
@@ -988,11 +1169,16 @@ struct PureReadCompanionPanel: View {
         }
     }
 
-    private func answerRow(_ turn: PureReadAskTurn, preceding: ArraySlice<PureReadAskTurn>) -> some View {
+    private func answerRow(
+        _ turn: PureReadAskTurn,
+        preceding: ArraySlice<PureReadAskTurn>,
+        isLatest: Bool = false
+    ) -> some View {
         let ratingBinding = Binding<Bool?>(
             get: { conversation.ratings[turn.id] },
             set: { conversation.ratings[turn.id] = $0 }
         )
+        let followUps = isLatest ? PureReadCitedAnswer.parse(turn.answer).followUps : []
         return VStack(alignment: .leading, spacing: 8) {
             if let reasoning = turn.reasoning, !reasoning.isEmpty {
                 PureReadThinkingDisclosure(
@@ -1023,7 +1209,11 @@ struct PureReadCompanionPanel: View {
                         Toast.show("已复制回答")
                     },
                     onCopyFull: {
-                        UIPasteboard.general.string = turn.answer
+                        let rawWithoutFollowUp = turn.answer
+                            .components(separatedBy: PureReadCitedAnswer.followUpMarker)
+                            .first?
+                            .trimmingCharacters(in: .whitespacesAndNewlines) ?? turn.answer
+                        UIPasteboard.general.string = rawWithoutFollowUp
                         Toast.show("已复制原文及出处")
                     },
                     onRegenerate: { requestRegenerate(turn) },
@@ -1035,6 +1225,17 @@ struct PureReadCompanionPanel: View {
                 ),
                 context: context, anchor: turn.anchor
             )
+            if !followUps.isEmpty && canStartAsk {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(followUps, id: \.self) { suggestion in
+                        PureReadCompanionQuestionRow(title: suggestion) {
+                            PRHaptics.selection()
+                            ask(suggestion, display: suggestion, usesTools: true)
+                        }
+                    }
+                }
+                .buttonStyle(PureReadPressStyle(scale: 0.985))
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -1352,6 +1553,12 @@ struct PureReadCompanionPanel: View {
                 ForEach(conversation.history.recaps.filter { isVisible($0) }.reversed()) { recapHistoryRow($0) }
             }
             .listStyle(.plain)
+            .safeAreaInset(edge: .bottom) {
+                if onConfirmListeningProgress != nil {
+                    listeningProgressNotice
+                        .padding(.vertical, 6)
+                }
+            }
             .navigationTitle("续读回顾")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -1476,29 +1683,36 @@ struct PureReadCompanionPanel: View {
                     affectedFollowingCount: followingTurnCount(after: editing),
                     onCancel: cancelEditTurn
                 )
+                .padding(.horizontal, PRSpacing.xxs)
             }
             if let reference {
                 PureReadCompanionQuote(reference: reference) {
                     if draft == reference.suggestedQuestion { draft = "" }
                     self.reference = nil
                 }
+                .padding(.leading, PRSpacing.xs)
             }
-            composerField
-                .font(.body)
-                .textFieldStyle(.plain)
-                .focused($isInputFocused)
-                .submitLabel(.send)
-                .onSubmit(sendDraft)
-                .padding(.leading, 4)
-            if typeSize >= .xxLarge {
-                HStack(spacing: PRSpacing.xs) {
-                    chatSwitches
+            HStack(alignment: .bottom, spacing: 0) {
+                moreMenu
+                composerField
+                    .font(.body)
+                    .textFieldStyle(.plain)
+                    .focused($isInputFocused)
+                    .submitLabel(.send)
+                    .onSubmit(sendDraft)
+                    .frame(minHeight: 44)
+                if webEnabled {
+                    Button(action: toggleWeb) {
+                        Image(systemName: "globe")
+                            .font(.subheadline)
+                            .foregroundStyle(ReadingTheme.companionBlue)
+                            .frame(width: 36, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .disabled(!canToggleWeb)
+                    .accessibilityLabel("联网已开启")
+                    .accessibilityHint("关闭联网")
                 }
-            }
-            HStack(spacing: PRSpacing.xs) {
-                modelButton
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                if typeSize < .xxLarge { chatSwitches }
                 Button {
                     if isStreamingInCurrent {
                         stopGeneration()
@@ -1511,8 +1725,8 @@ struct PureReadCompanionPanel: View {
                         .font(isStreamingInCurrent ? .system(size: 12, weight: .bold) : .subheadline.weight(.semibold))
                         .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                         .foregroundStyle(colorScheme == .dark ? .black : .white)
-                        .frame(width: 34, height: 34)
-                        .background(canSend || isStreamingInCurrent ? ReadingTheme.companionBlue : ReadingTheme.companionMuted.opacity(0.42), in: Circle())
+                        .frame(width: 32, height: 32)
+                        .background(canSend || isStreamingInCurrent ? ReadingTheme.companionBlue : ReadingTheme.companionMuted.opacity(0.32), in: Circle())
                         .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
@@ -1522,9 +1736,8 @@ struct PureReadCompanionPanel: View {
         }
         .font(.caption.weight(.medium))
         .buttonStyle(.plain)
-        .padding(.leading, PRSpacing.sm)
-        .padding(.trailing, PRSpacing.xs)
-        .padding(.top, PRSpacing.sm)
+        .padding(.horizontal, PRSpacing.xxs)
+        .padding(.top, editingTurn != nil || reference != nil ? PRSpacing.xs : PRSpacing.xxs)
         .padding(.bottom, PRSpacing.xxs)
         .background(ReadingTheme.surface, in: RoundedRectangle(cornerRadius: PRRadius.panel, style: .continuous))
         .overlay {
@@ -1542,14 +1755,58 @@ struct PureReadCompanionPanel: View {
         .accessibilityHidden(showSessions)
     }
 
-    @ViewBuilder
-    private var chatSwitches: some View {
-        PureReadCompanionSwitch(title: "联网", icon: "globe", isOn: webEnabled, action: toggleWeb)
-            .disabled(!conversation.isHistoryLoaded || conversation.pendingWrites > 0
-                      || (askStreamer.isRunning && conversation.showsPendingInSelectedSession))
-        PureReadCompanionSwitch(title: "允许推测", icon: "sparkles", isOn: allowSpeculation) {
-            allowSpeculation.toggle()
+    private var canToggleWeb: Bool {
+        conversation.isHistoryLoaded && conversation.pendingWrites == 0
+            && !(askStreamer.isRunning && conversation.showsPendingInSelectedSession)
+    }
+
+    /// 不常改的选项都收在这里，输入栏只留输入和发送。
+    private var moreMenu: some View {
+        Menu {
+            Section {
+                Button { showRecap = true } label: { Label("续读回顾", systemImage: "clock.arrow.circlepath") }
+                if !context.isPrivate {
+                    Button { showArchive = true } label: { Label("人物与设定", systemImage: "person.2") }
+                    if !context.readHighlights.isEmpty {
+                        Button(action: attachHighlights) { Label("问我的划线", systemImage: "highlighter") }
+                            .disabled(!canManageSessions)
+                    }
+                }
+                Menu {
+                    ForEach(PureReadQuickQuestion.allCases) { quick in
+                        Button(quick.rawValue) { askQuickQuestion(quick) }
+                    }
+                } label: {
+                    Label("快捷提问", systemImage: "text.bubble")
+                }
+                .disabled(!canStartAsk)
+            }
+            Section {
+                Button(action: toggleWeb) {
+                    Label(webEnabled ? "关闭联网" : "开启联网", systemImage: webEnabled ? "checkmark" : "globe")
+                }
+                .disabled(!canToggleWeb)
+                Button { allowSpeculation.toggle() } label: {
+                    Label(allowSpeculation ? "只按原文回答" : "允许推测", systemImage: allowSpeculation ? "text.book.closed" : "sparkles")
+                }
+            }
+            Section {
+                Button {
+                    isInputFocused = false
+                    showModelMenu = true
+                    Task { availableModels = await context.aiService.cachedAvailableModels() }
+                } label: {
+                    Label(aiConfig.model.isEmpty ? "模型与笔记" : "模型与笔记 · \(aiConfig.model)", systemImage: "slider.horizontal.3")
+                }
+            }
+        } label: {
+            Image(systemName: "plus")
+                .font(.body.weight(.medium))
+                .foregroundStyle(ReadingTheme.companionMuted)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
         }
+        .accessibilityLabel("更多提问选项")
     }
 
     @ViewBuilder
@@ -1561,33 +1818,6 @@ struct PureReadCompanionPanel: View {
         } else {
             TextField(placeholder, text: $draft)
         }
-    }
-
-    private var modelButton: some View {
-        let status = statusAppearance
-        return Button {
-            isInputFocused = false
-            showModelMenu.toggle()
-            if showModelMenu {
-                Task { availableModels = await context.aiService.cachedAvailableModels() }
-            }
-        } label: {
-            HStack(spacing: 4) {
-                Circle().fill(status.color).frame(width: 6, height: 6)
-                Text(aiConfig.model.isEmpty ? "模型" : aiConfig.model)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.9)
-                    .truncationMode(.middle)
-                Image(systemName: "chevron.down").font(.caption2)
-            }
-            .foregroundStyle(ReadingTheme.ink)
-            .frame(minWidth: 44, minHeight: 44)
-            .contentShape(Rectangle())
-            .layoutPriority(-1)
-        }
-        .accessibilityLabel("问答模型 \(aiConfig.model)")
-        .accessibilityValue(status.message ?? (requestStatus == .succeeded ? "连接正常" : "未验证"))
-        .accessibilityHint("打开模型菜单")
     }
 
     private var modelMenu: some View {
@@ -1636,23 +1866,7 @@ struct PureReadCompanionPanel: View {
                 .padding(.leading, PRSpacing.md).padding(.trailing, PRSpacing.xs)
                 Divider().padding(.vertical, 3)
                 menuSectionTitle("章节分析")
-                HStack(spacing: 6) {
-                    if context.isPrivate {
-                        Text("私密书籍不分析")
-                    } else if let progress = backfillProgress {
-                        Text("已整理 \(progress.analyzed) 章")
-                    } else {
-                        Text("正在读取分析进度…")
-                    }
-                    Spacer()
-                    if failedChapters > 0 {
-                        Button("重试 \(failedChapters)", action: retryNotes)
-                            .foregroundStyle(ReadingTheme.companionBlue)
-                            .disabled(!canRetryNotes)
-                    }
-                }
-                .padding(.horizontal, PRSpacing.md)
-                .frame(minHeight: 44)
+                notesRow
                 PRValueRow {
                     Text("笔记模型")
                 } value: {
@@ -1703,7 +1917,7 @@ struct PureReadCompanionPanel: View {
             defer { isSwitchingModel = false }
             do {
                 var config = await context.aiService.loadConfig()
-                config.model = model
+                config.model = model.trimmingCharacters(in: .whitespacesAndNewlines)
                 try await context.aiService.saveConfig(config)
                 await refreshRequestStatus()
             } catch {
@@ -1746,11 +1960,15 @@ struct PureReadCompanionPanel: View {
         PRHaptics.press()
         switch conversation.stopPendingAsk() {
         case .restoredDraft(let question, let ref):
-            if draft.isEmpty {
-                draft = question
-                reference = ref
+            if isPreview {
+                Toast.show("已停止生成")
+            } else {
+                if draft.isEmpty {
+                    draft = question
+                    reference = ref
+                }
+                Toast.show("已停止生成，问题已保留在输入框")
             }
-            Toast.show("已停止生成，问题已保留在输入框")
         case .restoredBackup:
             Toast.show("已停止重新生成")
         case .keptPartial:
@@ -1771,7 +1989,8 @@ struct PureReadCompanionPanel: View {
             usesTools: request.usesTools,
             reference: request.reference,
             replacingTurnID: turnID,
-            replacedTurnBackup: backup
+            replacedTurnBackup: backup,
+            anchorOverride: request.anchor
         )
     }
 
@@ -1816,7 +2035,13 @@ struct PureReadCompanionPanel: View {
         let usesTools = quick?.usesTools ?? true
         if truncateFollowing {
             await truncateTurnsFrom(turn.id)
-            ask(prompt, display: turn.question, usesTools: usesTools, reference: turn.reference)
+            ask(
+                prompt,
+                display: turn.question,
+                usesTools: usesTools,
+                reference: turn.reference,
+                anchorOverride: turn.anchor
+            )
             return
         }
         // 最新一轮原地重新生成：先移出展示并保留备份，若在无输出前停止可立即恢复原回答。
@@ -1830,7 +2055,8 @@ struct PureReadCompanionPanel: View {
             usesTools: usesTools,
             reference: turn.reference,
             replacingTurnID: turn.id,
-            replacedTurnBackup: turn
+            replacedTurnBackup: turn,
+            anchorOverride: turn.anchor
         )
     }
 
@@ -1840,16 +2066,19 @@ struct PureReadCompanionPanel: View {
         usesTools: Bool,
         reference: PureReadAskTurn.Reference? = nil,
         replacingTurnID: UUID? = nil,
-        replacedTurnBackup: PureReadAskTurn? = nil
+        replacedTurnBackup: PureReadAskTurn? = nil,
+        anchorOverride: PureReadReadingAnchor? = nil
     ) {
         guard canStartAsk else { return }
         trackReask()
         if conversation.pendingAsk != nil { finishPendingAsk() }
         let ctx = context
+        let effectiveAnchor = anchorOverride ?? replacedTurnBackup?.anchor ?? ctx.anchor
+        let effectiveContext = effectiveAnchor == ctx.anchor ? ctx : ctx.withAnchor(effectiveAnchor)
         let turn = PureReadAskTurn(
             id: replacingTurnID ?? UUID(),
             question: display,
-            anchor: replacedTurnBackup?.anchor ?? ctx.anchor,
+            anchor: effectiveAnchor,
             createdAt: replacedTurnBackup?.createdAt ?? Date(),
             reference: reference
         )
@@ -1858,7 +2087,7 @@ struct PureReadCompanionPanel: View {
         var highlights: [ReadingHighlight] = []
         switch reference {
         case .highlights:
-            highlights = ctx.readHighlights
+            highlights = effectiveContext.readHighlights
             selection = nil
             prompt = question
         case .passage(let text):
@@ -1881,17 +2110,18 @@ struct PureReadCompanionPanel: View {
             display: display,
             usesTools: usesTools,
             reference: reference,
-            replacedTurnBackup: replacedTurnBackup
+            replacedTurnBackup: replacedTurnBackup,
+            anchor: effectiveAnchor
         )
-        let priorTurns = turns
-        conversation.prepareAsk(turn, context: ctx, request: request)
+        let priorTurns = turns.filter { isVisible($0, at: effectiveAnchor) }
+        conversation.prepareAsk(turn, context: effectiveContext, request: request)
         let speculation = allowSpeculation
         let onToolProgress = askStreamer.onToolProgress
         askStreamer.start({ [weak conversation] in
             if usesTools { onToolProgress("正在查书…") }
             return try await ctx.engine.streamAsk(
                 bookKey: ctx.bookKey, question: prompt, selection: selection, source: ctx.source,
-                anchor: ctx.anchor, currentChapterText: ctx.currentChapterText,
+                anchor: effectiveAnchor, currentChapterText: effectiveContext.currentChapterText,
                 history: priorTurns, allowSpeculation: speculation, usesTools: usesTools, webModel: searchModel,
                 highlights: highlights, onToolProgress: onToolProgress,
                 onAttachments: { [weak conversation] attachments in

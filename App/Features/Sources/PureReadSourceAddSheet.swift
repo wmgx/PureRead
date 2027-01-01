@@ -1,10 +1,12 @@
 @preconcurrency import AVFoundation
 import CoreImage
+import PhotosUI
 import PureReadFoundation
 import PureReadLocalBook
 import PureReadModels
 import PureReadRuleEngine
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 // MARK: - 统一「添加书源」向导（剪贴板零打扰嗅探 / 订阅默认引导 / 相机与相册扫码 / 文件 / 粘贴 JSON / 手动新建）
@@ -274,13 +276,20 @@ struct PureReadSourceAddSheet: View {
                 )
             }
             .sheet(isPresented: $showQRPhotoPicker) {
-                PureReadDocumentPicker(
-                    contentTypes: [.image, .png, .jpeg],
-                    allowsMultipleSelection: false
-                ) { urls in
-                    guard let url = urls.first else { return }
-                    Task { await decodeQRPhoto(url: url) }
-                }
+                PureReadQRPhotoPickerRepresentable(
+                    onImagePicked: { image in
+                        showQRPhotoPicker = false
+                        decodeQRImage(image)
+                    },
+                    onLoadFailed: {
+                        showQRPhotoPicker = false
+                        Toast.show("未能读取所选图片，请重试", kind: .warning)
+                    },
+                    onCancel: {
+                        showQRPhotoPicker = false
+                    }
+                )
+                .ignoresSafeArea()
             }
             .sheet(isPresented: $showFilePicker) {
                 PureReadDocumentPicker(
@@ -467,9 +476,9 @@ struct PureReadSourceAddSheet: View {
         }
     }
 
-    private func decodeQRPhoto(url: URL) async {
-        guard let data = try? PureReadLocalBookStore.readCoordinatedData(from: url),
-              let ciImage = CIImage(data: data),
+    private func decodeQRImage(_ image: UIImage) {
+        let ciImage: CIImage? = CIImage(image: image) ?? image.cgImage.map { CIImage(cgImage: $0) }
+        guard let ciImage,
               let detector = CIDetector(
                 ofType: CIDetectorTypeQRCode,
                 context: nil,
@@ -566,17 +575,41 @@ struct PureReadSourceImportPreviewSheet: View {
         _subscriptionName = State(initialValue: context.subscriptionName)
         _autoEnableNew = State(initialValue: context.autoEnableNew)
 
-        let changed = Set(context.items.filter { $0.changeKind != .unchanged }.map(\.id))
-        _selectedURLs = State(initialValue: changed.isEmpty ? Set(context.items.map(\.id)) : changed)
+        let autoSelected = Set(
+            context.items
+                .filter { $0.changeKind == .added || $0.changeKind == .updated }
+                .map(\.id)
+        )
+        let fallbackSelectable = Set(
+            context.items
+                .filter { $0.changeKind != .conflict }
+                .map(\.id)
+        )
+        _selectedURLs = State(initialValue: autoSelected.isEmpty ? fallbackSelectable : autoSelected)
     }
 
     private var addedCount: Int { context.items.filter { $0.changeKind == .added }.count }
     private var updatedCount: Int { context.items.filter { $0.changeKind == .updated }.count }
     private var conflictCount: Int { context.items.filter { $0.changeKind == .conflict }.count }
     private var unchangedCount: Int { context.items.filter { $0.changeKind == .unchanged }.count }
+    private var selectableCount: Int { context.items.filter { $0.changeKind != .conflict }.count }
+
+    private var compatibilityReports: [String: PureReadSourceCompatibilityReport] {
+        var map: [String: PureReadSourceCompatibilityReport] = [:]
+        map.reserveCapacity(context.items.count)
+        for item in context.items {
+            map[item.id] = PureReadSourceCompatibilityAnalyzer.analyze(item.source)
+        }
+        return map
+    }
 
     var body: some View {
-        ReadingNavigationStack {
+        let compatByID = compatibilityReports
+        let incompatibleIDs = Set(compatByID.compactMap { $0.value.tier == .unsupportedRhinoJVM ? $0.key : nil })
+        let webViewCount = compatByID.values.filter(\.usesWebView).count
+        let authCount = compatByID.values.filter(\.requiresAuth).count
+
+        return ReadingNavigationStack {
             List {
                 Section {
                     HStack(spacing: PRSpacing.sm) {
@@ -586,6 +619,19 @@ struct PureReadSourceImportPreviewSheet: View {
                             statBadge("冲突 \(conflictCount)", color: ReadingTheme.statusDanger)
                         }
                         statBadge("无变化 \(unchangedCount)", color: ReadingTheme.secondaryInk)
+                    }
+                    if webViewCount > 0 || authCount > 0 || !incompatibleIDs.isEmpty {
+                        HStack(spacing: PRSpacing.xs) {
+                            if authCount > 0 {
+                                statBadge("需登录 \(authCount)", color: ReadingTheme.accent)
+                            }
+                            if webViewCount > 0 {
+                                statBadge("WebView \(webViewCount)", color: ReadingTheme.statusWarning)
+                            }
+                            if !incompatibleIDs.isEmpty {
+                                statBadge("Rhino 不兼容 \(incompatibleIDs.count)", color: ReadingTheme.statusDanger)
+                            }
+                        }
                     }
                     if context.skippedMalformedCount > 0 {
                         Text("已自动跳过 \(context.skippedMalformedCount) 条格式异常条目。")
@@ -613,13 +659,17 @@ struct PureReadSourceImportPreviewSheet: View {
                     Section {
                         HStack(spacing: PRSpacing.xs) {
                             Button("全选") {
-                                selectedURLs = Set(context.items.map(\.id))
+                                selectedURLs = Set(context.items.filter { $0.changeKind != .conflict }.map(\.id))
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
 
                             Button("仅新增与更新") {
-                                selectedURLs = Set(context.items.filter { $0.changeKind != .unchanged }.map(\.id))
+                                selectedURLs = Set(
+                                    context.items
+                                        .filter { $0.changeKind == .added || $0.changeKind == .updated }
+                                        .map(\.id)
+                                )
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
@@ -629,17 +679,35 @@ struct PureReadSourceImportPreviewSheet: View {
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
+
+                            if !incompatibleIDs.isEmpty {
+                                Button("排除不兼容") {
+                                    selectedURLs.subtract(incompatibleIDs)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
                         }
                     } header: {
-                        Text("选择要导入的书源（已选 \(selectedURLs.count) / \(context.items.count)）").textCase(nil)
+                        Text(
+                            conflictCount > 0
+                                ? "选择要导入的书源（已选 \(selectedURLs.count) / \(selectableCount)，另有 \(conflictCount) 条冲突将保留本地）"
+                                : "选择要导入的书源（已选 \(selectedURLs.count) / \(context.items.count)）"
+                        )
+                        .textCase(nil)
+                    } footer: {
+                        if conflictCount > 0 {
+                            Text("标记为「冲突保留本地」的书源因本地已修改规则，单次导入会自动跳过，不会覆盖本地修改。")
+                        }
                     }
                 }
 
                 Section {
                     ForEach(context.items) { item in
-                        let checked = asSubscription || selectedURLs.contains(item.id)
+                        let isConflictLocked = !asSubscription && item.changeKind == .conflict
+                        let checked = asSubscription || (!isConflictLocked && selectedURLs.contains(item.id))
                         Button {
-                            guard !asSubscription else { return }
+                            guard !asSubscription, !isConflictLocked else { return }
                             if selectedURLs.contains(item.id) {
                                 selectedURLs.remove(item.id)
                             } else {
@@ -648,13 +716,18 @@ struct PureReadSourceImportPreviewSheet: View {
                         } label: {
                             HStack(spacing: PRSpacing.sm) {
                                 if !asSubscription {
-                                    Image(systemName: checked ? "checkmark.circle.fill" : "circle")
-                                        .foregroundStyle(checked ? ReadingTheme.accent : ReadingTheme.secondaryInk)
+                                    if isConflictLocked {
+                                        Image(systemName: "lock.circle.fill")
+                                            .foregroundStyle(ReadingTheme.statusDanger.opacity(0.75))
+                                    } else {
+                                        Image(systemName: checked ? "checkmark.circle.fill" : "circle")
+                                            .foregroundStyle(checked ? ReadingTheme.accent : ReadingTheme.secondaryInk)
+                                    }
                                 }
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(item.source.bookSourceName)
                                         .font(.subheadline.weight(.medium))
-                                        .foregroundStyle(ReadingTheme.ink)
+                                        .foregroundStyle(isConflictLocked ? ReadingTheme.secondaryInk : ReadingTheme.ink)
                                         .lineLimit(1)
                                     Text(item.source.host.isEmpty ? item.source.bookSourceUrl : item.source.host)
                                         .font(.caption2)
@@ -662,6 +735,9 @@ struct PureReadSourceImportPreviewSheet: View {
                                         .lineLimit(1)
                                 }
                                 Spacer()
+                                if let report = compatByID[item.id] {
+                                    compatibilityTierBadge(report)
+                                }
                                 changeKindBadge(item.changeKind)
                             }
                         }
@@ -696,6 +772,20 @@ struct PureReadSourceImportPreviewSheet: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
             .background(color.opacity(0.12), in: Capsule())
+    }
+
+    @ViewBuilder
+    private func compatibilityTierBadge(_ report: PureReadSourceCompatibilityReport) -> some View {
+        switch report.tier {
+        case .unsupportedRhinoJVM:
+            statBadge("不兼容", color: ReadingTheme.statusDanger)
+        case .requiresLogin:
+            statBadge("需登录", color: ReadingTheme.accent)
+        case .requiresWebView:
+            statBadge("WebView", color: ReadingTheme.statusWarning)
+        case .fullySupported:
+            EmptyView()
+        }
     }
 
     private func changeKindBadge(_ kind: PureReadSourceImportChangeKind) -> some View {
@@ -736,11 +826,22 @@ struct PureReadSourceImportPreviewSheet: View {
                 }
                 onConfirmed(true)
             } else {
+                let skippedConflictCount = context.items.filter { $0.changeKind == .conflict }.count
                 let chosen = context.items
-                    .filter { selectedURLs.contains($0.id) }
+                    .filter { $0.changeKind != .conflict && selectedURLs.contains($0.id) }
                     .map(\.source)
+                guard !chosen.isEmpty else {
+                    if skippedConflictCount > 0 {
+                        Toast.show("跳过 \(skippedConflictCount) 条本地已修改书源，无其他可导入项", kind: .information)
+                    }
+                    return
+                }
                 try await manager.importStandaloneSources(chosen)
-                Toast.show("已成功导入 \(chosen.count) 条书源")
+                if skippedConflictCount > 0 {
+                    Toast.show("已成功导入 \(chosen.count) 条书源（跳过 \(skippedConflictCount) 条本地已修改书源）")
+                } else {
+                    Toast.show("已成功导入 \(chosen.count) 条书源")
+                }
                 if runQuickCheckAfter {
                     manager.startHealthCheck(targets: chosen, mode: .quick)
                 }
@@ -953,6 +1054,88 @@ private struct PureReadAVQRScannerRepresentable: UIViewControllerRepresentable {
                     }
                 }
                 self.onCodeDetected?(value)
+            }
+        }
+    }
+}
+
+// MARK: - iOS 15+ 原生系统相册二维码图片选择器（PHPickerViewController）
+
+private struct PureReadQRPhotoPickerRepresentable: UIViewControllerRepresentable {
+    let onImagePicked: (UIImage) -> Void
+    let onLoadFailed: () -> Void
+    let onCancel: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(
+            onImagePicked: onImagePicked,
+            onLoadFailed: onLoadFailed,
+            onCancel: onCancel
+        )
+    }
+
+    func makeUIViewController(context: Context) -> PHPickerViewController {
+        var config = PHPickerConfiguration()
+        config.filter = .images
+        config.selectionLimit = 1
+        config.preferredAssetRepresentationMode = .current
+        let picker = PHPickerViewController(configuration: config)
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: PHPickerViewController, context: Context) {}
+
+    @MainActor
+    final class Coordinator: NSObject, PHPickerViewControllerDelegate {
+        private let onImagePicked: (UIImage) -> Void
+        private let onLoadFailed: () -> Void
+        private let onCancel: () -> Void
+        private var didFinish = false
+
+        init(
+            onImagePicked: @escaping (UIImage) -> Void,
+            onLoadFailed: @escaping () -> Void,
+            onCancel: @escaping () -> Void
+        ) {
+            self.onImagePicked = onImagePicked
+            self.onLoadFailed = onLoadFailed
+            self.onCancel = onCancel
+        }
+
+        func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+            guard !didFinish else { return }
+            didFinish = true
+            guard let provider = results.first?.itemProvider else {
+                onCancel()
+                return
+            }
+            Self.loadUIImage(from: provider) { image in
+                Task { @MainActor in
+                    if let image {
+                        self.onImagePicked(image)
+                    } else {
+                        self.onLoadFailed()
+                    }
+                }
+            }
+        }
+
+        /// 显式声明 `nonisolated`：避免 Swift 6 对 `NSItemProvider` 后台队列回调注入主线程断言。
+        private nonisolated static func loadUIImage(
+            from provider: NSItemProvider,
+            completion: @escaping @Sendable (UIImage?) -> Void
+        ) {
+            if provider.canLoadObject(ofClass: UIImage.self) {
+                _ = provider.loadObject(ofClass: UIImage.self) { object, _ in
+                    completion(object as? UIImage)
+                }
+            } else if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+                _ = provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
+                    completion(data.flatMap(UIImage.init(data:)))
+                }
+            } else {
+                completion(nil)
             }
         }
     }

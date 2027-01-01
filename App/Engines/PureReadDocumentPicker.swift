@@ -9,8 +9,25 @@ struct PureReadDocumentPicker: UIViewControllerRepresentable {
     /// 支持所有本地书籍、书源与 ZIP 备份（含 `.item` 兜底，确保绝不置灰）。
     static let allImportableTypes: [UTType] = {
         var types: [UTType] = [.item, .zip, .archive, .data, .plainText, .text, .pdf, .json]
-        if let epub = UTType(filenameExtension: "epub") { types.append(epub) }
-        if let pkZip = UTType("com.pkware.zip-archive") { types.append(pkZip) }
+        for ext in ["epub", "mobi", "azw3", "cbz", "docx", "md", "markdown"] {
+            if let ut = UTType(filenameExtension: ext), !types.contains(ut) {
+                types.append(ut)
+            }
+        }
+        if let pkZip = UTType("com.pkware.zip-archive"), !types.contains(pkZip) {
+            types.append(pkZip)
+        }
+        return types
+    }()
+
+    /// 支持导入本地自定义字体（`.ttf` / `.otf` / `.ttc`）。
+    static let fontTypes: [UTType] = {
+        var types: [UTType] = [.font, .data, .item]
+        for ext in ["ttf", "otf", "ttc"] {
+            if let ut = UTType(filenameExtension: ext), !types.contains(ut) {
+                types.insert(ut, at: 0)
+            }
+        }
         return types
     }()
 

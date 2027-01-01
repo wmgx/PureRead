@@ -219,6 +219,23 @@ final class PureReadCompanionConversation: ObservableObject {
         let usesTools: Bool
         let reference: PureReadAskTurn.Reference?
         let replacedTurnBackup: PureReadAskTurn?
+        let anchor: PureReadReadingAnchor?
+
+        init(
+            prompt: String,
+            display: String,
+            usesTools: Bool,
+            reference: PureReadAskTurn.Reference?,
+            replacedTurnBackup: PureReadAskTurn?,
+            anchor: PureReadReadingAnchor? = nil
+        ) {
+            self.prompt = prompt
+            self.display = display
+            self.usesTools = usesTools
+            self.reference = reference
+            self.replacedTurnBackup = replacedTurnBackup
+            self.anchor = anchor
+        }
     }
 
     enum StopOutcome {

@@ -38,6 +38,129 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
     @Published var prefetchedCount: Int = 0
     /// 稳定引用型事件通道（`didSet` 语义、订阅时不回放），供阅读器安全监听句/段变化而不会因 `.removeDuplicates()` 触发 SwiftUI 无限重订阅。
     let spokenPositionDidChange = PassthroughSubject<Void, Never>()
+    private static let globalDefaultRateKey = "pureread.speechGlobalDefaultRate"
+    private static let perBookRatesKey = "pureread.speechPerBookRates"
+    private static let rememberPerBookRateKey = "pureread.speechRememberPerBookRate"
+    private static let allowMixWithOthersKey = "pureread.speechAllowMixWithOthers"
+    private static let lastSleepMinutesKey = "pureread.speechLastSleepMinutes"
+    private static let loudnessBalanceKey = "pureread.speechLoudnessBalance"
+    private static let autoPlayNextBookKey = "pureread.speechAutoPlayNextBook"
+
+    private var isApplyingBookSpeechRate = false
+    private var engineBalancedVolumeCache: [String: Float] = [:]
+
+    @Published var lastSleepTimerMinutes: Int? = {
+        let saved = UserDefaults.standard.integer(forKey: lastSleepMinutesKey)
+        return saved > 0 ? saved : nil
+    }()
+
+    @Published var enableLoudnessBalance: Bool = {
+        let defaults = UserDefaults.standard
+        return defaults.object(forKey: loudnessBalanceKey) != nil
+            ? defaults.bool(forKey: loudnessBalanceKey)
+            : true
+    }() {
+        didSet {
+            UserDefaults.standard.set(enableLoudnessBalance, forKey: Self.loudnessBalanceKey)
+            if let player = audioPlayer {
+                if !enableLoudnessBalance {
+                    player.volume = 1.0
+                } else {
+                    let key = (activeEngine?.id).map(String.init) ?? "default"
+                    player.volume = engineBalancedVolumeCache[key] ?? 0.78
+                }
+            }
+        }
+    }
+
+    @Published var autoPlayNextBook: Bool = {
+        UserDefaults.standard.bool(forKey: autoPlayNextBookKey)
+    }() {
+        didSet {
+            UserDefaults.standard.set(autoPlayNextBook, forKey: Self.autoPlayNextBookKey)
+        }
+    }
+
+    /// 响度均衡纯函数：按当前分贝平均响度平滑映射至 `[0.45, 1.0]`，使不同在线 TTS 音色音量保持接近。
+    nonisolated static func balancedVolume(
+        averagePowerDB: Float,
+        targetDB: Float = -18.0,
+        baselineVolume: Float = 0.78
+    ) -> Float {
+        guard averagePowerDB.isFinite, averagePowerDB > -60 else { return baselineVolume }
+        let deltaDB = max(-10.0, min(10.0, targetDB - averagePowerDB))
+        let linearGain = powf(10.0, deltaDB / 20.0)
+        return min(1.0, max(0.45, baselineVolume * linearGain))
+    }
+
+    @Published var rememberPerBookSpeechRate: Bool = {
+        let defaults = UserDefaults.standard
+        return defaults.object(forKey: rememberPerBookRateKey) != nil
+            ? defaults.bool(forKey: rememberPerBookRateKey)
+            : true
+    }() {
+        didSet {
+            UserDefaults.standard.set(rememberPerBookSpeechRate, forKey: Self.rememberPerBookRateKey)
+            if rememberPerBookSpeechRate, let book = activeBook {
+                savePerBookSpeechRate(speechRate, for: book)
+            }
+        }
+    }
+
+    @Published var allowMixWithOthers: Bool = {
+        UserDefaults.standard.bool(forKey: allowMixWithOthersKey)
+    }() {
+        didSet {
+            UserDefaults.standard.set(allowMixWithOthers, forKey: Self.allowMixWithOthersKey)
+            if isPlaying {
+                configureAudioSession()
+            }
+        }
+    }
+
+    private var globalDefaultSpeechRate: Double {
+        get {
+            let saved = UserDefaults.standard.double(forKey: Self.globalDefaultRateKey)
+            if saved >= 0.5 && saved <= 2.5 { return saved }
+            let legacy = UserDefaults.standard.double(forKey: "pureread.speechRate")
+            return legacy >= 0.5 && legacy <= 2.5 ? legacy : 1.0
+        }
+        set {
+            let clamped = min(2.5, max(0.5, newValue))
+            UserDefaults.standard.set(clamped, forKey: Self.globalDefaultRateKey)
+        }
+    }
+
+    private static func perBookRateKey(for book: PureReadBook) -> String {
+        let name = book.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let author = book.author.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !name.isEmpty {
+            return "\(name)|\(author)"
+        }
+        return book.bookUrl
+    }
+
+    func storedPerBookSpeechRate(for book: PureReadBook) -> Double? {
+        guard let map = UserDefaults.standard.dictionary(forKey: Self.perBookRatesKey) as? [String: Double],
+              let rate = map[Self.perBookRateKey(for: book)],
+              rate >= 0.5 && rate <= 2.5 else {
+            return nil
+        }
+        return rate
+    }
+
+    private func savePerBookSpeechRate(_ rate: Double, for book: PureReadBook) {
+        var map = (UserDefaults.standard.dictionary(forKey: Self.perBookRatesKey) as? [String: Double]) ?? [:]
+        map[Self.perBookRateKey(for: book)] = min(2.5, max(0.5, rate))
+        if map.count > 300 {
+            let dropCount = map.count - 300
+            for k in map.keys.prefix(dropCount) {
+                map.removeValue(forKey: k)
+            }
+        }
+        UserDefaults.standard.set(map, forKey: Self.perBookRatesKey)
+    }
+
     @Published var speechRate: Double = {
         let saved = UserDefaults.standard.double(forKey: "pureread.speechRate")
         return saved >= 0.5 && saved <= 2.5 ? saved : 1.0
@@ -49,6 +172,13 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
                 return
             }
             UserDefaults.standard.set(clamped, forKey: "pureread.speechRate")
+            if !isApplyingBookSpeechRate {
+                if rememberPerBookSpeechRate, let book = activeBook {
+                    savePerBookSpeechRate(clamped, for: book)
+                } else {
+                    globalDefaultSpeechRate = clamped
+                }
+            }
             if abs(clamped - oldValue) > 0.001 {
                 scheduleDebouncedRatePrefetchRefresh()
                 updateNowPlaying()
@@ -64,34 +194,81 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
     }
     @Published var sleepMinutesRemaining: Int? = nil
     @Published var lastError: String? = nil
-    @Published var speechLevel: PureReadSpeechLevel = {
-        let defaults = UserDefaults.standard
-        if let raw = defaults.object(forKey: "pureread.speechLevel") as? Int,
-           let level = PureReadSpeechLevel(rawValue: raw) { return level }
-        return defaults.object(forKey: "pureread.speechSkipClutter") as? Bool == false ? .original : .clean
-    }() {
-        didSet {
-            guard speechLevel != oldValue else { return }
-            replayingParagraph = nil
-            UserDefaults.standard.set(speechLevel.rawValue, forKey: "pureread.speechLevel")
-            if speechLevel == .brief || oldValue == .brief || !hasSpeechMarks {
-                refreshAIPlans()
-            } else {
-                refreshSpeechAudio()
-            }
-        }
+    /// 按书籍主键（`companionBookKey`）独立保存的精读/精听配置（同书阅读与听书共用，各书互不影响）。
+    @Published private(set) var bookSpeechSettingsMap: [String: PureReadBookSpeechSettings] =
+        PureReadBookSpeechSettingsStorage.loadAll()
+    /// 某本书的精读/精听配置变更时发送其 `companionBookKey`，供阅读页与沉浸听书页按书精准响应。
+    let bookSpeechSettingsDidChange = PassthroughSubject<String, Never>()
+
+    private var activeBookKey: String? {
+        activeBook.map(PureReadAppContainer.companionBookKey(for:))
     }
-    @Published var speechAggressiveness: PureReadSpeechAggressiveness = {
-        if let raw = UserDefaults.standard.string(forKey: "pureread.speechAggressiveness"),
-           let value = PureReadSpeechAggressiveness(rawValue: raw) { return value }
-        return .balanced
-    }() {
-        didSet {
-            guard speechAggressiveness != oldValue else { return }
-            replayingParagraph = nil
-            UserDefaults.standard.set(speechAggressiveness.rawValue, forKey: "pureread.speechAggressiveness")
-            refreshAIPlans()
+
+    func speechSettings(for bookKey: String) -> PureReadBookSpeechSettings {
+        PureReadBookSpeechSettingsStorage.settings(for: bookKey, in: bookSpeechSettingsMap)
+    }
+
+    func speechSettings(for book: PureReadBook?) -> PureReadBookSpeechSettings {
+        guard let book else { return .default }
+        return speechSettings(for: PureReadAppContainer.companionBookKey(for: book))
+    }
+
+    func speechMode(for book: PureReadBook?) -> PureReadSpeechMode {
+        speechSettings(for: book).mode
+    }
+
+    func isAIOptimizationEnabled(for book: PureReadBook?) -> Bool {
+        speechSettings(for: book).aiOptimizationEnabled
+    }
+
+    /// 当前正在播报书籍的精听档位。
+    var speechMode: PureReadSpeechMode {
+        speechSettings(for: activeBook).mode
+    }
+
+    /// 当前正在播报书籍是否开启 AI 精读与朗读优化。
+    var isAIOptimizationEnabled: Bool {
+        speechSettings(for: activeBook).aiOptimizationEnabled
+    }
+
+    func setSpeechMode(_ mode: PureReadSpeechMode, for book: PureReadBook) {
+        updateSpeechSettings(for: book) { $0.mode = mode }
+    }
+
+    func setAIOptimizationEnabled(_ enabled: Bool, for book: PureReadBook) {
+        updateSpeechSettings(for: book) { $0.aiOptimizationEnabled = enabled }
+    }
+
+    func updateSpeechSettings(
+        for book: PureReadBook,
+        _ mutate: (inout PureReadBookSpeechSettings) -> Void
+    ) {
+        let key = PureReadAppContainer.companionBookKey(for: book)
+        let result = PureReadBookSpeechSettingsStorage.update(for: key, in: &bookSpeechSettingsMap, mutate: mutate)
+        guard result.old != result.new else { return }
+        PureReadBookSpeechSettingsStorage.saveAll(bookSpeechSettingsMap)
+        if activeBookKey == key {
+            handleActiveBookSpeechSettingsChanged(from: result.old, to: result.new)
         }
+        bookSpeechSettingsDidChange.send(key)
+    }
+
+    func removeSpeechSettings(for bookKey: String) {
+        guard let removed = bookSpeechSettingsMap.removeValue(forKey: bookKey) else { return }
+        PureReadBookSpeechSettingsStorage.saveAll(bookSpeechSettingsMap)
+        if activeBookKey == bookKey {
+            handleActiveBookSpeechSettingsChanged(from: removed, to: .default)
+        }
+        bookSpeechSettingsDidChange.send(bookKey)
+    }
+
+    private func handleActiveBookSpeechSettingsChanged(
+        from old: PureReadBookSpeechSettings,
+        to new: PureReadBookSpeechSettings
+    ) {
+        guard hasActiveSession else { return }
+        replayingParagraph = nil
+        refreshAIPlans()
     }
     @Published var prefetchNextChapter = UserDefaults.standard.object(forKey: "pureread.tts.prefetchNextChapter") as? Bool ?? true {
         didSet {
@@ -100,7 +277,7 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
             updateNextChapterPrefetch()
         }
     }
-    @Published var speechCuts: [Int: PureReadSpeechLevel] = [:]
+    @Published var speechCuts: [Int: PureReadSpeechCut] = [:]
     @Published var speechBriefs: [Int: SpeechBrief] = [:]
     /// 补听只在本自然段内临时取消略过，包含拆开的长句和对白。
     @Published private(set) var replayingParagraph: Int?
@@ -170,6 +347,8 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
     typealias NextChapterLoader = @MainActor (_ index: Int, _ mode: ChapterLoad) async -> (title: String, body: String)?
     var onRequestNextChapter: NextChapterLoader?
     var onRequestPreviousChapter: (() async -> (title: String, body: String)?)?
+    /// 播完最后一章且开启「自动续播下一本」时由容器提供书架下一本可听书籍。
+    var onRequestNextBook: ((_ finishedBook: PureReadBook) async -> (book: PureReadBook, chapterTitle: String, chapterIndex: Int, body: String)?)?
     var onRecordListeningSession: ((String, String, Date, Int) -> Void)?
     @Published var stopAfterCurrentChapter: Bool = false {
         didSet {
@@ -195,6 +374,7 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
     private var pendingSystemSpeechTask: Task<Void, Never>?
     private var sentenceSyncTask: Task<Void, Never>?
     private var sleepTimerTask: Task<Void, Never>?
+    private var sleepTimerGeneration: UInt64 = 0
     private var ratePrefetchDebounceTask: Task<Void, Never>?
     var prefetchCache: [Int: Data] = [:]
     var prefetchTasks: [Int: Task<Data?, Never>] = [:]
@@ -221,14 +401,31 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
     // MARK: AI 朗读优化 / 听书确认进度（逻辑见 PureReadAudioCompanionBridge.swift）
     /// 章节笔记存储与预处理入口，由容器注入。
     var companionEngine: PureReadCompanionEngine?
-    var companionPreprocess: ((PureReadBook, Int, Bool) async -> String?)?
+    var companionPreprocess: ((PureReadBook, Int, Bool, (@Sendable (PureReadChapterInsight) -> Void)?) async -> String?)?
+    /// 听书翻到下一章后，在后台为刚听完的上一章生成阅读笔记（独立于 AI 朗读优化，不阻塞朗读标注）。
+    var companionNotesPreprocess: ((PureReadBook, Int) async -> Void)?
+    /// 容器注入的正文替换净化规则提供者，确保所有听书入口（含非阅读页及自动续播）统一净化正文。
+    var replaceRulesProvider: (@MainActor () -> [PureReadReplaceRule])?
     let listeningTracker = PureReadListeningTracker()
     /// 保留完整朗读队列，切换精听档位时无需重切正文或重置当前位置。
     var speechEntries: [SpeakableSegmentEntry] = []
     var aiPlans: [Int: PureReadSpeechPlan] = [:]
     var insightCache: [String: PureReadChapterInsight] = [:]
+    /// 当前章从本书前文继承的一致多音字读音（优先级：手动规则 > 本章 AI > 本书继承 > 内置词典）。
+    var bookPronunciations: [PureReadPolyphoneFix] = []
     var insightLoadTask: Task<Void, Never>?
+    var insightLoadToken = UUID()
+    var listeningNotesTasks: [String: Task<Void, Never>] = [:]
     private let maxSegmentChars = 160
+
+    static let builtInPolyphonesDefaultsKey = "pureread.enableBuiltInPolyphones"
+
+    /// 「内置网文多音字词典」开关，默认开启（即使未开启 AI 或离线系统语音也能自动纠正高频易错词）。
+    static var isBuiltInPolyphonesEnabled: Bool {
+        let defaults = UserDefaults.standard
+        return defaults.object(forKey: builtInPolyphonesDefaultsKey) == nil
+            || defaults.bool(forKey: builtInPolyphonesDefaultsKey)
+    }
 
     private enum SynthesizeAttemptOutcome: Sendable {
         case audio(Data)
@@ -241,7 +438,11 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
         let displayText: String
         let chapterFraction: Double
         var paragraphIndex: Int = 0
-        var isParagraphEnd: Bool = true
+        var breakAfter: PureReadSpeechBreakKind = .paragraphEnd
+
+        var isParagraphEnd: Bool {
+            breakAfter == .paragraphEnd || breakAfter == .sceneBreak
+        }
     }
 
     override init() {
@@ -252,6 +453,24 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
         installAudioSessionObservers()
     }
 
+    /// 「正文替换净化」开关（与阅读器共用 `pureread.enableReplaceRules`，默认开启）。
+    static var isReplaceRulesEnabled: Bool {
+        let defaults = UserDefaults.standard
+        return defaults.object(forKey: "pureread.enableReplaceRules") == nil
+            || defaults.bool(forKey: "pureread.enableReplaceRules")
+    }
+
+    /// 统一听书正文净化：按书籍范围应用启用中的 `scopeContent` 替换净化规则，并清理 `[[IMG:...]]` / `[[PR_IMG:...]]` 插图标记。
+    func sanitizeTextForSpeech(_ text: String, book: PureReadBook?, bookTitle: String? = nil) -> String {
+        PureReadSpeechTextSanitizer.sanitize(
+            text,
+            bookName: book?.name ?? bookTitle ?? "",
+            sourceUrl: book?.origin ?? "",
+            replaceRules: replaceRulesProvider?() ?? [],
+            enableReplaceRules: Self.isReplaceRulesEnabled
+        )
+    }
+
     func startReading(
         book: PureReadBook? = nil,
         bookTitle: String,
@@ -260,19 +479,29 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
         text: String,
         engine: PureReadTTSEngineConfig?,
         apiKey: String?,
-        startingAtText: String? = nil
+        startingAtText: String? = nil,
+        preserveSleepTimer: Bool = false
     ) {
-        // 手动切到已预取的下一章时，跨会话保留匹配的片段。
+        // 手动切到已预取的下一章时，跨会话保留匹配的片段；同时记录切章前的会话状态用于听书自动笔记。
+        let previousBook = activeBook
+        let previousChapter = currentChapterIndex
+        let hadActiveSession = !segments.isEmpty
         let reuse = book?.bookUrl == activeBook?.bookUrl && chapterIndex == currentChapterIndex.map { $0 + 1 }
             && engine == activeEngine && apiKey == activeAPIKey
         let prepared = reuse ? nextChapterAudio : [:]
         // 即将立刻激活新会话，避免先 setActive(false) 再立即 setActive(true) 触发 AVAudioSession IsBusy。
-        stop(clearCallbacks: false, deactivateAudioSession: false)
+        stop(clearCallbacks: false, deactivateAudioSession: false, preserveSleepTimer: preserveSleepTimer)
+        let sanitizedText = sanitizeTextForSpeech(text, book: book, bookTitle: bookTitle)
+        let sanitizedStartText: String? = startingAtText.map { raw in
+            let cleaned = sanitizeTextForSpeech(raw, book: book, bookTitle: bookTitle)
+            return cleaned.isEmpty ? raw : cleaned
+        }
         let entries = Self.buildSpeakableEntries(
-            from: text,
+            from: sanitizedText,
             maxChars: maxSegmentChars,
             bookName: book?.name ?? bookTitle,
-            sourceUrl: book?.origin
+            sourceUrl: book?.origin,
+            splitDialogue: engine == nil && enableDialoguePitch
         )
         guard !entries.isEmpty else {
             UnifiedSpeechAudioEngine.shared.isCoordinatedExternally = false
@@ -281,18 +510,35 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
             lastError = "当前章节无可朗读正文"
             return
         }
-        let startIndex = Self.findStartingSegmentIndex(in: entries, matching: startingAtText)
+        let startIndex = Self.findStartingSegmentIndex(in: entries, matching: sanitizedStartText)
         generation &+= 1
         activeBook = book
+        if rememberPerBookSpeechRate, let book {
+            let bookTargetRate = storedPerBookSpeechRate(for: book) ?? globalDefaultSpeechRate
+            if abs(speechRate - bookTargetRate) > 0.001 {
+                isApplyingBookSpeechRate = true
+                speechRate = bookTargetRate
+                isApplyingBookSpeechRate = false
+            }
+        }
         currentBookTitle = bookTitle
         activeEngine = engine
         activeAPIKey = apiKey
-        installChapter(entries, title: chapterTitle, body: text, index: chapterIndex, start: startIndex, prepared: prepared)
+        installChapter(entries, title: chapterTitle, body: sanitizedText, index: chapterIndex, start: startIndex, prepared: prepared)
+        if hadActiveSession,
+           let previousBook,
+           let book,
+           previousBook.bookUrl == book.bookUrl,
+           let previousChapter,
+           let chapterIndex,
+           chapterIndex == previousChapter + 1 {
+            scheduleListeningNotesPreprocess(book: previousBook, completedChapter: previousChapter)
+        }
         self.resetHTTPTTSCircuitBreaker()
         self.lastError = nil
         self.isPlaying = true
         trackListening(.listeningStart)
-        trackListening(.optimization, result: Self.isAIOptimizationEnabled)
+        trackListening(.optimization, result: isAIOptimizationEnabled)
         self.listenStartedAt = Date()
         syncIdleTimer()
 
@@ -398,11 +644,11 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
                                  chapter: currentChapterIndex, result: result, count: count)
     }
 
-    func resume() {
+    func resume(recordInteraction: Bool = true) {
         guard !isPlaying, !segments.isEmpty else { return }
         isPlaying = true
         trackListening(.listeningStart)
-        trackListening(.optimization, result: Self.isAIOptimizationEnabled)
+        trackListening(.optimization, result: isAIOptimizationEnabled)
         listenStartedAt = Date()
         syncIdleTimer()
         configureAudioSession()
@@ -410,7 +656,11 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
         schedulePrefetchWindow(around: currentSegmentIndex)
         speakCurrentSegment()
         updateNowPlaying()
-        noteListeningInteraction()
+        if recordInteraction {
+            noteListeningInteraction()
+        } else if let book = activeBook {
+            listeningTracker.clearStop(bookKey: PureReadAppContainer.companionBookKey(for: book))
+        }
     }
 
     func togglePlayPause() {
@@ -421,7 +671,7 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
         }
     }
 
-    /// 用户主动暂停（记为一次交互，区别于睡眠定时/中断导致的暂停）。
+    /// 用户主动暂停（空闲不足 10 分钟视为确认交互；长空闲后暂停仅记停止点，不推进确认进度）。
     func userPause() {
         noteListeningInteraction(paused: true)
         pause()
@@ -475,8 +725,8 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
         updateNowPlaying()
     }
 
-    private func syncIdleTimer() {
-        let keepAwake = UserDefaults.standard.bool(forKey: "pureread.speechKeepScreenOn")
+    func syncIdleTimer(keepAwakeOverride: Bool? = nil) {
+        let keepAwake = keepAwakeOverride ?? UserDefaults.standard.bool(forKey: "pureread.speechKeepScreenOn")
         PureReadIdleTimerCoordinator.shared.setLease("tts", active: isPlaying && keepAwake)
     }
 
@@ -491,18 +741,27 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
         onRecordListeningSession?(url, title, started, elapsed)
     }
 
-    func stop(clearCallbacks: Bool = false, deactivateAudioSession: Bool = true) {
+    func stop(
+        clearCallbacks: Bool = false,
+        deactivateAudioSession: Bool = true,
+        preserveSleepTimer: Bool = false
+    ) {
         generation &+= 1
         pause(deactivateAudioSession: deactivateAudioSession)
         cancelAllPrefetches()
-        sleepTimerTask?.cancel()
-        sleepTimerTask = nil
-        sleepMinutesRemaining = nil
-        stopAfterCurrentChapter = false
+        if !preserveSleepTimer {
+            sleepTimerGeneration &+= 1
+            sleepTimerTask?.cancel()
+            sleepTimerTask = nil
+            sleepMinutesRemaining = nil
+            stopAfterCurrentChapter = false
+        }
         segments = []
         originalSegmentTexts = []
         segmentChapterFractions = []
         speechEntries = []
+        aiPlans = [:]
+        bookPronunciations = []
         speechCuts = [:]
         speechBriefs = [:]
         hasSpeechMarks = false
@@ -536,8 +795,8 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
         if let brief = transcriptBrief(at: index) { return brief.first != index }
         guard speechEntries.indices.contains(index),
               speechEntries[index].paragraphIndex != replayingParagraph,
-              let threshold = speechCuts[speechEntries[index].paragraphIndex] else { return false }
-        return speechLevel.skips(threshold)
+              let cut = speechCuts[speechEntries[index].paragraphIndex] else { return false }
+        return speechMode.skips(cut)
     }
 
     func nextSegment() {
@@ -586,6 +845,25 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
             let next = await nextLoader((self.currentChapterIndex ?? 0) + 1, .playback)
             guard !Task.isCancelled, self.generation == gen, self.isPlaying else { return }
             if let next, self.switchChapter(to: next, offset: 1) { return }
+            if self.autoPlayNextBook, let finished = self.activeBook, let nextBookLoader = self.onRequestNextBook {
+                if let upcoming = await nextBookLoader(finished),
+                   !Task.isCancelled, self.generation == gen, self.isPlaying {
+                    let engine = self.activeEngine
+                    let apiKey = self.activeAPIKey
+                    self.startReading(
+                        book: upcoming.book,
+                        bookTitle: upcoming.book.name,
+                        chapterTitle: upcoming.chapterTitle,
+                        chapterIndex: upcoming.chapterIndex,
+                        text: upcoming.body,
+                        engine: engine,
+                        apiKey: apiKey,
+                        preserveSleepTimer: true
+                    )
+                    Toast.show("已自动续播《\(upcoming.book.name)》", kind: .information)
+                    return
+                }
+            }
             self.noteListeningStop(.finished)
             self.stop()
         }
@@ -593,15 +871,22 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
 
     @discardableResult
     private func switchChapter(to chapter: (title: String, body: String), offset: Int) -> Bool {
+        let sanitizedBody = sanitizeTextForSpeech(chapter.body, book: activeBook, bookTitle: currentBookTitle)
         let entries = Self.buildSpeakableEntries(
-            from: chapter.body, maxChars: maxSegmentChars,
-            bookName: activeBook?.name ?? currentBookTitle, sourceUrl: activeBook?.origin
+            from: sanitizedBody, maxChars: maxSegmentChars,
+            bookName: activeBook?.name ?? currentBookTitle, sourceUrl: activeBook?.origin,
+            splitDialogue: activeEngine == nil && enableDialoguePitch
         )
         guard !entries.isEmpty else { return false }
+        let previousBook = activeBook
+        let previousChapter = currentChapterIndex
         let prepared = offset == 1 ? nextChapterAudio : [:]
         cancelAllPrefetches()
-        installChapter(entries, title: chapter.title, body: chapter.body, index: currentChapterIndex.map { max(0, $0 + offset) },
+        installChapter(entries, title: chapter.title, body: sanitizedBody, index: currentChapterIndex.map { max(0, $0 + offset) },
                        start: 0, prepared: prepared)
+        if offset == 1, let previousBook, let previousChapter {
+            scheduleListeningNotesPreprocess(book: previousBook, completedChapter: previousChapter)
+        }
         updateNowPlaying()
         if isPlaying {
             schedulePrefetchWindow(around: 0)
@@ -665,22 +950,34 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
     }
 
     func setSleepTimer(minutes: Int?) {
+        sleepTimerGeneration &+= 1
+        let timerGen = sleepTimerGeneration
         sleepTimerTask?.cancel()
         sleepTimerTask = nil
-        sleepMinutesRemaining = minutes
-        guard let minutes, minutes > 0 else { return }
+        let validMinutes = minutes.flatMap { $0 > 0 ? $0 : nil }
+        sleepMinutesRemaining = validMinutes
+        guard let validMinutes else { return }
+        // 用户主动开启有效睡眠定时时补记一次听书交互，确认当前播放位置。
+        noteListeningInteraction()
+        lastSleepTimerMinutes = validMinutes
+        UserDefaults.standard.set(validMinutes, forKey: Self.lastSleepMinutesKey)
         sleepTimerTask = Task { [weak self] in
-            var remaining = minutes
-            while remaining > 0 && !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 60_000_000_000)
+            var remaining = validMinutes
+            while remaining > 0 {
+                do {
+                    try await Task.sleep(nanoseconds: 60_000_000_000)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled, let self, self.sleepTimerGeneration == timerGen else { return }
                 remaining -= 1
-                self?.sleepMinutesRemaining = remaining > 0 ? remaining : nil
+                self.sleepMinutesRemaining = remaining > 0 ? remaining : nil
             }
-            if !Task.isCancelled {
-                self?.noteListeningStop(.sleepTimer)
-                self?.pause()
-                Toast.show("睡眠定时到达，已停止朗读", kind: .information)
-            }
+            guard !Task.isCancelled, let self, self.sleepTimerGeneration == timerGen else { return }
+            self.sleepTimerTask = nil
+            self.noteListeningStop(.sleepTimer)
+            self.pause()
+            Toast.show("睡眠定时到达，已停止朗读", kind: .information)
         }
     }
 
@@ -692,8 +989,9 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
     ) async throws {
         let session = AVAudioSession.sharedInstance()
         do {
-            if session.category != .playback || session.mode != .spokenAudio {
-                try session.setCategory(.playback, mode: .spokenAudio, options: isPlaying ? [] : [.mixWithOthers])
+            let desiredOptions = isPlaying ? desiredAudioSessionOptions : [.mixWithOthers]
+            if session.category != .playback || session.mode != .spokenAudio || session.categoryOptions != desiredOptions {
+                try session.setCategory(.playback, mode: .spokenAudio, options: desiredOptions)
             }
             try session.setActive(true)
             PureReadAudioSessionCoordinator.shared.acquire(owner: "audition")
@@ -734,19 +1032,47 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
         PureReadAudioSessionCoordinator.shared.release(owner: "audition")
     }
 
-    // MARK: - 智能短句切分（防止超长段导致远端 TTS 超时）
+    // MARK: - 智能短句切分（句子边界打包 + 发声规范化 + 分级多音字纠正）
+
+    static func activeManualPronunciationEntries(
+        bookName: String? = nil,
+        sourceUrl: String? = nil
+    ) -> [PureReadPronunciationEntry] {
+        PureReadPronunciationStore.load().compactMap { rule in
+            guard rule.isEnabled, !rule.original.isEmpty else { return nil }
+            let scope = rule.bookScope.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !scope.isEmpty {
+                let tokens = scope
+                    .split { $0 == "," || $0 == "，" || $0 == ";" || $0 == "；" }
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                let matched = tokens.contains { token in
+                    (bookName?.localizedCaseInsensitiveContains(token) ?? false) ||
+                    (sourceUrl?.localizedCaseInsensitiveContains(token) ?? false)
+                }
+                guard matched else { return nil }
+            }
+            return PureReadPronunciationEntry(
+                original: rule.original,
+                replacement: rule.replacement,
+                isRegex: rule.isRegex
+            )
+        }
+    }
 
     static func buildSpeakableSegments(
         from text: String,
         maxChars: Int = 160,
         bookName: String? = nil,
-        sourceUrl: String? = nil
+        sourceUrl: String? = nil,
+        splitDialogue: Bool = false
     ) -> [PureReadDialogueSegment] {
         buildSpeakableEntries(
             from: text,
             maxChars: maxChars,
             bookName: bookName,
-            sourceUrl: sourceUrl
+            sourceUrl: sourceUrl,
+            splitDialogue: splitDialogue
         ).map(\.segment)
     }
 
@@ -754,110 +1080,41 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
         from text: String,
         maxChars: Int = 160,
         bookName: String? = nil,
-        sourceUrl: String? = nil
+        sourceUrl: String? = nil,
+        splitDialogue: Bool = false
     ) -> [SpeakableSegmentEntry] {
-        let pronunciationRules = PureReadPronunciationStore.load().filter { rule in
-            guard rule.isEnabled else { return false }
-            let scope = rule.bookScope.trimmingCharacters(in: .whitespacesAndNewlines)
-            if scope.isEmpty { return true }
-            let tokens = scope.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-            return tokens.contains { token in
-                (bookName?.localizedCaseInsensitiveContains(token) ?? false) ||
-                (sourceUrl?.localizedCaseInsensitiveContains(token) ?? false)
-            }
-        }
-        let rawSegments = PureReadSpeechPlanner.paragraphs(in: text).enumerated().flatMap { index, paragraph in
-            PureReadDialogueSplitter.split(text: paragraph).map { (paragraphIndex: index, segment: $0) }
-        }
-        let totalRawChars = max(1, rawSegments.reduce(0) { $0 + $1.segment.text.count })
+        let manualRules = activeManualPronunciationEntries(bookName: bookName, sourceUrl: sourceUrl)
+        let enableBuiltIn = isBuiltInPolyphonesEnabled
+        let chunks = PureReadSpeechChunker.chunk(
+            text: text,
+            maxChars: maxChars,
+            splitDialogue: splitDialogue
+        )
         var result: [SpeakableSegmentEntry] = []
+        result.reserveCapacity(chunks.count)
         var nextID = 0
-        var consumedChars = 0
-        let sentenceDelims = CharacterSet(charactersIn: "。！？；!?;…")
 
-        func applyPronunciationRules(to source: String) -> String {
-            var output = source
-            for rule in pronunciationRules where !rule.original.isEmpty {
-                if rule.isRegex, let regex = try? NSRegularExpression(pattern: rule.original) {
-                    let nsRange = NSRange(output.startIndex..<output.endIndex, in: output)
-                    output = regex.stringByReplacingMatches(in: output, range: nsRange, withTemplate: rule.replacement)
-                } else {
-                    output = output.replacingOccurrences(of: rule.original, with: rule.replacement)
-                }
-            }
-            return output
-        }
-
-        for (paragraphIndex, seg) in rawSegments {
-            let segStartOffset = consumedChars
-            consumedChars += seg.text.count
-            let originalTrimmed = seg.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            let hasReadable = originalTrimmed.unicodeScalars.contains {
-                CharacterSet.alphanumerics.contains($0) || ($0.value >= 0x4E00 && $0.value <= 0x9FFF)
-            }
-            guard hasReadable else { continue }
-
-            if originalTrimmed.count <= maxChars {
-                let spoken = applyPronunciationRules(to: originalTrimmed).trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !spoken.isEmpty else { continue }
-                result.append(SpeakableSegmentEntry(
-                    segment: PureReadDialogueSegment(
-                        id: nextID,
-                        text: spoken,
-                        isDialogue: seg.isDialogue,
-                        inferredSpeaker: seg.inferredSpeaker
-                    ),
-                    displayText: originalTrimmed,
-                    chapterFraction: min(1, max(0, Double(segStartOffset) / Double(totalRawChars))),
-                    paragraphIndex: paragraphIndex
-                ))
-                nextID += 1
-            } else {
-                var current = ""
-                var pieceOffset = segStartOffset
-                for ch in originalTrimmed {
-                    current.append(ch)
-                    let isDelim = ch.unicodeScalars.allSatisfy { sentenceDelims.contains($0) }
-                        || (current.count >= maxChars * 3 / 4 && "，、：,:".contains(ch))
-                    if current.count >= maxChars || (current.count >= maxChars / 2 && isDelim) {
-                        let piece = current.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let spoken = applyPronunciationRules(to: piece).trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !piece.isEmpty && !spoken.isEmpty {
-                            result.append(SpeakableSegmentEntry(
-                                segment: PureReadDialogueSegment(
-                                    id: nextID,
-                                    text: spoken,
-                                    isDialogue: seg.isDialogue,
-                                    inferredSpeaker: seg.inferredSpeaker
-                                ),
-                                displayText: piece,
-                                chapterFraction: min(1, max(0, Double(pieceOffset) / Double(totalRawChars))),
-                                paragraphIndex: paragraphIndex,
-                                isParagraphEnd: false
-                            ))
-                            nextID += 1
-                        }
-                        pieceOffset += current.count
-                        current = ""
-                    }
-                }
-                let tail = current.trimmingCharacters(in: .whitespacesAndNewlines)
-                let spokenTail = applyPronunciationRules(to: tail).trimmingCharacters(in: .whitespacesAndNewlines)
-                if !tail.isEmpty && !spokenTail.isEmpty {
-                    result.append(SpeakableSegmentEntry(
-                        segment: PureReadDialogueSegment(
-                            id: nextID,
-                            text: spokenTail,
-                            isDialogue: seg.isDialogue,
-                            inferredSpeaker: seg.inferredSpeaker
-                        ),
-                        displayText: tail,
-                        chapterFraction: min(1, max(0, Double(pieceOffset) / Double(totalRawChars))),
-                        paragraphIndex: paragraphIndex
-                    ))
-                    nextID += 1
-                }
-            }
+        for chunk in chunks {
+            let normalized = PureReadSpeechTextNormalizer.normalizeForSpeech(chunk.text)
+            let spoken = PureReadPronunciationEngine.apply(
+                to: normalized,
+                manualRules: manualRules,
+                enableBuiltInLexicon: enableBuiltIn
+            ).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !spoken.isEmpty else { continue }
+            result.append(SpeakableSegmentEntry(
+                segment: PureReadDialogueSegment(
+                    id: nextID,
+                    text: spoken,
+                    isDialogue: chunk.isDialogue,
+                    inferredSpeaker: chunk.inferredSpeaker
+                ),
+                displayText: chunk.text,
+                chapterFraction: chunk.chapterFraction,
+                paragraphIndex: chunk.paragraphIndex,
+                breakAfter: chunk.breakAfter
+            ))
+            nextID += 1
         }
         return result
     }
@@ -1003,30 +1260,57 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
               let loader = onRequestNextChapter, let engine = activeEngine,
               !isHTTPTTSCircuitOpen(), !PureReadPowerPolicy.shouldPauseBackgroundHeavyWork else { return }
         let next = chapter + 1
+        let settings = speechSettings(for: book)
         let waitingForMarks = insightLoadTask != nil
-            && upcomingInsight(book: book, chapter: next)?.hasSpeechPlans(for: speechLevel, aggressiveness: speechAggressiveness) != true
+            && upcomingInsight(book: book, chapter: next)?.hasSpeechPlans(for: settings.mode) != true
         let key = activeAPIKey
         nextChapterTask = Task(priority: .utility) { [weak self] in
             // 留时间给本地标注和快速返回的模型。模型超时也不阻塞在线语音。
             if waitingForMarks { try? await Task.sleep(nanoseconds: 2_000_000_000) }
             guard !Task.isCancelled, let payload = await loader(next, .prefetch),
-                  !Task.isCancelled, let self else { return }
+                  !Task.isCancelled, let self, self.speechSettings(for: book) == settings else { return }
+            let sanitizedBody = self.sanitizeTextForSpeech(payload.body, book: book, bookTitle: book.name)
+            guard !sanitizedBody.isEmpty else { return }
             let entries = Self.buildSpeakableEntries(
-                from: payload.body, maxChars: self.maxSegmentChars, bookName: book.name, sourceUrl: book.origin
+                from: sanitizedBody, maxChars: self.maxSegmentChars, bookName: book.name, sourceUrl: book.origin,
+                splitDialogue: false
             )
             let marks = self.upcomingInsight(book: book, chapter: next).flatMap {
-                $0.matchesSpeechSource(payload.body) ? $0 : nil
+                $0.matchesSpeechSource(sanitizedBody) ? $0 : nil
             }
-            let cuts = PureReadSpeechPlanner.skipLevels(in: payload.body, insight: marks)
-            let briefs = self.briefSegments(entries: entries, body: payload.body, insight: marks, cuts: cuts)
+            let nextBookPronunciations: [PureReadPolyphoneFix]
+            if settings.aiOptimizationEnabled, let companion = self.companionEngine {
+                let store = await companion.store
+                nextBookPronunciations = await store.pronunciations(
+                    bookKey: PureReadAppContainer.companionBookKey(for: book),
+                    before: next,
+                    in: sanitizedBody
+                )
+            } else {
+                nextBookPronunciations = []
+            }
+            guard !Task.isCancelled, self.speechSettings(for: book) == settings else { return }
+            let manualRules = Self.activeManualPronunciationEntries(bookName: book.name, sourceUrl: book.origin)
+            let enableBuiltIn = Self.isBuiltInPolyphonesEnabled
+            let cuts = PureReadSpeechPlanner.cuts(in: sanitizedBody, insight: marks)
+            let briefs = self.briefSegments(
+                entries: entries, body: sanitizedBody, insight: marks, cuts: cuts, mode: settings.mode
+            )
             for (index, entry) in entries.enumerated() {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, self.speechSettings(for: book) == settings else { return }
                 let brief = briefs[index]
-                if cuts[entry.paragraphIndex].map(self.speechLevel.skips) == true || (brief?.first ?? index) != index {
+                if cuts[entry.paragraphIndex].map(settings.mode.skips) == true || (brief?.first ?? index) != index {
                     self.nextChapterAudio.removeValue(forKey: index)
                     continue
                 }
-                guard let plan = Self.speechPlan(for: entry, insight: marks, brief: brief) else { continue }
+                guard let plan = Self.speechPlan(
+                    for: entry,
+                    insight: marks,
+                    brief: brief,
+                    bookPronunciations: nextBookPronunciations,
+                    manualRules: manualRules,
+                    enableBuiltInPolyphones: enableBuiltIn
+                ), !plan.text.isEmpty else { continue }
                 let rate = self.effectiveSpeechRate(plan: plan)
                 if let cached = self.nextChapterAudio[index], cached.text == plan.text, cached.rate == rate { continue }
                 if PureReadPowerPolicy.shouldPauseBackgroundHeavyWork {
@@ -1038,7 +1322,8 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
                 )
                 // 预生成失败时保留已完成的片段，不影响当前播放的错误计数和降级策略。
                 guard !Task.isCancelled, case .audio(let data) = result,
-                      let mapped = await Self.mapChapterAudio(data), !Task.isCancelled else { return }
+                      let mapped = await Self.mapChapterAudio(data),
+                      !Task.isCancelled, self.speechSettings(for: book) == settings else { return }
                 self.nextChapterAudio[index] = (plan.text, rate, mapped)
             }
         }
@@ -1184,8 +1469,12 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
 
     private func startSentenceSyncTimer(for player: AVAudioPlayer, generation gen: UInt64) {
         stopSentenceSyncTimer()
-        guard currentSpokenSentenceSpans.count > 1 else { return }
+        let needsSentenceSync = currentSpokenSentenceSpans.count > 1
+        let needsLoudnessMeter = enableLoudnessBalance
+        guard needsSentenceSync || needsLoudnessMeter else { return }
+        let engineKey = (activeEngine?.id).map(String.init) ?? "default"
         sentenceSyncTask = Task { @MainActor [weak self, weak player] in
+            var loudnessSamples = 0
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 200_000_000)
                 guard !Task.isCancelled,
@@ -1197,7 +1486,24 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
                     return
                 }
                 if player.isPlaying {
-                    self.syncSentenceFromAudioPlayer(player)
+                    if needsSentenceSync {
+                        self.syncSentenceFromAudioPlayer(player)
+                    }
+                    if self.enableLoudnessBalance, loudnessSamples < 4 {
+                        player.updateMeters()
+                        let avgDB = player.averagePower(forChannel: 0)
+                        if avgDB > -55 {
+                            loudnessSamples += 1
+                            let targetVol = Self.balancedVolume(averagePowerDB: avgDB)
+                            let prev = self.engineBalancedVolumeCache[engineKey] ?? player.volume
+                            let blended = prev * 0.65 + targetVol * 0.35
+                            self.engineBalancedVolumeCache[engineKey] = blended
+                            player.setVolume(blended, fadeDuration: 0.12)
+                        }
+                    }
+                    if !needsSentenceSync && loudnessSamples >= 4 {
+                        return
+                    }
                 }
             }
         }
@@ -1223,6 +1529,10 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
         }
         speakingBrief = speechBriefs[idx]
         let seg = segments[idx]
+        if seg.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            nextSegment()
+            return
+        }
         let gen = generation
         playTask?.cancel()
         stopSentenceSyncTimer()
@@ -1311,6 +1621,13 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
             let player = try AVAudioPlayer(data: data)
             player.delegate = self
             player.enableRate = true
+            if enableLoudnessBalance {
+                player.isMeteringEnabled = true
+                let engineKey = (activeEngine?.id).map(String.init) ?? "default"
+                player.volume = engineBalancedVolumeCache[engineKey] ?? 0.78
+            } else {
+                player.volume = 1.0
+            }
             player.prepareToPlay()
             guard player.duration > 0.04 else {
                 speakWithSystemVoice(fallbackSegment)
@@ -1406,28 +1723,34 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
 
     // MARK: - 音频会话独占 + 锁屏静音保活 + 中断/耳机路由恢复
 
-    /// 若音频会话尚未持有 `"tts"` 租约（例如先前暂停后已停用）或类别被其他模块改动，立即重新激活 `.playback / .spokenAudio`。
+    private var desiredAudioSessionOptions: AVAudioSession.CategoryOptions {
+        allowMixWithOthers ? [.mixWithOthers] : []
+    }
+
+    /// 若音频会话尚未持有 `"tts"` 租约（例如先前暂停后已停用）或类别/混音策略被改动，立即重新激活 `.playback / .spokenAudio`。
     private func ensurePlaybackAudioSession() {
         let session = AVAudioSession.sharedInstance()
+        let desired = desiredAudioSessionOptions
         if !PureReadAudioSessionCoordinator.shared.isOwned(by: "tts")
             || session.category != .playback
             || session.mode != .spokenAudio
-            || !session.categoryOptions.isEmpty {
+            || session.categoryOptions != desired {
             configureAudioSession()
         }
     }
 
     private func configureAudioSession() {
         let session = AVAudioSession.sharedInstance()
+        let desired = desiredAudioSessionOptions
         // 注意：.allowBluetooth / .allowBluetoothA2DP 仅适用于 .playAndRecord/.record，
         // 传给 .playback 会抛 OSStatus -50 (badParam) 导致会话停留在 .soloAmbient 从而熄屏停播！
-        // .playback + options: [] 原生支持蓝牙耳机/AirPlay 与熄屏/锁屏后台持续播放。
+        // 默认 options: [] 独占播放并原生支持蓝牙耳机/AirPlay/锁屏控制；开启混音时附加 .mixWithOthers。
         do {
-            if session.category != .playback || session.mode != .spokenAudio || !session.categoryOptions.isEmpty {
+            if session.category != .playback || session.mode != .spokenAudio || session.categoryOptions != desired {
                 do {
-                    try session.setCategory(.playback, mode: .spokenAudio, options: [])
+                    try session.setCategory(.playback, mode: .spokenAudio, options: desired)
                 } catch {
-                    try session.setCategory(.playback, options: [])
+                    try session.setCategory(.playback, options: desired)
                 }
             }
             try session.setActive(true)
@@ -1503,12 +1826,16 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
                 switch type {
                 case .began:
                     self.wasPlayingBeforeInterruption = self.isPlaying
-                    if self.isPlaying { self.pause() }
+                    if self.isPlaying {
+                        self.noteListeningStop(.interrupted)
+                        self.pause()
+                    }
                 case .ended:
                     let shouldResume = self.wasPlayingBeforeInterruption && options.contains(.shouldResume)
                     self.wasPlayingBeforeInterruption = false
                     if shouldResume {
-                        self.resume()
+                        // 系统中断结束后的自动恢复不视为用户确认，避免睡着期间误推进确认进度。
+                        self.resume(recordInteraction: false)
                     }
                 @unknown default:
                     break
@@ -1526,7 +1853,9 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
                   let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason) else { return }
             if reason == .oldDeviceUnavailable {
                 Task { @MainActor [weak self] in
-                    if self?.isPlaying == true { self?.pause() }
+                    guard let self, self.isPlaying else { return }
+                    self.noteListeningStop(.interrupted)
+                    self.pause()
                 }
             }
         }
@@ -1555,6 +1884,7 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
         }
 
         // 回到前台时从播放器时间立即校准朗读位置。
+        // 注意：回到前台/亮屏不记为听书交互（不调用 noteListeningInteraction），避免睡着后醒来亮屏误确认进度。
         NotificationCenter.default.addObserver(
             forName: UIApplication.willEnterForegroundNotification,
             object: nil,

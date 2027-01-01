@@ -10,6 +10,8 @@ struct PureReadCharacterCardRequest: Identifiable {
     var inference: PureReadCompanionEngine.IdentityGuess?
     var selection: String?
     var term: PureReadChapterTerm?
+    /// 听书防剧透生效时提供；点击“听到这里了”后由调用方确认进度并按当前位置刷新卡片。
+    var onConfirmListeningProgress: (() -> Void)? = nil
 }
 
 /// 复用已读笔记。点进条目时再按需查原文，打开目录本身不请求模型。
@@ -177,6 +179,7 @@ struct PureReadCharacterCard: View {
     @State private var generatedIdentity: String?
     @State private var summary: String?
     @State private var mentions: [PureReadAnchoredContext.Segment] = []
+    @State private var hasConfirmedMention = false
     @State private var showEvidence = false
     @State private var fallbackFinished = false
 
@@ -228,7 +231,10 @@ struct PureReadCharacterCard: View {
                 } else if !fallbackFinished {
                     PureReadCompanionLoading(text: "正在查找书中来历…", accent: style.accent, ink: style.quietInk)
                 } else if mentions.isEmpty {
-                    Text("在本地已读正文里没找到更多线索").font(.subheadline).foregroundStyle(style.quietInk)
+                    Text(request.onConfirmListeningProgress != nil && !hasConfirmedMention
+                         ? "到第 \(request.context.anchor.chapterIndex + 1) 章为止，还没有相关记录"
+                         : "在本地已读正文里没找到更多线索")
+                        .font(.subheadline).foregroundStyle(style.quietInk)
                 }
             } else {
                 if let identity { Text(identity).font(.subheadline) }
@@ -241,8 +247,13 @@ struct PureReadCharacterCard: View {
                     } else if identity == nil && last.actions.isEmpty {
                         Text("暂无更多已读线索").font(.subheadline).foregroundStyle(style.quietInk)
                     }
+                } else if request.reminder == nil && !fallbackFinished {
+                    PureReadCompanionLoading(text: "正在核对已读记录…", accent: style.accent, ink: style.quietInk)
                 } else if identity == nil && fallbackFinished {
-                    Text("已读笔记里暂无明确身份").font(.subheadline).foregroundStyle(style.quietInk)
+                    Text(request.reminder == nil && request.onConfirmListeningProgress != nil && !hasConfirmedMention
+                         ? "到第 \(request.context.anchor.chapterIndex + 1) 章为止，还没出现过此人"
+                         : "已读笔记里暂无明确身份")
+                        .font(.subheadline).foregroundStyle(style.quietInk)
                 }
             }
 
@@ -264,6 +275,23 @@ struct PureReadCharacterCard: View {
                     }
                 }
                 .frame(maxHeight: 140)
+            }
+            if let onConfirmListeningProgress = request.onConfirmListeningProgress {
+                HStack(spacing: 8) {
+                    Text("为防剧透，只显示到第 \(request.context.anchor.chapterIndex + 1) 章")
+                        .foregroundStyle(style.ink)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button("听到这里了", action: onConfirmListeningProgress)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(style.accent)
+                        .frame(minHeight: 36)
+                        .contentShape(Rectangle())
+                }
+                .font(.caption)
+                .buttonStyle(.plain)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 2)
+                .background(ReadingTheme.companionWarning, in: RoundedRectangle(cornerRadius: PRRadius.control, style: .continuous))
             }
             Rectangle().fill(style.rule).frame(height: 0.5)
             HStack {
@@ -311,10 +339,12 @@ struct PureReadCharacterCard: View {
             let hits = await ctx.source.mentions(of: request.title, at: ctx.anchor, current: ctx.currentChapterText)
             guard !Task.isCancelled else { return }
             mentions = hits.filter { $0.chapterIndex < ctx.anchor.chapterIndex }
+            hasConfirmedMention = !hits.isEmpty || (!read.isEmpty && read.contains(request.title))
             var clues = mentions.map { "\(chapterNumber($0.chapterIndex))：\($0.text)" }
             if let term = request.term {
                 guard term.explanation.isEmpty else { return }
-                if clues.isEmpty, !read.isEmpty { clues = [String(read.suffix(360))] }
+                if clues.isEmpty, !read.isEmpty, read.contains(request.title) { clues = [String(read.suffix(360))] }
+                guard !clues.isEmpty else { return }
                 summary = await ctx.engine.characterSummary(
                     name: request.title, notes: clues, recentText: read,
                     bookKey: ctx.bookKey, bookTitle: ctx.bookTitle, isTerm: true

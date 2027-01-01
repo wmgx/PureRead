@@ -409,16 +409,28 @@ enum OPDSParser {
     static func buildSearchURL(template: String, query: String, baseURL: URL?) -> URL? {
         let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedQuery.isEmpty else { return nil }
-        let encoded = trimmedQuery.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? trimmedQuery
+        var queryValueAllowed = CharacterSet.urlQueryAllowed
+        queryValueAllowed.remove(charactersIn: "&=+#")
+        let encoded = trimmedQuery.addingPercentEncoding(withAllowedCharacters: queryValueAllowed) ?? trimmedQuery
         var expanded = template
         if expanded.contains("{searchTerms}") {
             expanded = expanded.replacingOccurrences(of: "{searchTerms}", with: encoded)
+        } else if expanded.contains("{searchTerms?}") {
+            expanded = expanded.replacingOccurrences(of: "{searchTerms?}", with: encoded)
         } else if expanded.contains("{?query}") {
             expanded = expanded.replacingOccurrences(of: "{?query}", with: "?query=\(encoded)")
         } else if expanded.contains("{&query}") {
             expanded = expanded.replacingOccurrences(of: "{&query}", with: "&query=\(encoded)")
+        } else if expanded.contains("{?searchTerms}") {
+            expanded = expanded.replacingOccurrences(of: "{?searchTerms}", with: "?searchTerms=\(encoded)")
         } else if expanded.contains("{query}") {
             expanded = expanded.replacingOccurrences(of: "{query}", with: encoded)
+        } else if let range = expanded.range(of: #"\{\?(query|searchTerms)(?:,[^}]+)?\}"#, options: .regularExpression) {
+            let paramName = expanded[range].contains("searchTerms") ? "searchTerms" : "query"
+            expanded.replaceSubrange(range, with: "?\(paramName)=\(encoded)")
+        } else if let range = expanded.range(of: #"\{&(query|searchTerms)(?:,[^}]+)?\}"#, options: .regularExpression) {
+            let paramName = expanded[range].contains("searchTerms") ? "searchTerms" : "query"
+            expanded.replaceSubrange(range, with: "&\(paramName)=\(encoded)")
         } else if expanded.contains("?") {
             expanded += "&query=\(encoded)"
         } else {

@@ -11,515 +11,6 @@ import PureReadTTS
 import SwiftUI
 import UIKit
 
-enum PureReadTheme: String, CaseIterable, Identifiable {
-    case system = "跟随系统"
-    case paper = "纸色"
-    case cream = "羊皮"
-    case sage = "护眼绿"
-    case slate = "深灰"
-    case oled = "OLED 纯黑"
-    case eink = "墨水屏"
-
-    var id: String { rawValue }
-
-    var backgroundColor: Color { Color(uiColor: uiBackgroundColor) }
-    var textColor: Color { Color(uiColor: uiTextColor) }
-
-    var uiBackgroundColor: UIColor {
-        switch self {
-        case .system:
-            return UIColor { traits in
-                if traits.userInterfaceStyle == .dark {
-                    return ReadingTheme.usesOLEDPureBlackChrome ? .black : UIColor(red: 0.12, green: 0.13, blue: 0.14, alpha: 1)
-                }
-                return UIColor(red: 0.98, green: 0.97, blue: 0.95, alpha: 1)
-            }
-        case .paper: return UIColor(red: 0.98, green: 0.97, blue: 0.95, alpha: 1)
-        case .cream: return UIColor(red: 0.95, green: 0.91, blue: 0.83, alpha: 1)
-        case .sage: return UIColor(red: 0.88, green: 0.93, blue: 0.88, alpha: 1)
-        case .slate: return UIColor(red: 0.12, green: 0.13, blue: 0.14, alpha: 1)
-        case .oled: return .black
-        case .eink: return .white
-        }
-    }
-
-    var uiTextColor: UIColor {
-        switch self {
-        case .system:
-            return UIColor { traits in
-                if traits.userInterfaceStyle == .dark {
-                    return ReadingTheme.usesOLEDPureBlackChrome
-                        ? UIColor(red: 0.78, green: 0.78, blue: 0.78, alpha: 1)
-                        : UIColor(red: 0.84, green: 0.85, blue: 0.86, alpha: 1)
-                }
-                return UIColor(red: 0.14, green: 0.14, blue: 0.14, alpha: 1)
-            }
-        case .paper, .cream, .sage: return UIColor(red: 0.14, green: 0.14, blue: 0.14, alpha: 1)
-        case .slate: return UIColor(red: 0.84, green: 0.85, blue: 0.86, alpha: 1)
-        case .oled: return UIColor(red: 0.78, green: 0.78, blue: 0.78, alpha: 1)
-        case .eink: return .black
-        }
-    }
-}
-
-private enum ReaderPreviewSlider: Equatable {
-    case brightness
-    case lineSpacing
-    case paragraphSpacing
-    case letterSpacing
-    case titleFontDelta
-    case titleTopSpacing
-    case titleBottomSpacing
-    case horizontalPadding
-    case marginLeft
-    case marginRight
-    case marginTop
-    case marginBottom
-    case eyeCareWarmth
-}
-
-private enum ReaderSettingsTab: String, CaseIterable, Identifiable {
-    case text = "文字"
-    case layout = "布局"
-    case appearance = "外观"
-    case paging = "翻页"
-    var id: String { rawValue }
-}
-
-private enum TOCReadFilter: String, CaseIterable, Identifiable {
-    case all = "全部"
-    case reading = "正在阅读"
-    case read = "已读"
-    case unread = "未读"
-    var id: String { rawValue }
-}
-
-private enum TOCOfflineFilter: String, CaseIterable, Identifiable {
-    case all = "全部"
-    case downloaded = "已下载"
-    case available = "可下载"
-    var id: String { rawValue }
-}
-
-private enum TOCDrawerTab: String, CaseIterable, Identifiable {
-    case catalog = "目录"
-    case bookmarks = "书签"
-    case highlights = "划线"
-    var id: String { rawValue }
-}
-
-private enum PureReadPaperTexture: String, CaseIterable, Identifiable {
-    case none = "无"
-    case xuan = "宣纸"
-    case kraft = "牛皮纸"
-    case parchment = "羊皮纸"
-    var id: String { rawValue }
-
-    var tintColor: Color {
-        switch self {
-        case .none: return Color(uiColor: .secondarySystemGroupedBackground)
-        case .xuan: return Color(red: 0.96, green: 0.94, blue: 0.89)
-        case .kraft: return Color(red: 0.89, green: 0.84, blue: 0.74)
-        case .parchment: return Color(red: 0.95, green: 0.91, blue: 0.81)
-        }
-    }
-
-    var overlayOpacity: Double {
-        switch self {
-        case .none: return 0
-        case .xuan: return 0.14
-        case .kraft: return 0.18
-        case .parchment: return 0.16
-        }
-    }
-}
-
-/// 页眉与页脚 6 槽位可自定义内容项。
-private enum PureReadHeaderFooterSlot: String, CaseIterable, Identifiable {
-    case none = "无"
-    case bookTitle = "书名"
-    case chapterTitle = "章节名"
-    case chapterPage = "本章页码"
-    case remainingPages = "本章剩余页"
-    case chapterProgress = "本章进度"
-    case bookProgress = "全书进度"
-    case time = "时间"
-    case battery = "电量"
-    case timeAndBattery = "时间与电量"
-
-    var id: String { rawValue }
-}
-
-private struct PureReadTopRoundedRect: Shape {
-    var radius: CGFloat = 22
-    func path(in rect: CGRect) -> Path {
-        let bezier = UIBezierPath(
-            roundedRect: rect,
-            byRoundingCorners: [.topLeft, .topRight],
-            cornerRadii: CGSize(width: radius, height: radius)
-        )
-        return Path(bezier.cgPath)
-    }
-}
-
-private struct PureReadTrailingRoundedRect: Shape {
-    var radius: CGFloat = 18
-    func path(in rect: CGRect) -> Path {
-        let bezier = UIBezierPath(
-            roundedRect: rect,
-            byRoundingCorners: [.topRight, .bottomRight],
-            cornerRadii: CGSize(width: radius, height: radius)
-        )
-        return Path(bezier.cgPath)
-    }
-}
-
-@MainActor
-final class PureReadSpeechHelper: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
-    @Published var isSpeaking = false
-    private let synthesizer = AVSpeechSynthesizer()
-
-    override init() {
-        super.init()
-        synthesizer.delegate = self
-    }
-
-    func toggle(text: String) {
-        if synthesizer.isSpeaking {
-            synthesizer.stopSpeaking(at: .immediate)
-            isSpeaking = false
-            return
-        }
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        let utterance = AVSpeechUtterance(string: trimmed)
-        utterance.voice = AVSpeechSynthesisVoice(language: "zh-CN")
-        utterance.rate = AVSpeechUtteranceDefaultSpeechRate
-        synthesizer.speak(utterance)
-        isSpeaking = true
-    }
-
-    func stop() {
-        synthesizer.stopSpeaking(at: .immediate)
-        isSpeaking = false
-    }
-
-    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
-        Task { @MainActor in
-            self.isSpeaking = false
-        }
-    }
-}
-
-@MainActor
-final class PureReadReaderPreferences: ObservableObject {
-    @Published var lastHighlightColorRaw: String {
-        didSet { UserDefaults.standard.set(lastHighlightColorRaw, forKey: "pureread.lastHighlightColor") }
-    }
-    @Published var lastHighlightStyleRaw: String {
-        didSet { UserDefaults.standard.set(lastHighlightStyleRaw, forKey: "pureread.lastHighlightStyle") }
-    }
-    @Published var fontSize: Double {
-        didSet { UserDefaults.standard.set(fontSize, forKey: "pureread.fontSize") }
-    }
-    @Published var readerFontName: String {
-        didSet { UserDefaults.standard.set(readerFontName, forKey: "pureread.readerFontName") }
-    }
-    @Published var fontWeightMode: Int {
-        didSet { UserDefaults.standard.set(fontWeightMode, forKey: "pureread.fontWeightMode") }
-    }
-    @Published var lineSpacing: Double {
-        didSet { UserDefaults.standard.set(lineSpacing, forKey: "pureread.lineSpacing") }
-    }
-    @Published var paragraphSpacing: Double {
-        didSet { UserDefaults.standard.set(paragraphSpacing, forKey: "pureread.paragraphSpacing") }
-    }
-    @Published var letterSpacing: Double {
-        didSet { UserDefaults.standard.set(letterSpacing, forKey: "pureread.letterSpacing") }
-    }
-    @Published var horizontalPadding: Double {
-        didSet { UserDefaults.standard.set(horizontalPadding, forKey: "pureread.horizontalPadding") }
-    }
-    @Published var verticalPadding: Double {
-        didSet { UserDefaults.standard.set(verticalPadding, forKey: "pureread.verticalPadding") }
-    }
-    @Published var marginLeft: Double {
-        didSet { UserDefaults.standard.set(marginLeft, forKey: "pureread.marginLeft") }
-    }
-    @Published var marginRight: Double {
-        didSet { UserDefaults.standard.set(marginRight, forKey: "pureread.marginRight") }
-    }
-    @Published var marginTop: Double {
-        didSet { UserDefaults.standard.set(marginTop, forKey: "pureread.marginTop") }
-    }
-    @Published var marginBottom: Double {
-        didSet { UserDefaults.standard.set(marginBottom, forKey: "pureread.marginBottom") }
-    }
-    @Published var paragraphIndent: Bool {
-        didSet { UserDefaults.standard.set(paragraphIndent, forKey: "pureread.paragraphIndent") }
-    }
-    @Published var justifiedText: Bool {
-        didSet { UserDefaults.standard.set(justifiedText, forKey: "pureread.justifiedText") }
-    }
-    @Published var cjkAutoSpacing: Bool {
-        didSet { UserDefaults.standard.set(cjkAutoSpacing, forKey: "pureread.cjkAutoSpacing") }
-    }
-    @Published var showParagraphComments: Bool {
-        didSet { UserDefaults.standard.set(showParagraphComments, forKey: "pureread.showParagraphComments") }
-    }
-    @Published var underlineMode: Int {
-        didSet { UserDefaults.standard.set(underlineMode, forKey: "pureread.underlineMode") }
-    }
-    @Published var titleMode: Int {
-        didSet { UserDefaults.standard.set(titleMode, forKey: "pureread.titleMode") }
-    }
-    @Published var titleFontDelta: Double {
-        didSet { UserDefaults.standard.set(titleFontDelta, forKey: "pureread.titleFontDelta") }
-    }
-    @Published var titleTopSpacing: Double {
-        didSet { UserDefaults.standard.set(titleTopSpacing, forKey: "pureread.titleTopSpacing") }
-    }
-    @Published var titleBottomSpacing: Double {
-        didSet { UserDefaults.standard.set(titleBottomSpacing, forKey: "pureread.titleBottomSpacing") }
-    }
-    @Published var zhConvertModeRaw: String {
-        didSet { UserDefaults.standard.set(zhConvertModeRaw, forKey: "pureread.zhConvertMode") }
-    }
-    @Published var showHeader: Bool {
-        didSet { UserDefaults.standard.set(showHeader, forKey: "pureread.showHeader") }
-    }
-    @Published var showFooter: Bool {
-        didSet { UserDefaults.standard.set(showFooter, forKey: "pureread.showFooter") }
-    }
-    @Published var showHeaderDivider: Bool {
-        didSet { UserDefaults.standard.set(showHeaderDivider, forKey: "pureread.showHeaderDivider") }
-    }
-    @Published var showFooterDivider: Bool {
-        didSet { UserDefaults.standard.set(showFooterDivider, forKey: "pureread.showFooterDivider") }
-    }
-    @Published var headerLeftSlotRaw: String {
-        didSet { UserDefaults.standard.set(headerLeftSlotRaw, forKey: "pureread.headerLeftSlot") }
-    }
-    @Published var headerCenterSlotRaw: String {
-        didSet { UserDefaults.standard.set(headerCenterSlotRaw, forKey: "pureread.headerCenterSlot") }
-    }
-    @Published var headerRightSlotRaw: String {
-        didSet { UserDefaults.standard.set(headerRightSlotRaw, forKey: "pureread.headerRightSlot") }
-    }
-    @Published var footerLeftSlotRaw: String {
-        didSet { UserDefaults.standard.set(footerLeftSlotRaw, forKey: "pureread.footerLeftSlot") }
-    }
-    @Published var footerCenterSlotRaw: String {
-        didSet { UserDefaults.standard.set(footerCenterSlotRaw, forKey: "pureread.footerCenterSlot") }
-    }
-    @Published var footerRightSlotRaw: String {
-        didSet { UserDefaults.standard.set(footerRightSlotRaw, forKey: "pureread.footerRightSlot") }
-    }
-    @Published var themeRaw: String {
-        didSet { UserDefaults.standard.set(themeRaw, forKey: "pureread.theme") }
-    }
-    @Published var paperTextureRaw: String {
-        didSet { UserDefaults.standard.set(paperTextureRaw, forKey: "pureread.paperTexture") }
-    }
-    @Published var eyeCareEnabled: Bool {
-        didSet { UserDefaults.standard.set(eyeCareEnabled, forKey: "pureread.eyeCareEnabled") }
-    }
-    @Published var eyeCareWarmth: Double {
-        didSet { UserDefaults.standard.set(eyeCareWarmth, forKey: "pureread.eyeCareWarmth") }
-    }
-    @Published var pageModeRaw: String {
-        didSet { UserDefaults.standard.set(pageModeRaw, forKey: "pureread.pageMode") }
-    }
-    @Published var returnToChapterStart: Bool {
-        didSet { UserDefaults.standard.set(returnToChapterStart, forKey: "pureread.returnToChapterStart") }
-    }
-    @Published var useSystemBrightness: Bool {
-        didSet { UserDefaults.standard.set(useSystemBrightness, forKey: "pureread.useSystemBrightness") }
-    }
-    @Published var manualBrightness: Double {
-        didSet { UserDefaults.standard.set(manualBrightness, forKey: "pureread.manualBrightness") }
-    }
-    @Published var preExtraDimBrightness: Double {
-        didSet { UserDefaults.standard.set(preExtraDimBrightness, forKey: "pureread.preExtraDimBrightness") }
-    }
-    @Published var extraDimOpacity: Double {
-        didSet { UserDefaults.standard.set(extraDimOpacity, forKey: "pureread.extraDimOpacity") }
-    }
-    @Published var extraDimUpdatedAt: Double {
-        didSet { UserDefaults.standard.set(extraDimUpdatedAt, forKey: "pureread.extraDimUpdatedAt") }
-    }
-    @Published var focusDimmingEnabled: Bool {
-        didSet { UserDefaults.standard.set(focusDimmingEnabled, forKey: "pureread.focusDimmingEnabled") }
-    }
-    @Published var prefetchChapterCount: Int {
-        didSet { UserDefaults.standard.set(prefetchChapterCount, forKey: "pureread.prefetchChapterCount") }
-    }
-    @Published var keepScreenOn: Bool {
-        didSet { UserDefaults.standard.set(keepScreenOn, forKey: "pureread.keepScreenOn") }
-    }
-    @Published var hideStatusBar: Bool {
-        didSet { UserDefaults.standard.set(hideStatusBar, forKey: "pureread.hideStatusBar") }
-    }
-    @Published var enableReplaceRules: Bool {
-        didSet { UserDefaults.standard.set(enableReplaceRules, forKey: "pureread.enableReplaceRules") }
-    }
-    @Published var autoReadSpeed: Double {
-        didSet { UserDefaults.standard.set(autoReadSpeed, forKey: "pureread.autoReadSpeed") }
-    }
-    @Published var showAudioFloatingOrb: Bool {
-        didSet { UserDefaults.standard.set(showAudioFloatingOrb, forKey: "pureread.aiShowFloatingOrb") }
-    }
-    @Published var aiEntityLinksEnabled: Bool {
-        didSet { UserDefaults.standard.set(aiEntityLinksEnabled, forKey: "pureread.aiEntityLinksEnabled") }
-    }
-    @Published var volumeKeyEnabled: Bool {
-        didSet { UserDefaults.standard.set(volumeKeyEnabled, forKey: ReaderVolumeKeyController.enabledStorageKey) }
-    }
-    @Published var volumeKeyInvert: Bool {
-        didSet { UserDefaults.standard.set(volumeKeyInvert, forKey: ReaderVolumeKeyController.invertStorageKey) }
-    }
-
-    private static func loadBool(_ defaults: UserDefaults, key: String, default fallback: Bool) -> Bool {
-        defaults.object(forKey: key) != nil ? defaults.bool(forKey: key) : fallback
-    }
-
-    private static func loadDouble(_ defaults: UserDefaults, key: String, default fallback: Double) -> Double {
-        defaults.object(forKey: key) != nil ? defaults.double(forKey: key) : fallback
-    }
-
-    private static func loadInt(_ defaults: UserDefaults, key: String, default fallback: Int) -> Int {
-        defaults.object(forKey: key) != nil ? defaults.integer(forKey: key) : fallback
-    }
-
-    private static func loadString(_ defaults: UserDefaults, key: String, default fallback: String) -> String {
-        defaults.string(forKey: key) ?? fallback
-    }
-
-    init(defaults: UserDefaults = .standard) {
-        self.lastHighlightColorRaw = Self.loadString(defaults, key: "pureread.lastHighlightColor", default: HighlightColor.amber.rawValue)
-        self.lastHighlightStyleRaw = Self.loadString(defaults, key: "pureread.lastHighlightStyle", default: HighlightStyle.marker.rawValue)
-        self.fontSize = Self.loadDouble(defaults, key: "pureread.fontSize", default: 19)
-        self.readerFontName = Self.loadString(defaults, key: "pureread.readerFontName", default: "")
-        self.fontWeightMode = Self.loadInt(defaults, key: "pureread.fontWeightMode", default: 0)
-        self.lineSpacing = Self.loadDouble(defaults, key: "pureread.lineSpacing", default: 10)
-        self.paragraphSpacing = Self.loadDouble(defaults, key: "pureread.paragraphSpacing", default: 12)
-        self.letterSpacing = Self.loadDouble(defaults, key: "pureread.letterSpacing", default: 0)
-        self.horizontalPadding = Self.loadDouble(defaults, key: "pureread.horizontalPadding", default: 22)
-        self.verticalPadding = Self.loadDouble(defaults, key: "pureread.verticalPadding", default: 10)
-        self.marginLeft = Self.loadDouble(defaults, key: "pureread.marginLeft", default: 22)
-        self.marginRight = Self.loadDouble(defaults, key: "pureread.marginRight", default: 22)
-        self.marginTop = Self.loadDouble(defaults, key: "pureread.marginTop", default: 10)
-        self.marginBottom = Self.loadDouble(defaults, key: "pureread.marginBottom", default: 10)
-        self.paragraphIndent = Self.loadBool(defaults, key: "pureread.paragraphIndent", default: true)
-        self.justifiedText = Self.loadBool(defaults, key: "pureread.justifiedText", default: true)
-        self.cjkAutoSpacing = Self.loadBool(defaults, key: "pureread.cjkAutoSpacing", default: true)
-        self.showParagraphComments = Self.loadBool(defaults, key: "pureread.showParagraphComments", default: true)
-        self.underlineMode = Self.loadInt(defaults, key: "pureread.underlineMode", default: 0)
-        self.titleMode = Self.loadInt(defaults, key: "pureread.titleMode", default: 0)
-        self.titleFontDelta = Self.loadDouble(defaults, key: "pureread.titleFontDelta", default: 4)
-        self.titleTopSpacing = Self.loadDouble(defaults, key: "pureread.titleTopSpacing", default: 0)
-        self.titleBottomSpacing = Self.loadDouble(defaults, key: "pureread.titleBottomSpacing", default: 20)
-        self.zhConvertModeRaw = Self.loadString(defaults, key: "pureread.zhConvertMode", default: PureReadChineseConvertMode.original.rawValue)
-        self.showHeader = Self.loadBool(defaults, key: "pureread.showHeader", default: true)
-        self.showFooter = Self.loadBool(defaults, key: "pureread.showFooter", default: true)
-        self.showHeaderDivider = Self.loadBool(defaults, key: "pureread.showHeaderDivider", default: false)
-        self.showFooterDivider = Self.loadBool(defaults, key: "pureread.showFooterDivider", default: true)
-        self.headerLeftSlotRaw = Self.loadString(defaults, key: "pureread.headerLeftSlot", default: PureReadHeaderFooterSlot.chapterTitle.rawValue)
-        self.headerCenterSlotRaw = Self.loadString(defaults, key: "pureread.headerCenterSlot", default: PureReadHeaderFooterSlot.none.rawValue)
-        self.headerRightSlotRaw = Self.loadString(defaults, key: "pureread.headerRightSlot", default: PureReadHeaderFooterSlot.none.rawValue)
-        self.footerLeftSlotRaw = Self.loadString(defaults, key: "pureread.footerLeftSlot", default: PureReadHeaderFooterSlot.chapterTitle.rawValue)
-        self.footerCenterSlotRaw = Self.loadString(defaults, key: "pureread.footerCenterSlot", default: PureReadHeaderFooterSlot.chapterPage.rawValue)
-        self.footerRightSlotRaw = Self.loadString(defaults, key: "pureread.footerRightSlot", default: PureReadHeaderFooterSlot.timeAndBattery.rawValue)
-        self.themeRaw = Self.loadString(defaults, key: "pureread.theme", default: PureReadTheme.system.rawValue)
-        self.paperTextureRaw = Self.loadString(defaults, key: "pureread.paperTexture", default: PureReadPaperTexture.none.rawValue)
-        self.eyeCareEnabled = Self.loadBool(defaults, key: "pureread.eyeCareEnabled", default: false)
-        self.eyeCareWarmth = Self.loadDouble(defaults, key: "pureread.eyeCareWarmth", default: 0.22)
-        self.pageModeRaw = Self.loadString(defaults, key: "pureread.pageMode", default: PureReadPageMode.cover.rawValue)
-        self.returnToChapterStart = Self.loadBool(defaults, key: "pureread.returnToChapterStart", default: false)
-        self.useSystemBrightness = Self.loadBool(defaults, key: "pureread.useSystemBrightness", default: true)
-        self.manualBrightness = Self.loadDouble(defaults, key: "pureread.manualBrightness", default: 0.6)
-        self.preExtraDimBrightness = Self.loadDouble(defaults, key: "pureread.preExtraDimBrightness", default: 0.5)
-        self.extraDimOpacity = Self.loadDouble(defaults, key: "pureread.extraDimOpacity", default: 0)
-        self.extraDimUpdatedAt = Self.loadDouble(defaults, key: "pureread.extraDimUpdatedAt", default: 0)
-        self.focusDimmingEnabled = Self.loadBool(defaults, key: "pureread.focusDimmingEnabled", default: false)
-        self.prefetchChapterCount = Self.loadInt(defaults, key: "pureread.prefetchChapterCount", default: 3)
-        self.keepScreenOn = Self.loadBool(defaults, key: "pureread.keepScreenOn", default: false)
-        self.hideStatusBar = Self.loadBool(defaults, key: "pureread.hideStatusBar", default: true)
-        self.enableReplaceRules = Self.loadBool(defaults, key: "pureread.enableReplaceRules", default: true)
-        self.autoReadSpeed = Self.loadDouble(defaults, key: "pureread.autoReadSpeed", default: 38.0)
-        self.showAudioFloatingOrb = Self.loadBool(defaults, key: "pureread.aiShowFloatingOrb", default: true)
-        self.aiEntityLinksEnabled = Self.loadBool(defaults, key: "pureread.aiEntityLinksEnabled", default: true)
-        self.volumeKeyEnabled = Self.loadBool(defaults, key: ReaderVolumeKeyController.enabledStorageKey, default: false)
-        self.volumeKeyInvert = Self.loadBool(defaults, key: ReaderVolumeKeyController.invertStorageKey, default: false)
-    }
-
-    var typographySpec: PureReadTypographySpec {
-        PureReadTypographySpec(
-            fontSize: fontSize,
-            fontName: readerFontName,
-            fontWeightMode: fontWeightMode,
-            lineSpacing: lineSpacing,
-            paragraphSpacing: paragraphSpacing,
-            letterSpacing: letterSpacing,
-            justified: justifiedText,
-            cjkAutoSpacing: cjkAutoSpacing,
-            underlineMode: underlineMode,
-            titleMode: titleMode,
-            titleFontDelta: titleFontDelta,
-            titleTopSpacing: titleTopSpacing,
-            titleBottomSpacing: titleBottomSpacing
-        )
-    }
-
-    /// Re-reads preferences that may be edited outside the reader (e.g. Settings or AI settings).
-    func syncExternalDefaults(defaults: UserDefaults = .standard) {
-        let next_prefetchChapterCount = Self.loadInt(defaults, key: "pureread.prefetchChapterCount", default: 3)
-        if prefetchChapterCount != next_prefetchChapterCount { prefetchChapterCount = next_prefetchChapterCount }
-        let next_showAudioFloatingOrb = Self.loadBool(defaults, key: "pureread.aiShowFloatingOrb", default: true)
-        if showAudioFloatingOrb != next_showAudioFloatingOrb { showAudioFloatingOrb = next_showAudioFloatingOrb }
-        let next_aiEntityLinksEnabled = Self.loadBool(defaults, key: "pureread.aiEntityLinksEnabled", default: true)
-        if aiEntityLinksEnabled != next_aiEntityLinksEnabled { aiEntityLinksEnabled = next_aiEntityLinksEnabled }
-        let next_themeRaw = Self.loadString(defaults, key: "pureread.theme", default: PureReadTheme.system.rawValue)
-        if themeRaw != next_themeRaw { themeRaw = next_themeRaw }
-        let next_useSystemBrightness = Self.loadBool(defaults, key: "pureread.useSystemBrightness", default: true)
-        if useSystemBrightness != next_useSystemBrightness { useSystemBrightness = next_useSystemBrightness }
-        let next_enableReplaceRules = Self.loadBool(defaults, key: "pureread.enableReplaceRules", default: true)
-        if enableReplaceRules != next_enableReplaceRules { enableReplaceRules = next_enableReplaceRules }
-        let next_autoReadSpeed = Self.loadDouble(defaults, key: "pureread.autoReadSpeed", default: 38.0)
-        if autoReadSpeed != next_autoReadSpeed { autoReadSpeed = next_autoReadSpeed }
-        let next_volumeKeyEnabled = Self.loadBool(defaults, key: ReaderVolumeKeyController.enabledStorageKey, default: false)
-        if volumeKeyEnabled != next_volumeKeyEnabled { volumeKeyEnabled = next_volumeKeyEnabled }
-        let next_volumeKeyInvert = Self.loadBool(defaults, key: ReaderVolumeKeyController.invertStorageKey, default: false)
-        if volumeKeyInvert != next_volumeKeyInvert { volumeKeyInvert = next_volumeKeyInvert }
-    }
-
-    func resetTypographyDefaults() {
-        fontSize = 19
-        readerFontName = ""
-        fontWeightMode = 0
-        lineSpacing = 10
-        paragraphSpacing = 12
-        letterSpacing = 0
-        horizontalPadding = 22
-        verticalPadding = 10
-        marginLeft = 22
-        marginRight = 22
-        marginTop = 10
-        marginBottom = 10
-        paragraphIndent = true
-        justifiedText = true
-        cjkAutoSpacing = true
-        showParagraphComments = true
-        underlineMode = 0
-        titleMode = 0
-        titleFontDelta = 4
-        titleTopSpacing = 0
-        titleBottomSpacing = 20
-        zhConvertModeRaw = PureReadChineseConvertMode.original.rawValue
-        paperTextureRaw = PureReadPaperTexture.none.rawValue
-    }
-}
-
 @MainActor
 final class PureReadReaderSession: ObservableObject {
     // MARK: - UI-Observed State
@@ -550,8 +41,9 @@ final class PureReadReaderSession: ObservableObject {
     @Published var reentryUsesDeepCatchUp: Bool = false
     @Published var showBookCompletionNudge: Bool = false
     @Published var bookCompletionNudgeDismissedForBook: Bool = false
-    /// 整章当前渲染快照：正文、标题、指纹、分页表、当前页码与精读标记必须原子同步，避免 `@Published` `willSet` 触发同步刷新时出现新 key 配旧正文/旧分页的撕裂读。
+    /// 整章当前渲染快照：原始渲染文本（含插图标记）、排版后可见文本、标题、指纹、分页表、当前页码与精读标记必须原子同步，避免 `@Published` `willSet` 触发同步刷新时出现撕裂读。
     struct ChapterDisplayState {
+        var rawText: String = ""
         var text: String = ""
         var title: String? = nil
         var textKey: Int = 0
@@ -562,6 +54,7 @@ final class PureReadReaderSession: ObservableObject {
     }
 
     @Published var displayState = ChapterDisplayState()
+    var chapterRenderText: String { displayState.rawText }
     var chapterLayoutText: String { displayState.text }
     var chapterLayoutTitle: String? { displayState.title }
     var chapterTextKey: Int { displayState.textKey }
@@ -583,13 +76,26 @@ final class PureReadReaderSession: ObservableObject {
     var chapterLayoutChapterIndex: Int? = nil
     @Published var viewportSize: CGSize = .zero
     var companionPageAnchor: (chapter: Int, offset: Int)?
-    @Published var pageDragOffset: CGFloat = 0
-    @Published var curlDragFraction: CGFloat = 0
+    let motion = PureReadReaderMotionState()
+    var pageDragOffset: CGFloat {
+        get { motion.pageDragOffset }
+        set { if motion.pageDragOffset != newValue { motion.pageDragOffset = newValue } }
+    }
+    var pullBookmarkOffset: CGFloat {
+        get { motion.pullBookmarkOffset }
+        set { if motion.pullBookmarkOffset != newValue { motion.pullBookmarkOffset = newValue } }
+    }
+    var pullBookmarkReadyHapticFired: Bool = false
+    var curlDragFraction: CGFloat {
+        get { motion.curlDragFraction }
+        set { if motion.curlDragFraction != newValue { motion.curlDragFraction = newValue } }
+    }
     @Published var curlForward: Bool = true
     @Published var curlAnchorY: CGFloat? = nil
     @Published var isDraggingCurl = false
     @Published var scrubbingChapterIndex: Int? = nil
     @Published var scrollToTopToken = UUID()
+    @Published var scrollToOriginToken = UUID()
     @Published var spokenScrollToken = UUID()
     @Published var speechFollowsUserPage = true
     @Published var exitSlideOffset: CGFloat = 0
@@ -599,13 +105,20 @@ final class PureReadReaderSession: ObservableObject {
     @Published var showFourMargins = false
     @Published var showHeaderCustomize = false
     @Published var showFooterCustomize = false
-    @Published var settingsSheetDragOffset: CGFloat = 0
+    var settingsSheetDragOffset: CGFloat {
+        get { motion.settingsSheetDragOffset }
+        set { if motion.settingsSheetDragOffset != newValue { motion.settingsSheetDragOffset = newValue } }
+    }
+    @Published var showCustomFontImporter = false
+    @Published var customFontsRevision: Int = 0
     @Published var showChrome = false
     @Published var showTOCDrawer = false
     @Published var showSettingsSheet = false
     @Published var showSearchSheet = false
     @Published var showDownloadSheet = false
     @Published var showTapZoneEditor = false
+    @Published var showBookCoverPage = false
+    @Published var showBookEndPage = false
     @Published var showKnowledgeHub = false
     @Published var showAudioSheet = false
     @Published var showChangeSourceSheet = false
@@ -640,35 +153,43 @@ final class PureReadReaderSession: ObservableObject {
     @Published var clearSelectionToken = UUID()
     @Published var isDraggingPage = false
     @Published var isScrubbingSlider = false
-    @Published fileprivate var settingsTab: ReaderSettingsTab = .text
+    @Published var settingsTab: ReaderSettingsTab = .text
     @Published var showMoreSettings: Bool = false
-    @Published fileprivate var tocActiveTab: TOCDrawerTab = .catalog
+    @Published var tocActiveTab: TOCDrawerTab = .catalog
     @Published var tocHighlights: [ReadingHighlight] = []
     @Published var tocBookmarks: [PureReadBookmark] = []
     @Published var collapsedVolumeIndices: Set<Int> = []
     @Published var tocSearch = ""
     @Published var tocReversed = false
-    @Published fileprivate var tocReadFilter: TOCReadFilter = .all
-    @Published fileprivate var tocOfflineFilter: TOCOfflineFilter = .all
+    @Published var tocReadFilter: TOCReadFilter = .all
+    @Published var tocOfflineFilter: TOCOfflineFilter = .all
     @Published var scrubCurrentChapterMode = false
     @Published var readIndices: Set<Int> = []
     @Published var downloadedIndices: Set<Int> = []
-    @Published var returnPoint: (chapterIndex: Int, title: String, pageIndex: Int)? = nil
+    @Published var returnPoint: (chapterIndex: Int, title: String, pageIndex: Int, utf16Offset: Int?)? = nil
     @Published var showEditContentSheet = false
     @Published var editContentDraft = ""
     @Published var isAutoReading = false
     @Published var autoReadPaused = false
     @Published var spokenHighlightRevision: UInt64 = 0
-    @Published fileprivate var activePreviewSlider: ReaderPreviewSlider? = nil
+    @Published var activePreviewSlider: ReaderPreviewSlider? = nil
     @Published var ftsQuery = ""
+    @Published var ftsLastQuery = ""
+    @Published var ftsReadOnlyScope = false
+    @Published var ftsHasSearched = false
+    @Published var ftsIsSearching = false
     @Published var ftsHits: [PureReadChapter] = []
     @Published var selectedParagraph: String? = nil
+    var highlightDraftRange: NSRange? = nil
     @Published var showReplaceRuleSheet = false
     @Published var replaceDraftName = ""
     @Published var replaceDraftPattern = ""
     @Published var replaceDraftReplacement = ""
     @Published var replaceDraftIsRegex = false
     @Published var replaceDraftCurrentBookOnly = false
+    @Published var typoFixOriginal: String? = nil
+    @Published var typoFixReplacement: String = ""
+    @Published var typoFixCurrentBookOnly: Bool = true
     @Published var showHighlightSheet = false
     @Published var highlightDraftNote = ""
     @Published var highlightDraftColor: HighlightColor = .amber
@@ -694,15 +215,16 @@ final class PureReadReaderSession: ObservableObject {
     var undoReplaceDismissTask: Task<Void, Never>? = nil
     var reentryDismissTask: Task<Void, Never>? = nil
     var lastTurnDelta: Int = 1
-    var isAnimatingTapTurn: Bool = false
     var pendingLandOnLastPage: Bool = false
     let pageSettleAnimator = PRFrameAnimator()
     var pendingOpenTOCAfterAudioDismiss = false
+    var pendingOpenAICompletionAfterBookEndDismiss = false
     var pendingJumpToSpokenSegment: Bool = false
     var lastDragEndedAt: Date = .distantPast
     var paginatedPanStartLocation: CGPoint? = nil
-    var pendingPageDragCommit: (targetIndex: Int, workItem: DispatchWorkItem)? = nil
-    var sessionStartedAt: Date = Date()
+    var pendingPageTurnTarget: Int? = nil
+    var sessionStartedAt: Date? = nil
+    var sessionTotalVisualSeconds: Int = 0
     var pendingInitialPageIndex: Int? = nil
     var pendingInitialAnchor: CorpusAnchor? = nil
     var pendingLayoutAnchor: CorpusAnchor? = nil
@@ -744,12 +266,20 @@ struct PureReadReaderView: View {
     @State private var bottomChromeHeight: CGFloat = 248
     @AppStorage("pureread.aiAutomaticNotes") private var automaticNotes = true
     @State private var didSeedInitialAnchor = false
+    @State private var isLowPowerMode: Bool = ProcessInfo.processInfo.isLowPowerModeEnabled
 
     private struct CompanionPresentation: Identifiable {
         let id = UUID()
         var opening: PureReadCompanionPanel.Opening = .chat
         var reference: PureReadAskTurn.Reference?
         var anchor: PureReadReadingAnchor?
+        /// 是否显式指定 `anchor` 对应的当前章正文（如睡着恢复卡传 `audio.activeChapterBody` 或 `nil`），避免与排版文本错位。
+        var usesExplicitAnchorChapterText: Bool = false
+        var explicitAnchorChapterText: String? = nil
+        /// 听书防剧透生效时在打开面板瞬间锁定的确认进度，面板开着期间不随自动翻页变动。
+        var confirmedListeningAnchor: PureReadReadingAnchor?
+        /// 听书防剧透同章时与确认锚点同坐标系的章正文；跨章或无法对齐时为 nil，避免带入当前章正文。
+        var confirmedListeningChapterText: String?
     }
 
     @State private var companion: CompanionPresentation?
@@ -800,12 +330,33 @@ struct PureReadReaderView: View {
 
     private var pageMode: PureReadPageMode {
         let preferred = PureReadPageMode(rawValue: prefs.pageModeRaw) ?? .cover
-        return reduceMotion && preferred.isPaginated ? .none : preferred
+        if reduceMotion && preferred.isPaginated {
+            return .none
+        }
+        if preferred == .curl3D && (isLowPowerMode || !MetalPageCurlPipeline.isAvailable) {
+            return .slide
+        }
+        return preferred
     }
 
     private var currentChapter: PureReadChapter? {
         guard session.chapters.indices.contains(session.currentIndex) else { return nil }
         return session.chapters[session.currentIndex]
+    }
+
+    private func applyTitleReplaceRules(_ title: String) -> String {
+        guard prefs.enableReplaceRules, !title.isEmpty else { return title }
+        var result = title
+        for rule in container.replaceRules where rule.isEnabled && rule.scopeTitle {
+            guard rule.matchesScope(bookName: activeBook.name, sourceUrl: activeBook.origin) else { continue }
+            result = rule.apply(to: result)
+        }
+        let cleaned = result.trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? title : cleaned
+    }
+
+    private var displayedCurrentChapterTitle: String? {
+        currentChapter.map { applyTitleReplaceRules($0.title) }
     }
 
     private var currentParagraphs: [String] {
@@ -1016,22 +567,29 @@ struct PureReadReaderView: View {
             case .underline: 1
             case .wavy: 2
             }
-            return PureReadInlineHighlight(quote: hl.quote, styleRaw: styleRaw, tint: tint)
+            return PureReadInlineHighlight(
+                quote: hl.quote,
+                startOffset: hl.startOffset,
+                length: hl.length,
+                prefix: hl.prefix,
+                suffix: hl.suffix,
+                styleRaw: styleRaw,
+                tint: tint
+            )
         }
     }
 
     private var currentPageFirstReadableSnippet: String? {
         guard session.pages.indices.contains(session.currentPageIndex) else { return nil }
         let page = session.pages[session.currentPageIndex]
-        if let first = session.listeningParagraphs[page.firstParagraphIndex],
-           first.transformsBody {
+        if let first = session.listeningParagraphs[page.firstParagraphIndex] {
             let spokenParagraphs = PureReadSpeechPlanner.paragraphs(in: Self.stripImageTokensForTTS(session.chapterBody))
             if spokenParagraphs.indices.contains(first.sourceParagraph) {
                 return String(spokenParagraphs[first.sourceParagraph].prefix(36))
             }
         }
-        let raw = page.text
-        let title = (currentChapter?.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let raw = PureReadListeningParagraph.strippingMarkers(page.text)
+        let title = (displayedCurrentChapterTitle ?? currentChapter?.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let lines = raw
             .components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -1059,7 +617,13 @@ struct PureReadReaderView: View {
     }
 
     private var currentLayoutCacheSignature: String {
-        "\(typographySpec.signature)|\(Int(session.viewportSize.width))x\(Int(session.viewportSize.height))|\(Int(prefs.marginLeft))-\(Int(prefs.marginRight))-\(Int(prefs.marginTop))-\(Int(prefs.marginBottom))|\(prefs.paragraphIndent)|\(prefs.zhConvertModeRaw)"
+        let titleRuleSig = prefs.enableReplaceRules
+            ? container.replaceRules
+                .filter { $0.isEnabled && $0.scopeTitle && $0.matchesScope(bookName: activeBook.name, sourceUrl: activeBook.origin) }
+                .map { "\($0.id):\($0.pattern.hashValue):\($0.replacement.hashValue)" }
+                .joined(separator: ",")
+            : "off"
+        return "\(typographySpec.signature)|\(Int(session.viewportSize.width))x\(Int(session.viewportSize.height))|\(Int(prefs.marginLeft))-\(Int(prefs.marginRight))-\(Int(prefs.marginTop))-\(Int(prefs.marginBottom))|\(prefs.paragraphIndent)|\(prefs.zhConvertModeRaw)|\(titleRuleSig)"
     }
 
     private var isExtraDimActive: Bool {
@@ -1172,9 +736,10 @@ struct PureReadReaderView: View {
     private var isReaderOverlayCoveringChrome: Bool {
         session.showTOCDrawer || session.showSettingsSheet || session.showDownloadSheet || session.showSearchSheet
             || session.showChangeSourceSheet || session.showAudioSheet || companion != nil
-            || session.showEditContentSheet || session.showHighlightSheet || session.showReplaceRuleSheet
+            || session.showEditContentSheet || session.showHighlightSheet || session.showReplaceRuleSheet || session.typoFixOriginal != nil
             || session.showQuickRateSheet || session.showQuickTimerSheet || session.showQuickAmbientSheet
-            || session.showQuickSpeechLevels || session.showQuickTTSSettingsSheet || session.showTapZoneEditor || session.showKnowledgeHub
+            || session.showQuickSpeechLevels || session.showQuickTTSSettingsSheet || session.showTapZoneEditor
+            || session.showBookCoverPage || session.showBookEndPage || session.showKnowledgeHub
             || session.dictionaryTerm != nil || session.quoteCardText != nil
             || session.characterCardRequest != nil || session.askWhoRequest != nil
             || session.activeFootnote != nil || session.showLightbox
@@ -1225,7 +790,11 @@ struct PureReadReaderView: View {
                 }
                 .task {
                     guard !Task.isCancelled else { return }
-                    session.sessionStartedAt = Date()
+                    session.sessionTotalVisualSeconds = 0
+                    session.sessionWordsRead = 0
+                    session.sessionStartedAt = (!container.audioController.isPlaying && UIApplication.shared.applicationState != .background)
+                        ? Date()
+                        : nil
                     session.savedSystemBrightness = UIScreen.main.brightness
                     resetStaleExtraDimIfNeeded()
                     applyBrightnessIfNeeded()
@@ -1246,15 +815,23 @@ struct PureReadReaderView: View {
         )
     }
 
+    private var screenLockDuration: PureReadScreenLockDuration {
+        PureReadScreenLockDuration(rawValue: prefs.screenLockDurationRaw) ?? .system
+    }
+
     private func syncReaderIdleTimerLease() {
-        let shouldHold = prefs.keepScreenOn && !isAnyReaderOverlayPresented && session.errorMessage == nil
-        PureReadIdleTimerCoordinator.shared.setLease("reader", active: shouldHold)
+        let mode = screenLockDuration
+        let shouldHold = mode.holdsIdleLease && !isAnyReaderOverlayPresented && session.errorMessage == nil
+        PureReadIdleTimerCoordinator.shared.setLease("reader", active: shouldHold, timeoutSeconds: mode.timeoutSeconds)
     }
 
     private func attachSystemAndBrightnessObservers(to base: AnyView) -> AnyView {
         AnyView(
             base
                 .onChange(of: prefs.keepScreenOn) { _ in
+                    syncReaderIdleTimerLease()
+                }
+                .onChange(of: prefs.screenLockDurationRaw) { _ in
                     syncReaderIdleTimerLease()
                 }
                 .onChange(of: session.errorMessage) { _ in
@@ -1283,7 +860,17 @@ struct PureReadReaderView: View {
                     applyBrightnessIfNeeded()
                 }
                 .onChange(of: prefs.manualBrightness) { _ in applyBrightnessIfNeeded() }
+                .onReceive(NotificationCenter.default.publisher(for: Notification.Name.NSProcessInfoPowerStateDidChange)) { _ in
+                    let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+                    if isLowPowerMode != lowPower {
+                        isLowPowerMode = lowPower
+                    }
+                    if lowPower && session.isDraggingCurl {
+                        resetInteractivePageTurn()
+                    }
+                }
                 .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
+                    // 回到前台/亮屏不记为听书交互，避免睡着后醒来亮屏误确认进度。
                     let currentScreenBrightness = UIScreen.main.brightness
                     if prefs.useSystemBrightness || abs(currentScreenBrightness - CGFloat(prefs.manualBrightness)) > 0.02 {
                         session.savedSystemBrightness = currentScreenBrightness
@@ -1292,12 +879,18 @@ struct PureReadReaderView: View {
                     if !prefs.useSystemBrightness {
                         applyBrightnessIfNeeded()
                     }
+                    resumeVisualReadingTimer(fromForegroundTransition: true)
                 }
                 .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+                    resumeVisualReadingTimer(fromForegroundTransition: false)
                     handleSpokenSentenceAdvanced(force: true)
+                }
+                .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+                    pauseAndFlushVisualReadingTimer()
                 }
                 .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
                     flushPendingPagePositionNow()
+                    pauseAndFlushVisualReadingTimer()
                 }
         )
     }
@@ -1337,6 +930,34 @@ struct PureReadReaderView: View {
                 .onChange(of: prefs.zhConvertModeRaw) { _ in
                     scheduleDebouncedRepaginate()
                 }
+                .onChange(of: prefs.iPadTwoColumnSpread) { _ in
+                    Self.recentChapterLayouts.removeAllObjects()
+                    scheduleDebouncedRepaginate()
+                }
+                .onReceive(NotificationCenter.default.publisher(for: PureReadInlineImageCache.didLoadImageNotification)) { _ in
+                    Self.recentChapterLayouts.removeAllObjects()
+                    scheduleDebouncedRepaginate()
+                }
+                .onReceive(NotificationCenter.default.publisher(for: PureReadFontManager.fontsDidChangeNotification)) { _ in
+                    session.customFontsRevision &+= 1
+                    Self.recentChapterLayouts.removeAllObjects()
+                    scheduleDebouncedRepaginate()
+                }
+                .sheet(isPresented: $session.showCustomFontImporter) {
+                    PureReadDocumentPicker(
+                        contentTypes: PureReadDocumentPicker.fontTypes,
+                        allowsMultipleSelection: false
+                    ) { urls in
+                        guard let url = urls.first else { return }
+                        do {
+                            let imported = try PureReadFontManager.shared.importFontFile(from: url)
+                            prefs.readerFontName = imported.postScriptName
+                            Toast.show("已导入并应用字体「\(imported.displayName)」")
+                        } catch {
+                            Toast.show("导入字体失败：\(error.localizedDescription)", kind: .warning)
+                        }
+                    }
+                }
         )
     }
 
@@ -1353,11 +974,27 @@ struct PureReadReaderView: View {
                     session.pendingInitialPageIndex = preservedPage
                     Task { await loadChapter(at: session.currentIndex, countReadingWords: false) }
                 }
-                .onChange(of: pageMode) { _ in
+                .onChange(of: container.replaceRules) { _ in
+                    guard prefs.enableReplaceRules, !session.isLoading, !session.chapterBody.isEmpty, prefs.titleMode != 2 else { return }
+                    let expected = zhConvertMode.convert(displayedCurrentChapterTitle ?? "")
+                    let expectedOpt: String? = expected.isEmpty ? nil : expected
+                    if session.chapterLayoutTitle != expectedOpt {
+                        scheduleDebouncedRepaginate()
+                    }
+                }
+                .onChange(of: pageMode) { newMode in
                     flushPendingPageDragCommitIfNeeded()
                     resetInteractivePageTurn()
                     session.scrollBoundaryPullHint = nil
                     session.isScrollAtBottomOrShort = false
+                    if newMode == .scroll {
+                        if session.pages.indices.contains(session.currentPageIndex) {
+                            session.autoReadScrollY = session.pages[session.currentPageIndex].originY
+                        }
+                        session.scrollToOriginToken = UUID()
+                    } else if newMode.isPaginated {
+                        syncPageIndexFromScrollOffset(session.autoReadScrollY)
+                    }
                 }
                 .onChange(of: prefs.focusDimmingEnabled) { enabled in
                     if enabled, session.pages.indices.contains(session.currentPageIndex) {
@@ -1418,6 +1055,9 @@ struct PureReadReaderView: View {
                     session.previewLayout.liveSnapshot = nil
                     clearSelection()
                     if pageMode.isPaginated, session.pages.indices.contains(newPage) {
+                        if !session.isAutoReading {
+                            session.autoReadScrollY = session.pages[newPage].originY
+                        }
                         session.focusedParagraphIndex = session.pages[newPage].firstParagraphIndex
                         // 窗口变化后允许同一位置落在新页；主动翻页后提问跟随新页。
                         if let position = session.companionPageAnchor,
@@ -1442,11 +1082,16 @@ struct PureReadReaderView: View {
                         }
                     }
                 }
-                .onReceive(audio.$speechCuts.combineLatest(audio.$speechBriefs, audio.$replayingParagraph).dropFirst()) { _ in
+                .onReceive(audio.$speechCuts.combineLatest(audio.$speechBriefs, audio.$replayingParagraph, audio.$isLoadingSpeechMarks).dropFirst()) { _ in
                     // @Published 在写入前通知，等同一轮标注、档位和片段全部更新完再排版。
-                    Task { @MainActor in refreshListeningParagraphs() }
+                    // 标注边收边用只影响朗读；正文等收完（或失败）后排一次，避免反复跳动。
+                    Task { @MainActor in
+                        guard !audio.isLoadingSpeechMarks else { return }
+                        refreshListeningParagraphs()
+                    }
                 }
-                .onReceive(audio.$speechLevel.combineLatest(audio.$speechAggressiveness).dropFirst()) { _ in
+                .onReceive(audio.bookSpeechSettingsDidChange) { changedBookKey in
+                    guard changedBookKey == companionBookKey else { return }
                     Task { @MainActor in
                         session.expandedDigestParagraphs.removeAll()
                         refreshListeningParagraphs()
@@ -1457,6 +1102,13 @@ struct PureReadReaderView: View {
                     Task { @MainActor in
                         refreshListeningParagraphs()
                         loadReadingSpeechMarksIfNeeded()
+                    }
+                }
+                .onReceive(audio.$isPlaying.removeDuplicates().dropFirst()) { isPlaying in
+                    if isPlaying {
+                        pauseAndFlushVisualReadingTimer(forceFlushWhileListening: true)
+                    } else {
+                        resumeVisualReadingTimer(fromForegroundTransition: false)
                     }
                 }
                 .onReceive(audio.spokenPositionDidChange) { _ in
@@ -1574,9 +1226,6 @@ struct PureReadReaderView: View {
         session.volumeKeyController.deactivate()
         session.previewLayout = PureReadPreviewLayout()
         resetInteractivePageTurn()
-        session.pendingPageDragCommit?.workItem.cancel()
-        session.pendingPageDragCommit = nil
-        session.isAnimatingTapTurn = false
         session.prefetchTask?.cancel()
         session.prefetchTask = nil
         session.replaceValidationTask?.cancel()
@@ -1612,29 +1261,56 @@ struct PureReadReaderView: View {
             AmbientNoisePlayer.shared.stop()
         }
         flushPendingPagePositionNow()
-        let elapsed = Int(Date().timeIntervalSince(session.sessionStartedAt))
+        pauseAndFlushVisualReadingTimer()
+        let elapsed = session.sessionTotalVisualSeconds
         PureReadCrashReporter.shared.setBreadcrumb("bookshelf")
         PureReadDiagnostics.shared.record(
             .info,
             category: "reader",
-            message: "离开阅读器：《\(activeBook.name)》（停留 \(elapsed)s，停在第 \(session.currentIndex + 1) 章）"
+            message: "离开阅读器：《\(activeBook.name)》（视觉阅读 \(elapsed)s，停在第 \(session.currentIndex + 1) 章）"
         )
-        let recordDurationEnabled = UserDefaults.standard.object(forKey: "pureread.recordReadingDuration") as? Bool ?? true
-        if recordDurationEnabled && elapsed >= 5 {
-            let readingSession = PureReadReadingSession(
-                bookUrl: activeBook.bookUrl,
-                bookTitle: activeBook.name,
-                startedAt: session.sessionStartedAt,
-                durationSeconds: elapsed,
-                wordsRead: max(session.sessionWordsRead, session.chapterBody.count)
-            )
-            let stats = container.statsStore
-            Task { await stats.recordSession(readingSession) }
-        }
         session.speechHelper.stop()
         session.volumeKeyController.update(enabled: false, suspended: true, invertDirection: prefs.volumeKeyInvert)
         if !prefs.useSystemBrightness, let original = session.savedSystemBrightness {
             UIScreen.main.brightness = original
+        }
+    }
+
+    private func pauseAndFlushVisualReadingTimer(forceFlushWhileListening: Bool = false) {
+        guard let startedAt = session.sessionStartedAt else { return }
+        session.sessionStartedAt = nil
+        if !forceFlushWhileListening && container.audioController.isPlaying {
+            session.sessionWordsRead = 0
+            return
+        }
+        let elapsed = Int(Date().timeIntervalSince(startedAt))
+        let words = session.sessionWordsRead
+        session.sessionWordsRead = 0
+        guard elapsed > 0 else { return }
+        session.sessionTotalVisualSeconds += elapsed
+        let recordDurationEnabled = UserDefaults.standard.object(forKey: "pureread.recordReadingDuration") as? Bool ?? true
+        guard recordDurationEnabled && elapsed >= 5 else { return }
+        let readingSession = PureReadReadingSession(
+            bookUrl: activeBook.bookUrl,
+            bookTitle: activeBook.name,
+            startedAt: startedAt,
+            durationSeconds: elapsed,
+            wordsRead: max(words, session.chapterBody.count)
+        )
+        let stats = container.statsStore
+        Task { await stats.recordSession(readingSession) }
+    }
+
+    private func resumeVisualReadingTimer(fromForegroundTransition: Bool) {
+        guard !container.audioController.isPlaying else {
+            session.sessionStartedAt = nil
+            return
+        }
+        if !fromForegroundTransition && UIApplication.shared.applicationState != .active {
+            return
+        }
+        if session.sessionStartedAt == nil {
+            session.sessionStartedAt = Date()
         }
     }
 
@@ -1706,8 +1382,18 @@ struct PureReadReaderView: View {
     }
 
     private func openCharacterQuestion(name: String, anchor: PureReadReadingAnchor) {
-        let reference: PureReadAskTurn.Reference = session.characterCardRequest?.term == nil ? .character(name) : .term(name)
+        let cardRequest = session.characterCardRequest
+        let reference: PureReadAskTurn.Reference = cardRequest?.term == nil ? .character(name) : .term(name)
         closeCharacterCard()
+        if cardRequest?.onConfirmListeningProgress != nil {
+            // 卡片处于听书防剧透状态时，“聊聊”沿用卡片锁定的确认锚点与同坐标系正文。
+            companion = .init(
+                reference: reference,
+                confirmedListeningAnchor: anchor,
+                confirmedListeningChapterText: cardRequest?.context.currentChapterText
+            )
+            return
+        }
         companion = .init(reference: reference, anchor: anchor)
     }
 
@@ -1772,6 +1458,13 @@ struct PureReadReaderView: View {
                 // 滚动模式边界阻尼切章轻提示胶囊
                 if let pullHint = session.scrollBoundaryPullHint, pageMode == .scroll, !session.isAutoReading {
                     scrollBoundaryHintOverlay(hint: pullHint)
+                }
+
+                // 分页模式顶部下拉快捷添加/移除书签胶囊
+                PureReadMotionObserver(motion: session.motion) { motion in
+                    if motion.pullBookmarkOffset > 4, pageMode.isPaginated, !session.isAutoReading {
+                        pullDownBookmarkOverlay(offset: motion.pullBookmarkOffset)
+                    }
                 }
 
                 // 滚动模式触底/短章快捷切章悬浮胶囊（置于外层 ZStack 浮层，绝不挤压正文 UITextView 引起跳变）
@@ -1860,7 +1553,7 @@ struct PureReadReaderView: View {
         )
     }
 
-    private func returnPointOverlay(_ rp: (chapterIndex: Int, title: String, pageIndex: Int)) -> AnyView {
+    private func returnPointOverlay(_ rp: (chapterIndex: Int, title: String, pageIndex: Int, utf16Offset: Int?)) -> AnyView {
         AnyView(
             VStack {
                 Spacer()
@@ -1869,10 +1562,11 @@ struct PureReadReaderView: View {
                         let target = rp
                         session.returnPoint = nil
                         Task {
-                            await loadChapter(at: target.chapterIndex)
-                            if pageMode.isPaginated, session.pages.indices.contains(target.pageIndex) {
-                                session.currentPageIndex = target.pageIndex
+                            if target.chapterIndex != session.currentIndex || session.pages.isEmpty {
+                                await loadChapter(at: target.chapterIndex)
                             }
+                            guard session.currentIndex == target.chapterIndex else { return }
+                            jumpToInChapterPosition(pageIndex: target.pageIndex, utf16Offset: target.utf16Offset)
                         }
                     } label: {
                         HStack(spacing: 6) {
@@ -2088,7 +1782,56 @@ struct PureReadReaderView: View {
             base
                 .sheet(isPresented: $session.showSearchSheet) { searchSheet }
                 .sheet(isPresented: $session.showDownloadSheet) { downloadSheet }
+                .fullScreenCover(isPresented: $session.showBookCoverPage) {
+                    PureReadBookCoverPageView(
+                        book: activeBook,
+                        totalChapters: session.chapters.count,
+                        currentChapterIndex: session.currentIndex,
+                        themeBackground: theme.backgroundColor,
+                        themeText: theme.textColor,
+                        onStartReading: {
+                            session.showBookCoverPage = false
+                        },
+                        onCloseReader: {
+                            session.showBookCoverPage = false
+                            dismiss()
+                        }
+                    )
+                }
+                .fullScreenCover(isPresented: $session.showBookEndPage, onDismiss: {
+                    guard session.pendingOpenAICompletionAfterBookEndDismiss else { return }
+                    session.pendingOpenAICompletionAfterBookEndDismiss = false
+                    let current = companionContext()
+                    // 完结页要手动翻过去，不再要求页面跟随朗读。
+                    if confirmedListeningTarget(for: current.anchor, ignoresPageFollow: true) != nil {
+                        openCompanion(opening: .recap, ignoresPageFollow: true)
+                    } else {
+                        companion = .init(opening: .completion)
+                    }
+                }) {
+                    PureReadBookEndRitualView(
+                        book: activeBook,
+                        totalChapters: session.chapters.count,
+                        highlightCount: session.tocHighlights.count,
+                        bookmarkCount: session.tocBookmarks.count,
+                        themeBackground: theme.backgroundColor,
+                        themeText: theme.textColor,
+                        onOpenAICompletion: activeBook.isPrivate ? nil : {
+                            session.pendingOpenAICompletionAfterBookEndDismiss = true
+                            session.showBookEndPage = false
+                        },
+                        onReturnToBookshelf: {
+                            session.showBookEndPage = false
+                            dismiss()
+                        }
+                    )
+                    .environmentObject(container)
+                }
                 .sheet(isPresented: $session.showReplaceRuleSheet) { replaceRuleSheet }
+                .sheet(isPresented: Binding(
+                    get: { session.typoFixOriginal != nil },
+                    set: { if !$0 { session.typoFixOriginal = nil } }
+                )) { typoFixSheet }
                 .sheet(isPresented: $session.showHighlightSheet) { highlightSheet }
         )
     }
@@ -2118,16 +1861,102 @@ struct PureReadReaderView: View {
         }
     }
 
+    /// 返回与听书锚点同坐标系（净化后朗读正文）的章正文；跨章、非本书或拿不到时返回 nil，避免排版标题或差异导致越界。
+    private func listeningChapterText(
+        for listeningAnchor: PureReadReadingAnchor,
+        matchingChapter referenceChapter: Int?
+    ) -> String? {
+        let audio = container.audioController
+        guard let referenceChapter,
+              listeningAnchor.chapterIndex == referenceChapter,
+              audio.activeBook?.bookUrl == activeBook.bookUrl,
+              audio.currentChapterIndex == listeningAnchor.chapterIndex,
+              !audio.activeChapterBody.isEmpty else {
+            return nil
+        }
+        return audio.activeChapterBody
+    }
+
+    /// 听书防剧透生效时，返回确认锚点及与其同坐标系的当前章正文；未命中时返回 nil。
+    /// 播完全书或“播完本章停止”会清空听书会话，此时只要还停在停播那一章且未确认，仍然生效。
+    private func confirmedListeningTarget(
+        for currentAnchor: PureReadReadingAnchor,
+        ignoresPageFollow: Bool = false
+    ) -> (anchor: PureReadReadingAnchor, chapterText: String?)? {
+        let audio = container.audioController
+        guard let record = audio.listeningTracker.record(bookKey: companionBookKey) else { return nil }
+        let endedHere = !hasAudioOverlayForThisBook && record.stopAnchor?.chapterIndex == currentAnchor.chapterIndex
+        guard hasAudioOverlayForThisBook || endedHere,
+              let confirmed = record.confirmedAnchorForCompanion(
+                  currentAnchor: currentAnchor,
+                  isPlaying: hasAudioOverlayForThisBook && audio.isPlaying,
+                  followsPlayback: endedHere || ignoresPageFollow || session.speechFollowsUserPage
+              ) else {
+            return nil
+        }
+        return (
+            anchor: confirmed,
+            chapterText: listeningChapterText(for: confirmed, matchingChapter: currentAnchor.chapterIndex)
+        )
+    }
+
+    /// “听到这里了”：会话还在时记朗读位置，已播完清空时记当前页位置。
+    private func confirmListeningProgress() {
+        let audio = container.audioController
+        if hasAudioOverlayForThisBook {
+            audio.noteListeningInteraction()
+        } else {
+            audio.listeningTracker.noteInteraction(bookKey: companionBookKey, anchor: companionContext().anchor, sentence: "")
+        }
+    }
+
+    private func openCompanion(
+        opening: PureReadCompanionPanel.Opening = .chat,
+        ignoresPageFollow: Bool = false
+    ) {
+        let current = companionContext()
+        if let target = confirmedListeningTarget(for: current.anchor, ignoresPageFollow: ignoresPageFollow) {
+            companion = .init(
+                opening: opening,
+                confirmedListeningAnchor: target.anchor,
+                confirmedListeningChapterText: target.chapterText
+            )
+            return
+        }
+        companion = .init(opening: opening)
+    }
+
     private func companionPanel(_ item: CompanionPresentation, docked: Bool) -> some View {
         let current = companionContext()
-        let anchor = item.anchor.flatMap { !docked || item.opening == .recap || $0.chapterIndex == current.anchor.chapterIndex ? $0 : nil }
+        let panelContext: PureReadCompanionContext
+        let onConfirmListeningProgress: (() -> Void)?
+        if let confirmed = item.confirmedListeningAnchor {
+            // 听书防剧透生效时，iPhone 弹窗与 iPad 停靠侧栏均锁定打开时的确认锚点，不随自动翻页前进。
+            panelContext = current.withAnchor(confirmed, currentChapterText: item.confirmedListeningChapterText)
+            onConfirmListeningProgress = {
+                confirmListeningProgress()
+                companion?.confirmedListeningAnchor = nil
+                companion?.confirmedListeningChapterText = nil
+            }
+        } else {
+            let anchor = item.anchor.flatMap { !docked || item.opening == .recap || $0.chapterIndex == current.anchor.chapterIndex ? $0 : nil }
+            if let anchor {
+                panelContext = item.usesExplicitAnchorChapterText
+                    ? current.withAnchor(anchor, currentChapterText: item.explicitAnchorChapterText)
+                    : current.withAnchor(anchor)
+            } else {
+                panelContext = current
+            }
+            onConfirmListeningProgress = nil
+        }
         return PureReadCompanionPanel(
-            context: anchor.map { current.withAnchor($0) } ?? current,
+            context: panelContext,
             opening: item.opening, initialReference: item.reference,
             onClose: docked ? { companion = nil } : nil,
             onSaveAsHighlight: saveCompanionNote,
             conversation: session.companionConversation,
             notesInProgress: session.companionAnalysisRunning,
+            onConfirmListeningProgress: onConfirmListeningProgress,
             onRetryActivityChange: { running in
                 if current.bookKey == companionBookKey { session.companionRetryRunning = running }
             },
@@ -2146,7 +1975,7 @@ struct PureReadReaderView: View {
                     get: { usesCompanionSidebar ? nil : companion },
                     set: { if !usesCompanionSidebar { companion = $0 } }
                 )) { item in
-                    companionPanel(item, docked: false)
+                    companionPanel(companion ?? item, docked: false)
                 }
                 .fullScreenCover(isPresented: $session.showAudioSheet, onDismiss: {
                     if session.pendingOpenTOCAfterAudioDismiss {
@@ -2223,7 +2052,7 @@ struct PureReadReaderView: View {
                 }
                 .sheet(isPresented: $session.showQuickSpeechLevels) {
                     ReadingNavigationStack {
-                        PureReadSpeechLevelPicker(audio: container.audioController, context: speechPickerContext)
+                        PureReadSpeechModePicker(audio: container.audioController, book: activeBook, context: speechPickerContext)
                             .toolbar {
                                 ToolbarItem(placement: .confirmationAction) {
                                     Button("完成") { session.showQuickSpeechLevels = false }
@@ -2235,7 +2064,7 @@ struct PureReadReaderView: View {
                 }
                 .sheet(isPresented: $session.showQuickTTSSettingsSheet) {
                     ReadingNavigationStack {
-                        PureReadTTSSettingsView()
+                        PureReadTTSSettingsView(book: activeBook)
                             .toolbar {
                                 ToolbarItem(placement: .confirmationAction) {
                                     Button("完成") { session.showQuickTTSSettingsSheet = false }
@@ -2268,7 +2097,7 @@ struct PureReadReaderView: View {
                         PureReadReaderQuoteCardSheet(
                             bookName: activeBook.name,
                             author: activeBook.author,
-                            chapterTitle: currentChapter?.title ?? "第 \(session.currentIndex + 1) 章",
+                            chapterTitle: displayedCurrentChapterTitle ?? "第 \(session.currentIndex + 1) 章",
                             quote: quote
                         )
                     }
@@ -2316,7 +2145,7 @@ struct PureReadReaderView: View {
                 .foregroundStyle(theme.textColor.opacity(0.52))
                 .lineLimit(1)
         case .chapterTitle:
-            Text(hideDuplicateChapterTitle ? activeBook.name : (currentChapter?.title ?? activeBook.name))
+            Text(hideDuplicateChapterTitle ? activeBook.name : (displayedCurrentChapterTitle ?? activeBook.name))
                 .font(.system(size: 11))
                 .foregroundStyle(theme.textColor.opacity(0.52))
                 .lineLimit(1)
@@ -2579,7 +2408,7 @@ struct PureReadReaderView: View {
     private func contentViewportTextCanvas(size: CGSize) -> AnyView {
         // 统一单引擎正文画布（覆盖 / 平滑 / 仿真 3D / 滚动 / 自动阅读全部共享 TextKit 1 排版、高亮与长按选区，100% 样式一致）
         let isFreeScroll = (pageMode == .scroll) || session.isAutoReading
-        let showCurlOverlay = !isFreeScroll && pageMode == .curl3D && session.isDraggingCurl && session.pages.indices.contains(session.currentPageIndex)
+        let showCurlOverlay = !isFreeScroll && pageMode == .curl3D && !isLowPowerMode && MetalPageCurlPipeline.isAvailable && session.isDraggingCurl && session.pages.indices.contains(session.currentPageIndex)
         return AnyView(
             ZStack(alignment: .top) {
                 if session.pages.indices.contains(session.currentPageIndex) && session.viewportSize.width > 40 {
@@ -2594,7 +2423,7 @@ struct PureReadReaderView: View {
             // 仅处理四周边距点击（正文区内由 PureReadSelectableTextCanvas 原生单击手势精准处理选区取消、实体卡片与翻页，绝不抢占/误清选区）
             .readingSpatialTap { loc in
                 guard !session.isDraggingPage,
-                      !session.isAnimatingTapTurn,
+                      !session.isDraggingCurl,
                       Date().timeIntervalSince(session.lastDragEndedAt) > 0.25 else { return }
                 let inHorizontalMargin = loc.x < prefs.marginLeft || loc.x > size.width - prefs.marginRight
                 let inVerticalMargin = loc.y < prefs.marginTop || loc.y > size.height - prefs.marginBottom
@@ -2619,242 +2448,359 @@ struct PureReadReaderView: View {
         )
     }
 
+    private static let twoColumnSpreadGap: CGFloat = 36
+
+    private var isTwoColumnSpreadActive: Bool {
+        prefs.iPadTwoColumnSpread
+            && pageMode.isPaginated
+            && pageMode != .curl3D
+            && !session.isAutoReading
+            && session.viewportSize.width >= 680
+    }
+
     private func contentViewportCurlLayer() -> AnyView {
         let targetIndex = session.curlForward ? min(session.pages.count - 1, session.currentPageIndex + 1) : max(0, session.currentPageIndex - 1)
         return AnyView(
-            PureReadMetalCurlCanvasView(
-                fullText: session.chapterLayoutText,
-                chapterTextKey: session.previewTextKey,
-                previewLayout: session.previewLayout,
-                listeningParagraphs: session.listeningParagraphs,
-                chapterTitle: session.chapterLayoutTitle,
-                frontPage: session.pages[session.currentPageIndex],
-                backPage: session.pages[targetIndex],
-                fraction: session.curlDragFraction,
-                anchorY: session.curlAnchorY,
-                forward: session.curlForward,
-                spec: typographySpec,
-                backgroundColor: theme.uiBackgroundColor,
-                textColor: theme.uiTextColor,
-                insets: contentEdgeInsets,
-                highlights: currentChapterInlineHighlights,
-                activeSpokenText: activeSpokenSentenceForCurrentChapter,
-                activeSpokenAnchor: activeSpokenAnchorForCurrentChapter,
-                isDark: isDarkReadingCanvas,
-                focusedParagraphIndex: prefs.focusDimmingEnabled ? session.focusedParagraphIndex : nil,
-                entityMarks: session.chapterEntityMarks,
-                frontIsLastPage: session.currentPageIndex + 1 >= session.pages.count,
-                backIsLastPage: targetIndex + 1 >= session.pages.count
-            )
+            PureReadMotionObserver(motion: session.motion) { motion in
+                PureReadMetalCurlCanvasView(
+                    fullText: session.chapterRenderText,
+                    chapterTextKey: session.previewTextKey,
+                    previewLayout: session.previewLayout,
+                    listeningParagraphs: session.listeningParagraphs,
+                    chapterTitle: session.chapterLayoutTitle,
+                    frontPage: session.pages[session.currentPageIndex],
+                    backPage: session.pages[targetIndex],
+                    fraction: motion.curlDragFraction,
+                    anchorY: session.curlAnchorY,
+                    forward: session.curlForward,
+                    spec: typographySpec,
+                    backgroundColor: theme.uiBackgroundColor,
+                    textColor: theme.uiTextColor,
+                    insets: contentEdgeInsets,
+                    highlights: currentChapterInlineHighlights,
+                    activeSpokenText: activeSpokenSentenceForCurrentChapter,
+                    activeSpokenAnchor: activeSpokenAnchorForCurrentChapter,
+                    isDark: isDarkReadingCanvas,
+                    focusedParagraphIndex: prefs.focusDimmingEnabled ? session.focusedParagraphIndex : nil,
+                    entityMarks: session.chapterEntityMarks,
+                    frontIsLastPage: session.currentPageIndex + 1 >= session.pages.count,
+                    backIsLastPage: targetIndex + 1 >= session.pages.count
+                )
+            }
+        )
+    }
+
+    private func makeSingleColumnSelectableCanvas(
+        slice: PureReadPageSlice,
+        sliceIndex: Int,
+        columnWidth: CGFloat,
+        columnXOffset: CGFloat,
+        size: CGSize,
+        isFreeScroll: Bool
+    ) -> some View {
+        let effectiveOriginY = isFreeScroll ? session.autoReadScrollY : slice.originY
+        return PureReadSelectableTextCanvas(
+            fullText: session.chapterRenderText,
+            chapterTextKey: session.chapterTextKey,
+            listeningParagraphs: session.listeningParagraphs,
+            previewLayout: session.previewLayout,
+            chapterTitle: session.chapterLayoutTitle,
+            pageRange: slice.range,
+            isLastPage: sliceIndex + 1 >= session.pages.count,
+            pageOriginY: effectiveOriginY,
+            pageVisibleHeight: slice.visibleHeight,
+            viewportWidth: columnWidth,
+            spec: typographySpec,
+            textColor: theme.uiTextColor,
+            highlights: currentChapterHighlights,
+            activeSpokenText: activeSpokenSentenceForCurrentChapter,
+            activeSpokenAnchor: activeSpokenAnchorForCurrentChapter,
+            followSpokenInScroll: hasAudioOverlayForThisBook && session.speechFollowsUserPage && isViewingSpokenChapter,
+            showParagraphPlayButtons: hasAudioOverlayForThisBook && !isFreeScroll,
+            isDark: isDarkReadingCanvas,
+            isScrollMode: pageMode == .scroll,
+            isAutoReading: session.isAutoReading,
+            autoReadPaused: session.autoReadPaused || session.showChrome || session.showTOCDrawer || session.showSettingsSheet || session.activeSelectedText != nil,
+            autoReadSpeed: CGFloat(prefs.autoReadSpeed),
+            focusedParagraphIndex: (isFreeScroll || prefs.focusDimmingEnabled) ? session.focusedParagraphIndex : nil,
+            focusDimmingEnabled: prefs.focusDimmingEnabled,
+            canPullPrevious: previousReadableChapterIndex(before: session.currentIndex) != nil,
+            canPullNext: nextReadableChapterIndex(after: session.currentIndex) != nil,
+            selectedText: $session.activeSelectedText,
+            selectedRect: $session.activeSelectedRect,
+            onSelectionRange: { session.activeSelectionRange = $0 },
+            clearSelectionToken: session.clearSelectionToken,
+            scrollToTopToken: session.scrollToTopToken,
+            scrollToOriginToken: session.scrollToOriginToken,
+            focusScrollToken: session.focusScrollToken,
+            spokenScrollToken: session.spokenScrollToken,
+            onTap: { localPoint in
+                guard session.activeSelectedText == nil,
+                      !session.isDraggingPage,
+                      !session.isDraggingCurl,
+                      Date().timeIntervalSince(session.lastDragEndedAt) > 0.22 else {
+                    return
+                }
+                if isFreeScroll {
+                    session.showChrome.toggle()
+                    return
+                }
+                let mapped = CGPoint(
+                    x: localPoint.x + prefs.marginLeft + columnXOffset,
+                    y: localPoint.y + prefs.marginTop
+                )
+                handleTap(location: mapped, in: size)
+            },
+            onTapFootnote: { label in
+                handleTapFootnote(label: label)
+            },
+            onTapImage: { filename, alt in
+                handleTapImage(filename: filename, alt: alt)
+            },
+            onTapParagraph: { paraIdx, localPt in
+                handleTapParagraphForFocus(
+                    paraIdx: paraIdx,
+                    localPoint: CGPoint(x: localPt.x + columnXOffset, y: localPt.y),
+                    in: size
+                )
+            },
+            onTapListeningParagraph: tapListeningParagraph,
+            onPlayMarked: playListeningParagraph,
+            onSpeakParagraph: { para in
+                session.speechFollowsUserPage = true
+                startSpeakingCurrentChapter(fromExcerpt: para)
+            },
+            onToggleCurrentSpeech: {
+                container.audioController.togglePlayPause()
+            },
+            onScrollWheelTurn: { delta in
+                guard !isFreeScroll && !session.showChrome && !session.showTOCDrawer && session.activeSelectedText == nil else { return }
+                turnPage(delta: delta)
+            },
+            onAutoReadOffsetChanged: { newY in
+                session.autoReadScrollY = newY
+                syncPageIndexFromScrollOffset(newY)
+            },
+            onAutoReadReachedEnd: {
+                handleAutoReadChapterEnd()
+            },
+            onPullNextChapter: {
+                guard !session.isLoading, let nextIdx = nextReadableChapterIndex(after: session.currentIndex) else { return }
+                session.scrollBoundaryPullHint = nil
+                Task { await goChapter(nextIdx) }
+            },
+            onPullPreviousChapter: {
+                guard !session.isLoading, let prevIdx = previousReadableChapterIndex(before: session.currentIndex) else { return }
+                session.scrollBoundaryPullHint = nil
+                Task { await goChapter(prevIdx) }
+            },
+            onBoundaryPullHintChanged: { hint in
+                session.scrollBoundaryPullHint = hint
+            },
+            onScrollBottomStateChanged: { atBottom in
+                session.isScrollAtBottomOrShort = atBottom
+            },
+            onUserManualScroll: { spokenSentenceVisible in
+                guard hasAudioOverlayForThisBook else { return }
+                session.speechFollowsUserPage = spokenSentenceVisible && isViewingSpokenChapter
+                noteSpeechBrowseActivity()
+            },
+            entityMarks: session.chapterEntityMarks,
+            onTapEntityMention: { entityID, tappedEnd in
+                guard !session.showChrome && !session.showTOCDrawer && session.activeSelectedText == nil else { return }
+                handleTapInlineEntityMention(entityID, tappedEnd: tappedEnd)
+            },
+            paraCommentBadges: prefs.showParagraphComments ? (session.chapterParaCommentSummary?.items ?? []) : [],
+            onTapParagraphComment: { badge, paragraphText in
+                guard !session.showChrome && !session.showTOCDrawer && session.activeSelectedText == nil else { return }
+                handleTapParagraphComment(badge: badge, paragraphText: paragraphText)
+            },
+            isInteractivePagingEnabled: !isFreeScroll && session.activeSelectedText == nil && !session.showChrome && !session.showTOCDrawer && !session.showSettingsSheet,
+            onPaginatedPanChanged: { dx, startLoc in
+                handleUIKitPaginatedPanChanged(
+                    dx: dx,
+                    startLocation: CGPoint(x: startLoc.x + columnXOffset, y: startLoc.y),
+                    size: size
+                )
+            },
+            onPaginatedPanEnded: { dx, velocity in
+                handleUIKitPaginatedPanEnded(dx: dx, velocity: velocity, size: size)
+            },
+            isPullDownBookmarkEnabled: prefs.pullDownBookmarkEnabled && !isFreeScroll && session.activeSelectedText == nil && !session.showChrome && !session.showTOCDrawer && !session.showSettingsSheet,
+            onPullDownBookmarkChanged: { dy in
+                handlePullDownBookmarkChanged(dy: dy)
+            },
+            onPullDownBookmarkEnded: { dy in
+                handlePullDownBookmarkEnded(dy: dy)
+            },
+            isDoubleTapParagraphEnabled: prefs.doubleTapParagraphToSpeak && hasAudioOverlayForThisBook && session.activeSelectedText == nil && !session.showChrome && !session.showTOCDrawer && !session.showSettingsSheet,
+            onDoubleTapParagraph: { paragraph in
+                guard hasAudioOverlayForThisBook, prefs.doubleTapParagraphToSpeak else { return }
+                PureReadIdleTimerCoordinator.shared.refreshLeaseTimeout("reader")
+                session.speechFollowsUserPage = true
+                startSpeakingCurrentChapter(fromExcerpt: paragraph)
+            }
         )
     }
 
     private func contentViewportPaginatedOrScrollLayer(size: CGSize, isFreeScroll: Bool) -> AnyView {
-        let isInteractiveDrag = !isFreeScroll && (pageMode == .cover || pageMode == .slide) && abs(session.pageDragOffset) > 0.5
-        let adjacentIndex = session.pageDragOffset < 0 ? (session.currentPageIndex + 1) : (session.currentPageIndex - 1)
-        let hasAdjacent = session.pages.indices.contains(adjacentIndex)
+        let twoCol = !isFreeScroll && isTwoColumnSpreadActive
+        let pageStep = twoCol ? 2 : 1
         let slice = session.pages[session.currentPageIndex]
-        let textCanvasWidth = max(60, size.width - prefs.marginLeft - prefs.marginRight)
-        let effectiveOriginY = isFreeScroll ? session.autoReadScrollY : slice.originY
+        let totalTextWidth = max(60, size.width - prefs.marginLeft - prefs.marginRight)
+        let singleColWidth = twoCol ? max(120, floor((totalTextWidth - Self.twoColumnSpreadGap) / 2)) : totalTextWidth
         let _ = session.spokenHighlightRevision
 
         return AnyView(
-            ZStack(alignment: .top) {
-                // 覆盖向后（左滑）或平滑拖动时，底层的 TextKit 1 像素级邻页快照
-                if isInteractiveDrag && hasAdjacent && (pageMode == .slide || session.pageDragOffset < 0) {
-                    staticPreviewPage(index: adjacentIndex, size: size)
-                        .offset(x: pageMode == .slide ? (session.pageDragOffset + (session.pageDragOffset < 0 ? size.width : -size.width)) : 0)
-                }
+            PureReadMotionObserver(motion: session.motion) { motion in
+                let dragX = motion.pageDragOffset
+                let pullY = motion.pullBookmarkOffset
+                let isInteractiveDrag = !isFreeScroll && (pageMode == .cover || pageMode == .slide) && abs(dragX) > 0.1
+                let adjacentIndex = dragX < 0 ? (session.currentPageIndex + pageStep) : (session.currentPageIndex - pageStep)
+                let hasAdjacent = session.pages.indices.contains(adjacentIndex)
 
-                // 当前页持久化正文画布（分页态锁偏移精准裁切；滚动/自动阅读态流畅连续滚动）
-                VStack(alignment: .leading, spacing: 10) {
-                    if isAbnormalShortChapter {
-                        abnormalShortBanner
+                ZStack(alignment: .top) {
+                    if isInteractiveDrag && hasAdjacent && !twoCol && (pageMode == .slide || dragX < 0) {
+                        staticPreviewPage(index: adjacentIndex, size: size)
+                            .offset(x: pageMode == .slide ? (dragX + (dragX < 0 ? size.width : -size.width)) : 0)
                     }
-                    PureReadSelectableTextCanvas(
-                        fullText: session.chapterLayoutText,
-                        chapterTextKey: session.chapterTextKey,
-                        listeningParagraphs: session.listeningParagraphs,
-                        previewLayout: session.previewLayout,
-                        chapterTitle: session.chapterLayoutTitle,
-                        pageRange: slice.range,
-                        isLastPage: session.currentPageIndex + 1 >= session.pages.count,
-                        pageOriginY: effectiveOriginY,
-                        pageVisibleHeight: slice.visibleHeight,
-                        viewportWidth: textCanvasWidth,
-                        spec: typographySpec,
-                        textColor: theme.uiTextColor,
-                        highlights: currentChapterHighlights,
-                        activeSpokenText: activeSpokenSentenceForCurrentChapter,
-                        activeSpokenAnchor: activeSpokenAnchorForCurrentChapter,
-                        followSpokenInScroll: hasAudioOverlayForThisBook && session.speechFollowsUserPage && isViewingSpokenChapter,
-                        showParagraphPlayButtons: hasAudioOverlayForThisBook && !isFreeScroll,
-                        isDark: isDarkReadingCanvas,
-                        isScrollMode: pageMode == .scroll,
-                        isAutoReading: session.isAutoReading,
-                        autoReadPaused: session.autoReadPaused || session.showChrome || session.showTOCDrawer || session.showSettingsSheet || session.activeSelectedText != nil,
-                        autoReadSpeed: CGFloat(prefs.autoReadSpeed),
-                        focusedParagraphIndex: (isFreeScroll || prefs.focusDimmingEnabled) ? session.focusedParagraphIndex : nil,
-                        focusDimmingEnabled: prefs.focusDimmingEnabled,
-                        canPullPrevious: previousReadableChapterIndex(before: session.currentIndex) != nil,
-                        canPullNext: nextReadableChapterIndex(after: session.currentIndex) != nil,
-                        selectedText: $session.activeSelectedText,
-                        selectedRect: $session.activeSelectedRect,
-                        onSelectionRange: { session.activeSelectionRange = $0 },
-                        clearSelectionToken: session.clearSelectionToken,
-                        scrollToTopToken: session.scrollToTopToken,
-                        focusScrollToken: session.focusScrollToken,
-                        spokenScrollToken: session.spokenScrollToken,
-                        onTap: { localPoint in
-                            guard session.activeSelectedText == nil,
-                                  !session.isDraggingPage,
-                                  !session.isAnimatingTapTurn,
-                                  Date().timeIntervalSince(session.lastDragEndedAt) > 0.22 else {
-                                return
-                            }
-                            if isFreeScroll {
-                                session.showChrome.toggle()
-                                return
-                            }
-                            let mapped = CGPoint(
-                                x: localPoint.x + prefs.marginLeft,
-                                y: localPoint.y + prefs.marginTop
-                            )
-                            handleTap(location: mapped, in: size)
-                        },
-                        onTapFootnote: { label in
-                            handleTapFootnote(label: label)
-                        },
-                        onTapImage: { filename, alt in
-                            handleTapImage(filename: filename, alt: alt)
-                        },
-                        onTapParagraph: { paraIdx, localPt in
-                            handleTapParagraphForFocus(paraIdx: paraIdx, localPoint: localPt, in: size)
-                        },
-                        onTapListeningParagraph: tapListeningParagraph,
-                        onPlayMarked: playListeningParagraph,
-                        onSpeakParagraph: { para in
-                            session.speechFollowsUserPage = true
-                            startSpeakingCurrentChapter(fromExcerpt: para)
-                        },
-                        onToggleCurrentSpeech: {
-                            container.audioController.togglePlayPause()
-                        },
-                        onScrollWheelTurn: { delta in
-                            guard !isFreeScroll && !session.showChrome && !session.showTOCDrawer && session.activeSelectedText == nil else { return }
-                            turnPage(delta: delta)
-                        },
-                        onAutoReadOffsetChanged: { newY in
-                            session.autoReadScrollY = newY
-                            syncPageIndexFromScrollOffset(newY)
-                        },
-                        onAutoReadReachedEnd: {
-                            handleAutoReadChapterEnd()
-                        },
-                        onPullNextChapter: {
-                            guard !session.isLoading, let nextIdx = nextReadableChapterIndex(after: session.currentIndex) else { return }
-                            session.scrollBoundaryPullHint = nil
-                            Task { await goChapter(nextIdx) }
-                        },
-                        onPullPreviousChapter: {
-                            guard !session.isLoading, let prevIdx = previousReadableChapterIndex(before: session.currentIndex) else { return }
-                            session.scrollBoundaryPullHint = nil
-                            Task { await goChapter(prevIdx) }
-                        },
-                        onBoundaryPullHintChanged: { hint in
-                            session.scrollBoundaryPullHint = hint
-                        },
-                        onScrollBottomStateChanged: { atBottom in
-                            session.isScrollAtBottomOrShort = atBottom
-                        },
-                        onUserManualScroll: { spokenSentenceVisible in
-                            guard hasAudioOverlayForThisBook else { return }
-                            session.speechFollowsUserPage = spokenSentenceVisible && isViewingSpokenChapter
-                            noteSpeechBrowseActivity()
-                        },
-                        entityMarks: session.chapterEntityMarks,
-                        onTapEntityMention: { entityID, tappedEnd in
-                            guard !session.showChrome && !session.showTOCDrawer && session.activeSelectedText == nil else { return }
-                            handleTapInlineEntityMention(entityID, tappedEnd: tappedEnd)
-                        },
-                        paraCommentBadges: prefs.showParagraphComments ? (session.chapterParaCommentSummary?.items ?? []) : [],
-                        onTapParagraphComment: { badge, paragraphText in
-                            guard !session.showChrome && !session.showTOCDrawer && session.activeSelectedText == nil else { return }
-                            handleTapParagraphComment(badge: badge, paragraphText: paragraphText)
-                        },
-                        isInteractivePagingEnabled: !isFreeScroll && session.activeSelectedText == nil && !session.showChrome && !session.showTOCDrawer && !session.showSettingsSheet,
-                        onPaginatedPanChanged: { dx, startLoc in
-                            handleUIKitPaginatedPanChanged(dx: dx, startLocation: startLoc, size: size)
-                        },
-                        onPaginatedPanEnded: { dx, velocity in
-                            handleUIKitPaginatedPanEnded(dx: dx, velocity: velocity, size: size)
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        if isAbnormalShortChapter {
+                            abnormalShortBanner
                         }
-                    )
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                }
-                .padding(.leading, prefs.marginLeft)
-                .padding(.trailing, prefs.marginRight)
-                .padding(.top, prefs.marginTop)
-                .padding(.bottom, prefs.marginBottom)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                .background {
-                    ZStack {
-                        effectivePageCanvasBackground
-                        if !isFreeScroll {
-                            PureReadMarginPanBackdrop(
-                                isEnabled: session.activeSelectedText == nil && !session.showChrome && !session.showTOCDrawer && !session.showSettingsSheet,
-                                onChanged: { dx, startLoc in
-                                    handleUIKitPaginatedPanChanged(dx: dx, startLocation: startLoc, size: size)
-                                },
-                                onEnded: { dx, velocity in
-                                    handleUIKitPaginatedPanEnded(dx: dx, velocity: velocity, size: size)
+                        if twoCol {
+                            HStack(alignment: .top, spacing: 0) {
+                                makeSingleColumnSelectableCanvas(
+                                    slice: slice,
+                                    sliceIndex: session.currentPageIndex,
+                                    columnWidth: singleColWidth,
+                                    columnXOffset: 0,
+                                    size: size,
+                                    isFreeScroll: false
+                                )
+                                .frame(maxHeight: .infinity, alignment: .topLeading)
+                                .frame(width: singleColWidth)
+
+                                Rectangle()
+                                    .fill(theme.textColor.opacity(0.08))
+                                    .frame(width: 0.5)
+                                    .padding(.vertical, 8)
+                                    .frame(width: Self.twoColumnSpreadGap)
+
+                                if session.pages.indices.contains(session.currentPageIndex + 1) {
+                                    makeSingleColumnSelectableCanvas(
+                                        slice: session.pages[session.currentPageIndex + 1],
+                                        sliceIndex: session.currentPageIndex + 1,
+                                        columnWidth: singleColWidth,
+                                        columnXOffset: singleColWidth + Self.twoColumnSpreadGap,
+                                        size: size,
+                                        isFreeScroll: false
+                                    )
+                                    .frame(maxHeight: .infinity, alignment: .topLeading)
+                                    .frame(width: singleColWidth)
+                                } else {
+                                    Color.clear
+                                        .frame(maxHeight: .infinity)
+                                        .frame(width: singleColWidth)
                                 }
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        } else {
+                            makeSingleColumnSelectableCanvas(
+                                slice: slice,
+                                sliceIndex: session.currentPageIndex,
+                                columnWidth: singleColWidth,
+                                columnXOffset: 0,
+                                size: size,
+                                isFreeScroll: isFreeScroll
                             )
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                         }
                     }
-                }
-                .offset(x: isFreeScroll ? 0 : ((pageMode == .cover && session.pageDragOffset > 0 && hasAdjacent) ? 0 : session.pageDragOffset))
-                .shadow(
-                    color: (!isFreeScroll && pageMode == .cover && session.pageDragOffset < -1) ? Color.black.opacity(0.18) : .clear,
-                    radius: 10, x: 4, y: 0
-                )
+                    .padding(.leading, prefs.marginLeft)
+                    .padding(.trailing, prefs.marginRight)
+                    .padding(.top, prefs.marginTop)
+                    .padding(.bottom, prefs.marginBottom)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .background {
+                        ZStack {
+                            effectivePageCanvasBackground
+                            if !isFreeScroll {
+                                PureReadMarginPanBackdrop(
+                                    isEnabled: session.activeSelectedText == nil && !session.showChrome && !session.showTOCDrawer && !session.showSettingsSheet,
+                                    onChanged: { dx, startLoc in
+                                        handleUIKitPaginatedPanChanged(dx: dx, startLocation: startLoc, size: size)
+                                    },
+                                    onEnded: { dx, velocity in
+                                        handleUIKitPaginatedPanEnded(dx: dx, velocity: velocity, size: size)
+                                    }
+                                )
+                            }
+                        }
+                    }
+                    .overlay(alignment: .trailing) {
+                        if isInteractiveDrag && hasAdjacent && pageMode == .cover && dragX < 0 {
+                            coverPageEdgeShadow.offset(x: 14)
+                        }
+                    }
+                    .offset(
+                        x: isFreeScroll ? 0 : ((pageMode == .cover && dragX > 0 && hasAdjacent && !twoCol) ? 0 : dragX),
+                        y: isFreeScroll ? 0 : min(52, pullY * 0.36)
+                    )
 
-                // 覆盖向前（右滑回上一页）时，上一页从左侧覆入
-                if isInteractiveDrag && hasAdjacent && pageMode == .cover && session.pageDragOffset > 0 {
-                    staticPreviewPage(index: adjacentIndex, size: size)
-                        .offset(x: -size.width + session.pageDragOffset)
-                        .shadow(color: Color.black.opacity(0.22), radius: 12, x: 5, y: 0)
+                    if isInteractiveDrag && hasAdjacent && !twoCol && pageMode == .cover && dragX > 0 {
+                        staticPreviewPage(index: adjacentIndex, size: size)
+                            .overlay(alignment: .trailing) {
+                                coverPageEdgeShadow.offset(x: 14)
+                            }
+                            .offset(x: -size.width + dragX)
+                    }
                 }
+                .clipped()
             }
-            .clipped()
         )
     }
 
+    private var coverPageEdgeShadow: some View {
+        LinearGradient(
+            colors: [Color.black.opacity(0.18), Color.black.opacity(0.06), .clear],
+            startPoint: .leading,
+            endPoint: .trailing
+        )
+        .frame(width: 14)
+        .allowsHitTesting(false)
+    }
+
     /// 与主正文 `PureReadSelectableTextCanvas` 共用完全一致的 TextKit 1 `NSLayoutManager` 整章排版渲染邻页位图，携带高亮与暗色状态，彻底消除拖页闪烁。
+    private func renderPreviewPageImage(index: Int, size: CGSize) -> UIImage? {
+        guard session.pages.indices.contains(index), size.width > 1, size.height > 1 else { return nil }
+        let slice = session.pages[index]
+        return PureReadPaginator.renderPageImage(
+            fullText: session.chapterRenderText,
+            chapterTextKey: session.previewTextKey,
+            previewLayout: session.previewLayout,
+            listeningParagraphs: session.listeningParagraphs,
+            chapterTitle: session.chapterLayoutTitle,
+            page: slice,
+            isLastPage: index + 1 >= session.pages.count,
+            size: size,
+            spec: typographySpec,
+            backgroundColor: theme.uiBackgroundColor,
+            textColor: theme.uiTextColor,
+            insets: contentEdgeInsets,
+            highlights: currentChapterInlineHighlights,
+            activeSpokenText: activeSpokenSentenceForCurrentChapter,
+            activeSpokenAnchor: activeSpokenAnchorForCurrentChapter,
+            isDark: isDarkReadingCanvas,
+            focusedParagraphIndex: prefs.focusDimmingEnabled ? slice.firstParagraphIndex : nil,
+            entityMarks: session.chapterEntityMarks
+        )
+    }
+
     @ViewBuilder
     private func staticPreviewPage(index: Int, size: CGSize) -> some View {
-        if session.pages.indices.contains(index) {
-            let slice = session.pages[index]
-            let img = PureReadPaginator.renderPageImage(
-                fullText: session.chapterLayoutText,
-                chapterTextKey: session.previewTextKey,
-                previewLayout: session.previewLayout,
-                listeningParagraphs: session.listeningParagraphs,
-                chapterTitle: session.chapterLayoutTitle,
-                page: slice,
-                isLastPage: index + 1 >= session.pages.count,
-                size: size,
-                spec: typographySpec,
-                backgroundColor: theme.uiBackgroundColor,
-                textColor: theme.uiTextColor,
-                insets: contentEdgeInsets,
-                highlights: currentChapterInlineHighlights,
-                activeSpokenText: activeSpokenSentenceForCurrentChapter,
-                activeSpokenAnchor: activeSpokenAnchorForCurrentChapter,
-                isDark: isDarkReadingCanvas,
-                focusedParagraphIndex: prefs.focusDimmingEnabled ? slice.firstParagraphIndex : nil,
-                entityMarks: session.chapterEntityMarks
-            )
+        if let img = renderPreviewPageImage(index: index, size: size) {
             Image(uiImage: img)
                 .resizable()
                 .frame(width: size.width, height: size.height)
@@ -2904,22 +2850,22 @@ struct PureReadReaderView: View {
     }
 
     private func flushPendingPageDragCommitIfNeeded() {
-        guard let pending = session.pendingPageDragCommit else { return }
-        pending.workItem.cancel()
-        session.pendingPageDragCommit = nil
+        guard let targetIndex = session.pendingPageTurnTarget else { return }
+        session.pendingPageTurnTarget = nil
+        session.pageSettleAnimator.stop()
         var tx = Transaction()
         tx.disablesAnimations = true
         withTransaction(tx) {
-            if session.pages.indices.contains(pending.targetIndex) {
-                session.currentPageIndex = pending.targetIndex
+            if session.pages.indices.contains(targetIndex) {
+                session.currentPageIndex = targetIndex
             }
             session.pageDragOffset = 0
-            session.isAnimatingTapTurn = false
         }
     }
 
     private func resetInteractivePageTurn() {
         session.pageSettleAnimator.stop()
+        session.pendingPageTurnTarget = nil
         session.pageDragOffset = 0
         session.isDraggingCurl = false
         session.curlDragFraction = 0
@@ -2939,17 +2885,19 @@ struct PureReadReaderView: View {
             }
         }
         let forward = dx < 0
-        let adjacentIndex = session.currentPageIndex + (forward ? 1 : -1)
-        let canTurnInChapter = session.pages.indices.contains(adjacentIndex)
+        let pageStep = isTwoColumnSpreadActive ? 2 : 1
+        let adjacentIndex = session.currentPageIndex + (forward ? pageStep : -pageStep)
+        let canTurnInChapter = session.pages.indices.contains(adjacentIndex) || (!forward && session.currentPageIndex > 0)
         switch pageMode {
-        case .curl3D:
+        case .curl3D where !isLowPowerMode && MetalPageCurlPipeline.isAvailable:
             let curls = canTurnInChapter && dx != 0
             if session.isDraggingCurl != curls { session.isDraggingCurl = curls }
             if session.curlForward != forward { session.curlForward = forward }
             session.curlDragFraction = curls ? min(0.98, abs(dx) / max(1, size.width)) : 0
             let offset = canTurnInChapter ? 0 : PRMotion.rubberBand(dx, dimension: size.width)
             if session.pageDragOffset != offset { session.pageDragOffset = offset }
-        case .cover, .slide:
+        case .cover, .slide, .curl3D:
+            if session.isDraggingCurl { session.isDraggingCurl = false }
             session.pageDragOffset = canTurnInChapter ? dx : PRMotion.rubberBand(dx, dimension: size.width)
         default:
             break
@@ -2971,7 +2919,10 @@ struct PureReadReaderView: View {
             : (dx > 34 || predictedEndDX > 72) && predictedEndDX >= -40
 
         let delta = forward ? 1 : -1
-        let adjacentIndex = session.currentPageIndex + delta
+        let pageStep = isTwoColumnSpreadActive ? 2 : 1
+        let adjacentIndex = forward
+            ? (session.currentPageIndex + pageStep)
+            : max(0, session.currentPageIndex - pageStep)
         if pageMode == .curl3D && session.isDraggingCurl {
             let curlDirection: CGFloat = session.curlForward ? -1 : 1
             settleCurlAnimation(
@@ -2983,14 +2934,16 @@ struct PureReadReaderView: View {
         }
 
         if (pageMode == .cover || pageMode == .slide),
-           shouldFlip, session.pages.indices.contains(adjacentIndex) {
+           shouldFlip,
+           adjacentIndex != session.currentPageIndex,
+           session.pages.indices.contains(adjacentIndex) {
             recordPageTurnActivity()
             if hasAudioOverlayForThisBook {
                 session.speechFollowsUserPage = false
             }
             session.lastTurnDelta = delta
             finishPageTurn(to: adjacentIndex, offset: forward ? -size.width : size.width,
-                           projectedDistance: abs(predictedEndDX - dx))
+                           velocity: velocity)
             return
         }
 
@@ -3070,6 +3023,7 @@ struct PureReadReaderView: View {
     private func clearSelection() {
         session.activeSelectedText = nil
         session.activeSelectedRect = nil
+        session.activeSelectionRange = nil
         session.clearSelectionToken = UUID()
     }
 
@@ -3168,6 +3122,7 @@ struct PureReadReaderView: View {
             }
             Button {
                 session.selectedParagraph = paragraph
+                session.highlightDraftRange = nil
                 session.highlightDraftNote = ""
                 session.highlightDraftColor = .amber
                 session.showHighlightSheet = true
@@ -3210,8 +3165,9 @@ struct PureReadReaderView: View {
                 onQuickHighlight: { color, style in
                     prefs.lastHighlightColorRaw = color.rawValue
                     prefs.lastHighlightStyleRaw = style.rawValue
+                    let selRange = session.activeSelectionRange
                     clearSelection()
-                    Task { await saveQuickHighlight(quote: picked, color: color, style: style) }
+                    Task { await saveQuickHighlight(quote: picked, selectionRange: selRange, color: color, style: style) }
                 },
                 onCopy: {
                     UIPasteboard.general.string = picked
@@ -3220,6 +3176,7 @@ struct PureReadReaderView: View {
                 },
                 onNote: {
                     session.selectedParagraph = picked
+                    session.highlightDraftRange = session.activeSelectionRange
                     session.highlightDraftNote = ""
                     session.highlightDraftColor = rememberedHighlightColor
                     session.highlightDraftStyle = rememberedHighlightStyle
@@ -3260,6 +3217,14 @@ struct PureReadReaderView: View {
                     clearSelection()
                     session.showReplaceRuleSheet = true
                 },
+                onTypoFix: {
+                    let clean = picked.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !clean.isEmpty else { return }
+                    session.typoFixOriginal = clean
+                    session.typoFixReplacement = clean
+                    session.typoFixCurrentBookOnly = true
+                    clearSelection()
+                },
                 onCancel: {
                     clearSelection()
                 },
@@ -3282,16 +3247,56 @@ struct PureReadReaderView: View {
         max(session.currentIndex, session.readIndices.max() ?? session.currentIndex)
     }
 
-    private func saveQuickHighlight(quote: String, color: HighlightColor, style: HighlightStyle) async {
+    private func resolveHighlightAnchor(
+        quote: String,
+        selectionRange: NSRange?
+    ) -> (startOffset: Int, length: Int, prefix: String, suffix: String) {
+        let layoutText = session.chapterLayoutText
+        let ns = layoutText as NSString
+        let trimmed = quote.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let range = selectionRange,
+           range.location != NSNotFound,
+           range.location >= 0,
+           range.length > 0,
+           NSMaxRange(range) <= ns.length {
+            var resolved = range
+            if !trimmed.isEmpty {
+                let sub = ns.range(of: trimmed, options: [], range: range)
+                if sub.location != NSNotFound, sub.length > 0 {
+                    resolved = sub
+                }
+            }
+            let anchors = ReadingHighlight.contextAnchors(in: layoutText, range: resolved)
+            return (resolved.location, resolved.length, anchors.prefix, anchors.suffix)
+        }
+        if !trimmed.isEmpty, ns.length > 0 {
+            let found = ns.range(of: trimmed, options: [])
+            if found.location != NSNotFound, found.length > 0 {
+                let anchors = ReadingHighlight.contextAnchors(in: layoutText, range: found)
+                return (found.location, found.length, anchors.prefix, anchors.suffix)
+            }
+        }
+        return (0, (trimmed as NSString).length, "", "")
+    }
+
+    private func saveQuickHighlight(
+        quote: String,
+        selectionRange: NSRange? = nil,
+        color: HighlightColor,
+        style: HighlightStyle
+    ) async {
+        let anchor = resolveHighlightAnchor(quote: quote, selectionRange: selectionRange)
         let hl = ReadingHighlight(
             bookUrl: activeBook.bookUrl,
             bookName: activeBook.name,
             bookAuthor: activeBook.author,
             chapterIndex: session.currentIndex,
-            chapterTitle: currentChapter?.title ?? "第 \(session.currentIndex + 1) 章",
-            startOffset: 0,
-            length: quote.count,
+            chapterTitle: displayedCurrentChapterTitle ?? "第 \(session.currentIndex + 1) 章",
+            startOffset: anchor.startOffset,
+            length: anchor.length,
             quote: quote,
+            prefix: anchor.prefix,
+            suffix: anchor.suffix,
             note: "",
             tags: [],
             color: color,
@@ -3300,6 +3305,71 @@ struct PureReadReaderView: View {
         try? await container.highlightStore.upsert(hl)
         await reloadTOCHighlights()
         Toast.show("已添加\(color.displayName)\(style.shortName)")
+    }
+
+    private static let pullBookmarkThreshold: CGFloat = 68
+
+    private func handlePullDownBookmarkChanged(dy: CGFloat) {
+        let clamped = max(0, min(140, dy))
+        session.pullBookmarkOffset = clamped
+        let isReady = clamped >= Self.pullBookmarkThreshold
+        if isReady && !session.pullBookmarkReadyHapticFired {
+            session.pullBookmarkReadyHapticFired = true
+            PRHaptics.selection()
+        } else if !isReady && session.pullBookmarkReadyHapticFired {
+            session.pullBookmarkReadyHapticFired = false
+        }
+    }
+
+    private func handlePullDownBookmarkEnded(dy: CGFloat) {
+        let shouldTrigger = dy >= Self.pullBookmarkThreshold
+        session.pullBookmarkReadyHapticFired = false
+        withAnimation(PRMotion.adaptive(PRMotion.snappy, reduceMotion: reduceMotion)) {
+            session.pullBookmarkOffset = 0
+        }
+        if shouldTrigger {
+            PureReadIdleTimerCoordinator.shared.refreshLeaseTimeout("reader")
+            Task { await toggleCurrentChapterBookmark() }
+        }
+    }
+
+    private func pullDownBookmarkOverlay(offset: CGFloat) -> some View {
+        let progress = min(1, offset / Self.pullBookmarkThreshold)
+        let ready = offset >= Self.pullBookmarkThreshold
+        let bookmarked = isCurrentChapterBookmarked
+        let label: String
+        if ready {
+            label = bookmarked ? "松手移除书签" : "松手添加书签"
+        } else {
+            label = bookmarked ? "下拉移除书签" : "下拉添加书签"
+        }
+        let iconName = bookmarked
+            ? (ready ? "bookmark.slash.fill" : "bookmark.fill")
+            : (ready ? "bookmark.fill" : "bookmark")
+        return VStack {
+            HStack(spacing: 6) {
+                Image(systemName: iconName)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(ready ? ReadingTheme.coral : theme.textColor.opacity(0.72))
+                Text(label)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(ready ? theme.textColor : theme.textColor.opacity(0.75))
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(.ultraThinMaterial, in: Capsule())
+            .overlay {
+                Capsule().strokeBorder(
+                    ready ? ReadingTheme.coral.opacity(0.45) : theme.textColor.opacity(0.14),
+                    lineWidth: 0.75
+                )
+            }
+            .opacity(Double(min(1, progress * 1.25)))
+            .scaleEffect(0.92 + 0.08 * progress)
+            .padding(.top, max(12, min(42, offset * 0.3)))
+            Spacer()
+        }
+        .allowsHitTesting(false)
     }
 
     private func toggleCurrentChapterBookmark() async {
@@ -3311,19 +3381,20 @@ struct PureReadReaderView: View {
             Toast.show("已移除本章书签", minimumBarHeight: session.showChrome ? 176 : 0)
         } else {
             let excerpt: String
-            if pageMode.isPaginated, session.pages.indices.contains(session.currentPageIndex) {
-                excerpt = String(session.pages[session.currentPageIndex].text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(90))
+            if session.pages.indices.contains(session.currentPageIndex) {
+                excerpt = String(PureReadListeningParagraph.strippingMarkers(session.pages[session.currentPageIndex].text).trimmingCharacters(in: .whitespacesAndNewlines).prefix(90))
             } else {
                 excerpt = String(session.chapterBody.trimmingCharacters(in: .whitespacesAndNewlines).prefix(90))
             }
+            let title = displayedCurrentChapterTitle ?? "第 \(session.currentIndex + 1) 章"
             let bm = PureReadBookmark(
                 bookUrl: activeBook.bookUrl,
                 bookName: activeBook.name,
                 bookAuthor: activeBook.author,
                 chapterIndex: session.currentIndex,
                 chapterPosition: session.currentPageIndex,
-                chapterTitle: currentChapter?.title ?? "第 \(session.currentIndex + 1) 章",
-                excerpt: excerpt.isEmpty ? (currentChapter?.title ?? "书签") : excerpt,
+                chapterTitle: title,
+                excerpt: excerpt.isEmpty ? title : excerpt,
                 note: ""
             )
             try? await container.libraryStore.upsertBookmark(bm)
@@ -3380,7 +3451,17 @@ struct PureReadReaderView: View {
                 },
                 onRecap: {
                     resolveSleepRecovery()
-                    companion = .init(opening: .recap, anchor: record.lastInteractionAnchor)
+                    let anchor = record.lastInteractionAnchor
+                    let chapterText = listeningChapterText(
+                        for: anchor,
+                        matchingChapter: record.stopAnchor?.chapterIndex
+                    )
+                    companion = .init(
+                        opening: .recap,
+                        anchor: anchor,
+                        usesExplicitAnchorChapterText: true,
+                        explicitAnchorChapterText: chapterText
+                    )
                 },
                 onDismiss: resolveSleepRecovery
             )
@@ -3519,7 +3600,7 @@ struct PureReadReaderView: View {
                 Text(activeBook.name)
                     .font(.system(.headline, design: .serif).weight(.semibold))
                     .lineLimit(1)
-                if let title = currentChapter?.title, !title.isEmpty {
+                if let title = displayedCurrentChapterTitle, !title.isEmpty {
                     Text(title)
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -3549,11 +3630,17 @@ struct PureReadReaderView: View {
 
     private func chromeMoreMenu(isDarkReading: Bool) -> AnyView {
         AnyView(Menu {
+            Button {
+                session.showChrome = false
+                session.showBookCoverPage = true
+            } label: {
+                Label("书籍封面页", systemImage: "book.closed")
+            }
             Button { session.showSearchSheet = true } label: {
                 Label("搜索正文", systemImage: "magnifyingglass")
             }
             Button {
-                companion = .init()
+                openCompanion()
             } label: {
                 Label("AI 伴读", systemImage: "sparkles")
             }
@@ -3626,7 +3713,9 @@ struct PureReadReaderView: View {
     private var chromeScrubPreviewCard: AnyView {
         let totalCh = max(1, session.chapters.count)
         let previewIdx = session.scrubbingChapterIndex ?? session.currentIndex
-        let previewTitle = session.chapters.indices.contains(previewIdx) ? session.chapters[previewIdx].title : (currentChapter?.title ?? "")
+        let previewTitle = session.chapters.indices.contains(previewIdx)
+            ? applyTitleReplaceRules(session.chapters[previewIdx].title)
+            : (displayedCurrentChapterTitle ?? "")
         return AnyView(VStack(spacing: 3) {
             if session.scrubCurrentChapterMode && pageMode.isPaginated && !session.pages.isEmpty {
                 let pagePct = Int((Double(session.currentPageIndex + 1) / Double(max(1, session.pages.count)) * 100).rounded())
@@ -3699,7 +3788,7 @@ struct PureReadReaderView: View {
                 } action: { session.showQuickAmbientSheet = true }
             }
             let secondRow = HStack(spacing: 0) {
-                PureReadSpeechLevelButton(audio: audio, isPresented: $session.showQuickSpeechLevels, presentsSheet: false)
+                PureReadSpeechModeButton(audio: audio, book: activeBook, isPresented: $session.showQuickSpeechLevels, presentsSheet: false)
 
                 PureReadSpeechTool(label: "沉浸听书") {
                     Image(systemName: "waveform.circle")
@@ -3830,8 +3919,9 @@ struct PureReadReaderView: View {
 
     private var chromeBottomActionGrid: AnyView {
         let audio = container.audioController
-        let digestActive = audio.speechLevel != .original
-        let digestTitle = digestActive ? audio.speechLevel.title : "精读"
+        let speechMode = bookSpeechSettings.mode
+        let digestActive = speechMode != .full
+        let digestTitle = digestActive ? speechMode.title : "精读"
         let digestLoading = isViewingSpokenChapter ? audio.isLoadingSpeechMarks : session.isLoadingReadingSpeechMarks
         return AnyView(
             HStack(spacing: 0) {
@@ -3861,10 +3951,10 @@ struct PureReadReaderView: View {
                     session.showQuickSpeechLevels = true
                 }
                 .accessibilityLabel("AI 精读")
-                .accessibilityValue(audio.speechLevel.title)
+                .accessibilityValue(speechMode.title)
                 .accessibilityIdentifier("reader.digestButton")
                 toolbarButton(title: "AI 伴读", icon: "sparkles", showsProgress: companionToolbarStatus != nil) {
-                    companion = .init()
+                    openCompanion()
                 }
                 .accessibilityValue(companionToolbarStatus ?? "")
                 .accessibilityIdentifier("reader.aiButton")
@@ -4118,7 +4208,7 @@ struct PureReadReaderView: View {
                                     .foregroundStyle(ReadingTheme.secondaryInk)
                             }
                             VStack(alignment: .leading, spacing: 3) {
-                                Text(chapter.title)
+                                Text(applyTitleReplaceRules(chapter.title))
                                     .font(chapter.isVolume ? .caption.weight(.bold) : (isCurrent ? .subheadline.weight(.semibold) : .subheadline))
                                     .foregroundStyle(chapter.isVolume ? ReadingTheme.secondaryInk : (isCurrent ? ReadingTheme.accent : (isRead ? ReadingTheme.secondaryInk : ReadingTheme.ink)))
                                     .lineLimit(1)
@@ -4194,12 +4284,11 @@ struct PureReadReaderView: View {
                                 recordReturnPointIfNeeded(targetChapterIndex: item.chapterIndex)
                                 session.showTOCDrawer = false
                                 Task {
-                                    await loadChapter(at: item.chapterIndex)
-                                    if pageMode.isPaginated, session.pages.indices.contains(item.chapterPosition) {
-                                        var tx = Transaction()
-                                        tx.disablesAnimations = true
-                                        withTransaction(tx) { session.currentPageIndex = item.chapterPosition }
+                                    if item.chapterIndex != session.currentIndex || session.pages.isEmpty {
+                                        await loadChapter(at: item.chapterIndex)
                                     }
+                                    guard session.currentIndex == item.chapterIndex else { return }
+                                    jumpToInChapterPosition(pageIndex: item.chapterPosition)
                                 }
                             } label: {
                                 VStack(alignment: .leading, spacing: 4) {
@@ -4258,13 +4347,23 @@ struct PureReadReaderView: View {
                                 recordReturnPointIfNeeded(targetChapterIndex: item.chapterIndex)
                                 session.showTOCDrawer = false
                                 Task {
-                                    await loadChapter(at: item.chapterIndex)
-                                    if pageMode.isPaginated {
+                                    if item.chapterIndex != session.currentIndex || session.pages.isEmpty {
+                                        await loadChapter(at: item.chapterIndex)
+                                    }
+                                    guard session.currentIndex == item.chapterIndex else { return }
+                                    if let resolved = PureReadPaginator.resolveHighlightRange(
+                                        quote: item.quote,
+                                        startOffset: item.startOffset,
+                                        length: item.length,
+                                        prefix: item.prefix,
+                                        suffix: item.suffix,
+                                        in: session.chapterLayoutText
+                                    ) {
+                                        jumpToInChapterPosition(pageIndex: 0, utf16Offset: resolved.location)
+                                    } else {
                                         let probe = String(item.quote.trimmingCharacters(in: .whitespacesAndNewlines).prefix(16))
                                         if !probe.isEmpty, let pageIdx = session.pages.firstIndex(where: { $0.text.contains(probe) }) {
-                                            var tx = Transaction()
-                                            tx.disablesAnimations = true
-                                            withTransaction(tx) { session.currentPageIndex = pageIdx }
+                                            jumpToInChapterPosition(pageIndex: pageIdx)
                                         }
                                     }
                                 }
@@ -4376,10 +4475,12 @@ struct PureReadReaderView: View {
             session.returnPoint = nil
             return
         }
+        let anchor = captureCurrentLayoutPositionAnchor()
         session.returnPoint = (
             chapterIndex: session.currentIndex,
-            title: currentChapter?.title ?? "第 \(session.currentIndex + 1) 章",
-            pageIndex: session.currentPageIndex
+            title: displayedCurrentChapterTitle ?? "第 \(session.currentIndex + 1) 章",
+            pageIndex: session.currentPageIndex,
+            utf16Offset: anchor?.utf16Offset
         )
     }
 
@@ -4396,7 +4497,7 @@ struct PureReadReaderView: View {
         for ch in session.chapters {
             if ch.isVolume {
                 activeVolumeCollapsed = session.collapsedVolumeIndices.contains(ch.index)
-                if q.isEmpty || ch.title.localizedCaseInsensitiveContains(q) {
+                if q.isEmpty || ch.title.localizedCaseInsensitiveContains(q) || applyTitleReplaceRules(ch.title).localizedCaseInsensitiveContains(q) {
                     visible.append(ch)
                 }
                 continue
@@ -4407,7 +4508,10 @@ struct PureReadReaderView: View {
 
         var list = session.tocReversed ? Array(visible.reversed()) : visible
         if !q.isEmpty {
-            list = list.filter { $0.title.localizedCaseInsensitiveContains(q) }
+            list = list.filter {
+                $0.title.localizedCaseInsensitiveContains(q)
+                    || applyTitleReplaceRules($0.title).localizedCaseInsensitiveContains(q)
+            }
         }
         switch session.tocReadFilter {
         case .all: break
@@ -4503,7 +4607,7 @@ struct PureReadReaderView: View {
                         }
                         .shadow(color: .black.opacity(isPreviewing ? 0.0 : 0.18), radius: 20, y: -4)
                         .opacity(isPreviewing ? 0.16 : 1.0)
-                        .offset(y: max(0, session.settingsSheetDragOffset))
+                        .modifier(PureReadSettingsSheetDragOffsetModifier(motion: session.motion))
                     }
                     .animation(PRMotion.snappy, value: isPreviewing)
 
@@ -4668,6 +4772,7 @@ struct PureReadReaderView: View {
                     .buttonStyle(.plain)
 
                     Menu {
+                        let _ = session.customFontsRevision
                         ForEach(PureReadReaderFont.allCases) { f in
                             Button {
                                 prefs.readerFontName = f.rawValue
@@ -4679,10 +4784,33 @@ struct PureReadReaderView: View {
                                 }
                             }
                         }
+                        let customFonts = PureReadFontManager.shared.customFonts
+                        if !customFonts.isEmpty {
+                            Divider()
+                            ForEach(customFonts) { cf in
+                                Button {
+                                    prefs.readerFontName = cf.postScriptName
+                                } label: {
+                                    if prefs.readerFontName == cf.postScriptName {
+                                        Label(cf.displayName, systemImage: "checkmark")
+                                    } else {
+                                        Text(cf.displayName)
+                                    }
+                                }
+                            }
+                        }
+                        Divider()
+                        Button {
+                            session.showCustomFontImporter = true
+                        } label: {
+                            Label("导入字体 (.ttf / .otf)…", systemImage: "plus.circle")
+                        }
                     } label: {
-                        Text(PureReadReaderFont.resolve(prefs.readerFontName).displayName)
+                        let _ = session.customFontsRevision
+                        Text(PureReadReaderFont.displayName(for: prefs.readerFontName))
                             .font(.caption.weight(.medium))
                             .foregroundStyle(ReadingTheme.ink)
+                            .lineLimit(1)
                             .padding(.horizontal, 11)
                             .padding(.vertical, 8)
                             .background(ReadingTheme.canvas, in: Capsule())
@@ -4969,12 +5097,60 @@ struct PureReadReaderView: View {
                     HStack(spacing: 10) {
                         Text("字体").font(.subheadline).frame(width: 56, alignment: .leading)
                         Spacer()
-                        Picker("字体", selection: $prefs.readerFontName) {
+                        let _ = session.customFontsRevision
+                        Menu {
                             ForEach(PureReadReaderFont.allCases) { f in
-                                Text(f.displayName).tag(f.rawValue)
+                                Button {
+                                    prefs.readerFontName = f.rawValue
+                                } label: {
+                                    if prefs.readerFontName == f.rawValue {
+                                        Label(f.displayName, systemImage: "checkmark")
+                                    } else {
+                                        Text(f.displayName)
+                                    }
+                                }
                             }
+                            let customFonts = PureReadFontManager.shared.customFonts
+                            if !customFonts.isEmpty {
+                                Divider()
+                                ForEach(customFonts) { cf in
+                                    Button {
+                                        prefs.readerFontName = cf.postScriptName
+                                    } label: {
+                                        if prefs.readerFontName == cf.postScriptName {
+                                            Label(cf.displayName, systemImage: "checkmark")
+                                        } else {
+                                            Text(cf.displayName)
+                                        }
+                                    }
+                                }
+                            }
+                            Divider()
+                            Button {
+                                session.showCustomFontImporter = true
+                            } label: {
+                                Label("导入本地字体 (.ttf / .otf)…", systemImage: "folder.badge.plus")
+                            }
+                            if PureReadReaderFont(rawValue: prefs.readerFontName) == nil,
+                               !prefs.readerFontName.isEmpty {
+                                Button(role: .destructive) {
+                                    let removing = prefs.readerFontName
+                                    prefs.readerFontName = ""
+                                    PureReadFontManager.shared.deleteCustomFont(postScriptName: removing)
+                                    Toast.show("已移除自定义字体")
+                                } label: {
+                                    Label("删除当前自定义字体", systemImage: "trash")
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(PureReadReaderFont.displayName(for: prefs.readerFontName))
+                                    .font(.subheadline)
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.caption2)
+                            }
+                            .foregroundStyle(ReadingTheme.accent)
                         }
-                        .pickerStyle(.menu)
                     }
                     Divider()
                     HStack {
@@ -5029,6 +5205,42 @@ struct PureReadReaderView: View {
                                 session.chapterParaCommentSummary = nil
                             }
                         }
+                    if !activeBook.isLocal,
+                       let chSummary = session.chapterParaCommentSummary,
+                       (chSummary.totalComments > 0 || !chSummary.items.isEmpty),
+                       let chapter = currentChapter,
+                       let src = container.sources.first(where: { $0.bookSourceUrl == activeBook.origin }),
+                       PureReadBookSourceService.supportsParagraphComments(source: src) {
+                        Button {
+                            session.showSettingsSheet = false
+                            session.activeParaCommentRequest = PureReadParagraphCommentSheetRequest(
+                                badge: PureReadParagraphCommentBadge(
+                                    paragraphIndex: 0,
+                                    paragraphKey: "__chapter__",
+                                    count: chSummary.totalComments
+                                ),
+                                paragraphText: chapter.title,
+                                chapter: chapter,
+                                book: activeBook,
+                                source: src
+                            )
+                        } label: {
+                            HStack {
+                                Label("查看本章热评", systemImage: "bubble.left.and.bubble.right")
+                                    .font(.subheadline)
+                                Spacer()
+                                Text("\(chSummary.totalComments) 条")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(ReadingTheme.secondaryInk)
+                            }
+                        }
+                    }
+                    if session.viewportSize.width >= 680 || horizontalSizeClass == .regular {
+                        Divider()
+                        Toggle("宽屏双栏对开（iPad 横屏推荐）", isOn: $prefs.iPadTwoColumnSpread)
+                            .font(.subheadline)
+                            .tint(ReadingTheme.toggleTint)
+                    }
                     Divider()
                     HStack {
                         Text("简繁转换").font(.subheadline)
@@ -5272,9 +5484,19 @@ struct PureReadReaderView: View {
                             .foregroundStyle(ReadingTheme.secondaryInk)
                     }
                     Divider()
-                    Toggle("阅读时保持屏幕常亮", isOn: $prefs.keepScreenOn)
-                        .font(.subheadline)
-                        .tint(ReadingTheme.toggleTint)
+                    HStack {
+                        Text("阅读熄屏时间")
+                            .font(.subheadline)
+                            .foregroundStyle(ReadingTheme.ink)
+                        Spacer()
+                        Picker("阅读熄屏时间", selection: $prefs.screenLockDurationRaw) {
+                            ForEach(PureReadScreenLockDuration.allCases) { option in
+                                Text(option.displayName).tag(option.rawValue)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .tint(ReadingTheme.secondaryInk)
+                    }
                 }
                 .padding(14)
                 .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -5320,6 +5542,23 @@ struct PureReadReaderView: View {
                     }
                 }
                 .buttonStyle(.plain)
+                Divider()
+                Toggle("首页前滑出封面页", isOn: $prefs.showBookCoverPageEnabled)
+                    .font(.subheadline)
+                    .tint(ReadingTheme.toggleTint)
+                Divider()
+                Toggle("下拉页面快捷书签", isOn: $prefs.pullDownBookmarkEnabled)
+                    .font(.subheadline)
+                    .tint(ReadingTheme.toggleTint)
+                Divider()
+                VStack(alignment: .leading, spacing: 3) {
+                    Toggle("听书时双击段落朗读", isOn: $prefs.doubleTapParagraphToSpeak)
+                        .font(.subheadline)
+                        .tint(ReadingTheme.toggleTint)
+                    Text("仅在听书状态下生效：双击正文任意段落，立即从该段继续朗读。")
+                        .font(.caption2)
+                        .foregroundStyle(ReadingTheme.secondaryInk)
+                }
                 Divider()
                 Toggle("顶部返回章首按钮", isOn: $prefs.returnToChapterStart)
                     .font(.subheadline)
@@ -5474,25 +5713,104 @@ struct PureReadReaderView: View {
     private var searchSheet: AnyView {
         AnyView(
             ReadingNavigationStack {
-                VStack {
-                    HStack {
-                        TextField("搜索本书内容…", text: $session.ftsQuery)
-                            .textFieldStyle(.roundedBorder)
-                        Button("搜索") {
-                            Task { await runFTSSearch() }
+                VStack(spacing: 0) {
+                    VStack(spacing: 8) {
+                        HStack {
+                            TextField("搜索本书内容…", text: $session.ftsQuery)
+                                .textFieldStyle(.roundedBorder)
+                                .submitLabel(.search)
+                                .onSubmit {
+                                    Task { await runFTSSearch() }
+                                }
+                            Button("搜索") {
+                                Task { await runFTSSearch() }
+                            }
+                            .readingProminentButtonStyle()
+                            .disabled(session.ftsQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || session.ftsIsSearching)
                         }
-                        .readingProminentButtonStyle()
-                    }
-                    .padding()
 
-                    List(session.ftsHits) { hit in
-                        Button {
-                            recordReturnPointIfNeeded(targetChapterIndex: hit.index)
-                            session.showSearchSheet = false
-                            Task { await loadChapter(at: hit.index) }
-                        } label: {
-                            Text(hit.title)
+                        Toggle("仅搜已读章节（防剧透）", isOn: $session.ftsReadOnlyScope)
+                            .font(.caption)
+                            .tint(ReadingTheme.toggleTint)
+                            .onChange(of: session.ftsReadOnlyScope) { _ in
+                                if session.ftsHasSearched,
+                                   !session.ftsQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    Task { await runFTSSearch() }
+                                }
+                            }
+                    }
+                    .padding(.horizontal)
+                    .padding(.top, 12)
+                    .padding(.bottom, 8)
+
+                    Divider()
+
+                    if session.ftsIsSearching {
+                        VStack(spacing: 10) {
+                            Spacer()
+                            ProgressView("正在检索…")
+                                .font(.caption)
+                            Spacer()
                         }
+                    } else if session.ftsHasSearched && session.ftsHits.isEmpty {
+                        VStack(spacing: 10) {
+                            Spacer()
+                            Image(systemName: "magnifyingglass")
+                                .font(.title2)
+                                .foregroundStyle(ReadingTheme.tertiaryInk)
+                            Text("未找到包含「\(session.ftsLastQuery)」的章节")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(ReadingTheme.secondaryInk)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 24)
+                            Text(session.ftsReadOnlyScope
+                                 ? "可尝试关闭「仅搜已读章节」扩大范围，或更换关键词"
+                                 : "仅支持检索已加载或已下载到本地的章节，可更换关键词重试")
+                                .font(.caption)
+                                .foregroundStyle(ReadingTheme.tertiaryInk)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 28)
+                            Spacer()
+                        }
+                    } else {
+                        List(session.ftsHits) { hit in
+                            Button {
+                                let keyword = session.ftsLastQuery.isEmpty
+                                    ? session.ftsQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    : session.ftsLastQuery
+                                recordReturnPointIfNeeded(targetChapterIndex: hit.index)
+                                session.showSearchSheet = false
+                                Task {
+                                    if hit.index != session.currentIndex || session.pages.isEmpty {
+                                        await loadChapter(at: hit.index)
+                                    }
+                                    guard session.currentIndex == hit.index else { return }
+                                    if let range = findKeywordRange(in: session.chapterLayoutText, query: keyword) {
+                                        jumpToInChapterPosition(pageIndex: 0, utf16Offset: range.location)
+                                        let matched = (session.chapterLayoutText as NSString).substring(with: range)
+                                        triggerPulseHighlight(quote: matched, range: range, chapterIndex: hit.index)
+                                    }
+                                }
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Text(applyTitleReplaceRules(hit.title))
+                                        .font(.subheadline)
+                                        .foregroundStyle(ReadingTheme.ink)
+                                        .lineLimit(1)
+                                    Spacer(minLength: 6)
+                                    Text("第 \(hit.index + 1) 章")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(ReadingTheme.tertiaryInk)
+                                }
+                            }
+                        }
+                        .listStyle(.plain)
+                    }
+                }
+                .onChange(of: session.ftsQuery) { q in
+                    if q.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        session.ftsHasSearched = false
+                        session.ftsHits = []
                     }
                 }
                 .navigationTitle("书内全文搜索")
@@ -5505,6 +5823,92 @@ struct PureReadReaderView: View {
             }
             .readingScrollableHalfSheet(fraction: 0.64)
         )
+    }
+
+    private var typoFixSheet: AnyView {
+        let wrong = session.typoFixOriginal ?? ""
+        let trimmedRight = session.typoFixReplacement.trimmingCharacters(in: .whitespacesAndNewlines)
+        return AnyView(
+            ReadingNavigationStack {
+                Form {
+                    Section("原文错字") {
+                        Text(wrong)
+                            .font(.body)
+                            .foregroundStyle(ReadingTheme.secondaryInk)
+                            .textSelection(.enabled)
+                    }
+
+                    Section {
+                        TextField("输入修正后的正确文字", text: $session.typoFixReplacement)
+                            .autocorrectionDisabled()
+                        Toggle("仅对《\(activeBook.name)》生效", isOn: $session.typoFixCurrentBookOnly)
+                            .tint(ReadingTheme.toggleTint)
+                    } header: {
+                        Text("替换为").textCase(nil)
+                    } footer: {
+                        Text("保存后将创建单书精确替换规则并立即生效，支持 7 秒内一键撤销。")
+                    }
+                }
+                .prFormBackground()
+                .navigationTitle("划词纠错")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("取消") { session.typoFixOriginal = nil }
+                    }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("应用纠错") {
+                            let original = wrong
+                            let replacement = session.typoFixReplacement
+                            let bookOnly = session.typoFixCurrentBookOnly
+                            session.typoFixOriginal = nil
+                            Task {
+                                await applyQuickTypoFix(original: original, replacement: replacement, currentBookOnly: bookOnly)
+                            }
+                        }
+                        .disabled(wrong.isEmpty || trimmedRight == wrong.trimmingCharacters(in: .whitespacesAndNewlines))
+                    }
+                }
+            }
+            .readingScrollableHalfSheet(fraction: 0.44)
+        )
+    }
+
+    private func applyQuickTypoFix(original: String, replacement: String, currentBookOnly: Bool) async {
+        let cleanOrig = original.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanOrig.isEmpty else { return }
+        let rule = PureReadReplaceRule(
+            name: "纠错：\(cleanOrig.prefix(8))→\(replacement.prefix(8))",
+            pattern: cleanOrig,
+            replacement: replacement,
+            isRegex: false,
+            scope: currentBookOnly ? activeBook.name : nil
+        )
+        let preservedPage = session.currentPageIndex
+        await container.saveReplaceRule(rule)
+        if !prefs.enableReplaceRules {
+            prefs.enableReplaceRules = true
+        }
+        session.prefetchedBodies.removeAll()
+        session.prefetchedLayouts.removeAll()
+        session.prefetchedLayoutSpecs.removeAll()
+        session.pendingInitialPageIndex = preservedPage
+        await loadChapter(at: session.currentIndex, countReadingWords: false)
+
+        withAnimation(PRMotion.fade) {
+            session.lastAppliedReplaceRule = rule
+        }
+        session.undoReplaceDismissTask?.cancel()
+        session.undoReplaceDismissTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 7_000_000_000)
+            guard !Task.isCancelled else { return }
+            if session.lastAppliedReplaceRule?.id == rule.id {
+                withAnimation(PRMotion.standard) {
+                    session.lastAppliedReplaceRule = nil
+                }
+            }
+        }
+        Toast.show("已纠错「\(cleanOrig.prefix(8))」→「\(replacement.prefix(8))」")
     }
 
     private var replaceRuleSheet: AnyView {
@@ -5738,11 +6142,20 @@ struct PureReadReaderView: View {
                                 ?? []
                             let bookSnapshot = activeBook
                             Task {
-                                try? await container.chapterCacheStore.saveTemporaryCache(
-                                    bookUrl: bookSnapshot.bookUrl,
-                                    chapterIndex: currentIdx,
-                                    content: cleaned
-                                )
+                                let cache = container.chapterCacheStore
+                                if await cache.isDownloaded(bookUrl: bookSnapshot.bookUrl, chapterIndex: currentIdx) {
+                                    try? await cache.savePermanentDownload(
+                                        bookUrl: bookSnapshot.bookUrl,
+                                        chapterIndex: currentIdx,
+                                        content: cleaned
+                                    )
+                                } else {
+                                    try? await cache.saveTemporaryCache(
+                                        bookUrl: bookSnapshot.bookUrl,
+                                        chapterIndex: currentIdx,
+                                        content: cleaned
+                                    )
+                                }
                                 let displayBody = cleaned.isEmpty ? "（本章暂无正文内容）" : cleaned
                                 session.prefetchedBodies[currentIdx] = displayBody
                                 session.prefetchedLayouts.removeValue(forKey: currentIdx)
@@ -5832,15 +6245,19 @@ struct PureReadReaderView: View {
                             guard let quote = session.selectedParagraph, !quote.isEmpty else { return }
                             prefs.lastHighlightColorRaw = session.highlightDraftColor.rawValue
                             prefs.lastHighlightStyleRaw = session.highlightDraftStyle.rawValue
+                            let anchor = resolveHighlightAnchor(quote: quote, selectionRange: session.highlightDraftRange)
+                            session.highlightDraftRange = nil
                             let hl = ReadingHighlight(
                                 bookUrl: activeBook.bookUrl,
                                 bookName: activeBook.name,
                                 bookAuthor: activeBook.author,
                                 chapterIndex: session.currentIndex,
-                                chapterTitle: currentChapter?.title ?? "第 \(session.currentIndex + 1) 章",
-                                startOffset: 0,
-                                length: quote.count,
+                                chapterTitle: displayedCurrentChapterTitle ?? "第 \(session.currentIndex + 1) 章",
+                                startOffset: anchor.startOffset,
+                                length: anchor.length,
                                 quote: quote,
+                                prefix: anchor.prefix,
+                                suffix: anchor.suffix,
                                 note: session.highlightDraftNote,
                                 tags: [],
                                 color: session.highlightDraftColor,
@@ -5936,6 +6353,7 @@ struct PureReadReaderView: View {
 
     private func handleTap(location: CGPoint, in size: CGSize) {
         noteSpeechBrowseActivity()
+        flushPendingPageDragCommitIfNeeded()
         if session.showChrome {
             session.showChrome = false
             return
@@ -5983,11 +6401,16 @@ struct PureReadReaderView: View {
     private func recordPageTurnActivity() {
         let now = Date()
         session.recentTurnTimestamps = session.recentTurnTimestamps.filter { now.timeIntervalSince($0) <= 12 } + [now]
+        PureReadIdleTimerCoordinator.shared.refreshLeaseTimeout("reader")
     }
 
     private func turnPage(delta: Int) {
-        guard !session.pageSettleAnimator.isRunning else { return }
-        flushPendingPageDragCommitIfNeeded()
+        guard !session.isDraggingCurl else { return }
+        if session.pendingPageTurnTarget != nil {
+            flushPendingPageDragCommitIfNeeded()
+        } else if session.pageSettleAnimator.isRunning {
+            return
+        }
         recordPageTurnActivity()
         session.lastTurnDelta = delta >= 0 ? 1 : -1
         guard pageMode.isPaginated else {
@@ -5995,8 +6418,14 @@ struct PureReadReaderView: View {
             else if delta < 0 { Task { await goChapter(session.currentIndex - 1) } }
             return
         }
-        let target = session.currentPageIndex + delta
-        if session.pages.indices.contains(target) {
+        let step = isTwoColumnSpreadActive ? (delta * 2) : delta
+        let target: Int
+        if step < 0 && session.currentPageIndex > 0 && session.currentPageIndex + step < 0 {
+            target = 0
+        } else {
+            target = session.currentPageIndex + step
+        }
+        if target != session.currentPageIndex && session.pages.indices.contains(target) {
             if hasAudioOverlayForThisBook { session.speechFollowsUserPage = false }
             if theme == .eink || pageMode == .none || pageMode == .curl3D || session.viewportSize.width <= 40 {
                 var tx = Transaction()
@@ -6006,32 +6435,55 @@ struct PureReadReaderView: View {
                     session.pageDragOffset = 0
                 }
             } else {
-                guard !session.isAnimatingTapTurn else { return }
-                session.isAnimatingTapTurn = true
                 let width = session.viewportSize.width
                 let forward = delta > 0
-                session.pageDragOffset = forward ? -1.0 : 1.0
                 finishPageTurn(to: target, offset: forward ? -width : width)
             }
         } else if delta > 0, session.currentIndex + 1 < session.chapters.count {
             Task { await goChapter(session.currentIndex + 1) }
+        } else if delta > 0 {
+            PRHaptics.selection()
+            session.showBookEndPage = true
         } else if delta < 0, session.currentIndex > 0 {
             Task { await goChapter(session.currentIndex - 1, landOnLastPage: true) }
+        } else if delta < 0, prefs.showBookCoverPageEnabled {
+            PRHaptics.selection()
+            session.showBookCoverPage = true
         }
     }
 
-    private func finishPageTurn(to target: Int, offset: CGFloat, projectedDistance: CGFloat = 0) {
-        let remaining = abs(offset - session.pageDragOffset) / max(1, abs(offset))
-        let momentum = min(1, projectedDistance / max(1, abs(offset)))
-        let duration = min(0.24, max(0.10, 0.15 + 0.09 * remaining - 0.08 * momentum))
-        withAnimation(PRMotion.pageSlide(duration: duration)) {
-            session.pageDragOffset = offset
+    private func finishPageTurn(to target: Int, offset: CGFloat, velocity: CGFloat = 0) {
+        let from = session.pageDragOffset
+        let distance = abs(offset - from)
+        guard distance > 0.5 else {
+            session.pendingPageTurnTarget = target
+            flushPendingPageDragCommitIfNeeded()
+            return
         }
-        let commit = DispatchWorkItem {
+        // 在启动帧动画前预热邻页位图缓存，避免首帧同步排版/绘制造成开头停顿。
+        _ = renderPreviewPageImage(index: target, size: session.viewportSize)
+        let width = max(1, abs(offset))
+        let remainingRatio = min(1, distance / width)
+        let duration: CFTimeInterval = (abs(from) <= 0.5 && velocity == 0)
+            ? PRMotion.standardDuration
+            : max(0.18, PRMotion.standardDuration * (0.45 + 0.55 * remainingRatio))
+        // 避免松手瞬间微小反向速度把页面往回拉。
+        let directedVelocity: CGFloat = offset < from ? min(0, velocity) : max(0, velocity)
+        session.pendingPageTurnTarget = target
+        session.pageSettleAnimator.run(
+            from: from,
+            to: offset,
+            velocity: directedVelocity,
+            duration: duration
+        ) { [weak session] value in
+            var tx = Transaction()
+            tx.disablesAnimations = true
+            withTransaction(tx) {
+                session?.pageDragOffset = value
+            }
+        } completion: {
             flushPendingPageDragCommitIfNeeded()
         }
-        session.pendingPageDragCommit = (target, commit)
-        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: commit)
     }
 
     private func jumpToChapterStart() {
@@ -6048,29 +6500,111 @@ struct PureReadReaderView: View {
         }
     }
 
+    private struct LayoutPositionAnchor {
+        let utf16Offset: Int
+        let oldTextLength: Int
+        let scrollRatio: CGFloat?
+    }
+
+    private func captureCurrentLayoutPositionAnchor() -> LayoutPositionAnchor? {
+        guard session.chapterLayoutChapterIndex == session.currentIndex,
+              !session.pages.isEmpty,
+              !session.chapterLayoutText.isEmpty,
+              session.pendingLayoutAnchor == nil,
+              session.pendingInitialPageIndex == nil,
+              !session.pendingLandOnLastPage,
+              !session.pendingJumpToSpokenSegment else {
+            return nil
+        }
+        let totalUTF16 = (session.chapterLayoutText as NSString).length
+        guard totalUTF16 > 0 else { return nil }
+        let isFreeScroll = (pageMode == .scroll) || session.isAutoReading
+        if isFreeScroll {
+            let y = max(0, session.autoReadScrollY)
+            var matchedIdx = 0
+            for (idx, slice) in session.pages.enumerated() {
+                if slice.originY <= y + 1 {
+                    matchedIdx = idx
+                } else {
+                    break
+                }
+            }
+            let slice = session.pages[matchedIdx]
+            let nextOriginY: CGFloat = (matchedIdx + 1 < session.pages.count)
+                ? session.pages[matchedIdx + 1].originY
+                : (slice.originY + max(1, slice.visibleHeight))
+            let spanY = max(1, nextOriginY - slice.originY)
+            let frac = min(1, max(0, (y - slice.originY) / spanY))
+            let offset = min(max(0, slice.range.location + Int(round(CGFloat(slice.range.length) * frac))), max(0, totalUTF16 - 1))
+            let lastSlice = session.pages[session.pages.count - 1]
+            let oldContentH = max(1, lastSlice.originY + lastSlice.visibleHeight)
+            let ratio = min(1, max(0, y / oldContentH))
+            return LayoutPositionAnchor(utf16Offset: offset, oldTextLength: totalUTF16, scrollRatio: ratio)
+        } else {
+            let safeIdx = min(max(0, session.currentPageIndex), session.pages.count - 1)
+            let range = session.pages[safeIdx].range
+            let offset: Int
+            if let saved = session.companionPageAnchor,
+               saved.chapter == session.currentIndex,
+               NSLocationInRange(saved.offset, range) {
+                offset = saved.offset
+            } else {
+                offset = range.location
+            }
+            return LayoutPositionAnchor(utf16Offset: offset, oldTextLength: totalUTF16, scrollRatio: nil)
+        }
+    }
+
+    private func jumpToInChapterPosition(pageIndex: Int, utf16Offset: Int? = nil) {
+        guard !session.pages.isEmpty else { return }
+        let targetPage: Int
+        if let offset = utf16Offset,
+           let matched = session.pages.firstIndex(where: { NSLocationInRange(offset, $0.range) }) {
+            targetPage = matched
+        } else if let offset = utf16Offset,
+                  let nearest = session.pages.enumerated().min(by: {
+                      abs($0.element.range.location - offset) < abs($1.element.range.location - offset)
+                  })?.offset {
+            targetPage = nearest
+        } else {
+            targetPage = min(max(0, pageIndex), session.pages.count - 1)
+        }
+        let slice = session.pages[targetPage]
+        let targetY: CGFloat
+        if let offset = utf16Offset, slice.range.length > 0 {
+            let nextOriginY: CGFloat = (targetPage + 1 < session.pages.count)
+                ? session.pages[targetPage + 1].originY
+                : (slice.originY + max(1, slice.visibleHeight))
+            let spanY = max(1, nextOriginY - slice.originY)
+            let frac = min(1, max(0, CGFloat(offset - slice.range.location) / CGFloat(slice.range.length)))
+            targetY = max(0, slice.originY + spanY * frac)
+        } else {
+            targetY = slice.originY
+        }
+        var tx = Transaction()
+        tx.disablesAnimations = true
+        withTransaction(tx) {
+            session.currentPageIndex = targetPage
+            session.autoReadScrollY = targetY
+            session.focusedParagraphIndex = slice.firstParagraphIndex
+            session.pageDragOffset = 0
+            if pageMode == .scroll || session.isAutoReading {
+                session.scrollToOriginToken = UUID()
+            }
+        }
+    }
+
     private func updateViewport(_ newSize: CGSize) {
         guard newSize.width > 40, newSize.height > 40 else { return }
         let sizeChanged = abs(newSize.width - session.viewportSize.width) > 1 || abs(newSize.height - session.viewportSize.height) > 1
         let needsInitialLayout = session.pages.isEmpty && !session.chapterBody.isEmpty
         guard sizeChanged || needsInitialLayout else { return }
-        // 伴读浮层不改变正文宽度。iPad 旋转或调整窗口时，按正文位置恢复。
-        let preservePosition = (usesCompanionSidebar && companion != nil || session.companionPageAnchor != nil)
-            && abs(newSize.width - session.viewportSize.width) > 1
-            && session.chapterLayoutChapterIndex == session.currentIndex
-            && session.pages.indices.contains(session.currentPageIndex)
-            && session.pendingLayoutAnchor == nil && session.pendingInitialPageIndex == nil
-            && !session.pendingLandOnLastPage && !session.pendingJumpToSpokenSegment
-        var offset: Int?
-        if preservePosition {
-            let range = session.pages[session.currentPageIndex].range
-            if let saved = session.companionPageAnchor, saved.chapter == session.currentIndex, NSLocationInRange(saved.offset, range) {
-                offset = saved.offset
-            } else {
-                offset = range.location
-            }
-        }
+        // 所有视口尺寸变化（常规旋转、分屏、侧栏伴读等）统一按当前 UTF-16 字符偏移锚定，防止跳页或滚动回顶。
+        let positionAnchor = sizeChanged ? captureCurrentLayoutPositionAnchor() : nil
         if usesCompanionSidebar, companion != nil {
-            if let offset { session.companionPageAnchor = (session.currentIndex, offset) }
+            if let anchor = positionAnchor {
+                session.companionPageAnchor = (session.currentIndex, anchor.utf16Offset)
+            }
         } else {
             session.companionPageAnchor = nil
         }
@@ -6082,20 +6616,18 @@ struct PureReadReaderView: View {
         if !session.chapterBody.isEmpty {
             let landLast = session.pendingLandOnLastPage
             session.pendingLandOnLastPage = false
-            repaginate(landOnLastPage: landLast)
-            if let offset, let page = session.pages.firstIndex(where: { NSLocationInRange(offset, $0.range) }) {
-                session.currentPageIndex = page
-                session.autoReadScrollY = session.pages[page].originY
-                session.focusedParagraphIndex = session.pages[page].firstParagraphIndex
-                if pageMode == .scroll { session.focusScrollToken = UUID() }
-            }
+            repaginate(landOnLastPage: landLast, positionAnchor: positionAnchor)
         }
     }
 
     private func effectiveContentSize() -> CGSize? {
         guard session.viewportSize.width > 40 && session.viewportSize.height > 40 else { return nil }
+        let fullW = max(60, session.viewportSize.width - prefs.marginLeft - prefs.marginRight)
+        let effectiveW = isTwoColumnSpreadActive
+            ? max(120, floor((fullW - Self.twoColumnSpreadGap) / 2))
+            : fullW
         return CGSize(
-            width: max(60, session.viewportSize.width - prefs.marginLeft - prefs.marginRight),
+            width: effectiveW,
             height: max(80, session.viewportSize.height - prefs.marginTop - prefs.marginBottom)
         )
     }
@@ -6166,8 +6698,14 @@ struct PureReadReaderView: View {
         let transformsBody: Bool
     }
 
+    private var bookSpeechSettings: PureReadBookSpeechSettings {
+        container.audioController.speechSettings(for: activeBook)
+    }
+
     private var speechPickerContext: PureReadSpeechPickerContext {
         let audio = container.audioController
+        let settings = bookSpeechSettings
+        let mode = settings.mode
         let spokenBody = Self.stripImageTokensForTTS(session.chapterBody)
         if isViewingSpokenChapter {
             let uniqueFirsts = Set(audio.speechBriefs.values.map(\.first))
@@ -6179,23 +6717,20 @@ struct PureReadReaderView: View {
                 isLoading: audio.isLoadingSpeechMarks,
                 hasMarks: audio.hasSpeechMarks,
                 error: audio.speechMarksError,
-                cutsCount: audio.speechCuts.count,
-                skippedCount: audio.speechCuts.values.filter { audio.speechLevel.skips($0) }.count,
-                higherCutsCount: audio.speechCuts.values.filter { !audio.speechLevel.skips($0) }.count,
+                skippedCount: audio.speechCuts.values.filter { mode.skips($0) }.count,
                 briefsCount: uniqueFirsts.count,
                 briefCoveredParagraphs: covered,
                 isListening: true,
-                onReanalyze: { audio.refreshAIPlans(forceRefresh: true) },
-                onToggleOptimization: { loadReadingSpeechMarksIfNeeded() }
+                onReanalyze: { audio.refreshAIPlans(forceRefresh: true) }
             )
         }
         let insight = (session.readingSpeechInsightChapter == session.currentIndex
             && session.readingSpeechInsight?.matchesSpeechSource(spokenBody) == true)
             ? session.readingSpeechInsight : nil
-        let hasMarks = insight?.hasSpeechPlans(for: audio.speechLevel, aggressiveness: audio.speechAggressiveness) == true
-        let cuts = PureReadSpeechPlanner.skipLevels(in: spokenBody, insight: insight)
+        let hasMarks = insight?.hasSpeechPlans(for: mode) == true
+        let cuts = PureReadSpeechPlanner.cuts(in: spokenBody, insight: insight)
         let briefEntries: [(start: Int, span: Int)] = {
-            guard audio.speechLevel == .brief, let briefs = insight?.speechBriefs else { return [] }
+            guard mode != .full, let briefs = insight?.speechBriefs else { return [] }
             let paragraphs = PureReadSpeechPlanner.paragraphs(in: spokenBody)
             var result: [(Int, Int)] = []
             var covered = Set<Int>()
@@ -6214,27 +6749,23 @@ struct PureReadReaderView: View {
             isLoading: session.isLoadingReadingSpeechMarks,
             hasMarks: hasMarks,
             error: session.readingSpeechMarksError,
-            cutsCount: cuts.count,
-            skippedCount: cuts.values.filter { audio.speechLevel.skips($0) }.count,
-            higherCutsCount: cuts.values.filter { !audio.speechLevel.skips($0) }.count,
+            skippedCount: cuts.values.filter { mode.skips($0) }.count,
             briefsCount: briefEntries.count,
             briefCoveredParagraphs: briefEntries.reduce(0) { $0 + $1.span },
             isListening: false,
-            onReanalyze: { loadReadingSpeechMarksIfNeeded(forceRefresh: true) },
-            onToggleOptimization: {
-                refreshListeningParagraphs()
-                loadReadingSpeechMarksIfNeeded()
-            }
+            onReanalyze: { loadReadingSpeechMarksIfNeeded(forceRefresh: true) }
         )
     }
 
-    /// 统一生成精读 / 精听排版变换：听书态保留删除线以便补听，纯阅读态将连续略过段折叠成轻提示条；两种模式共用单段与多段合并 AI 简述。
-    private func buildDigestTransform(hasTitle: Bool) -> DigestTransform {
+    /// 统一生成精读 / 精听排版变换：阅读与听书共用同一套折叠略过与 AI 简述展示，展开后均可直接阅读或点播补听。
+    /// `revealing`：要跳转的原文。它若落在折叠段里，该组直接展开。
+    private func buildDigestTransform(hasTitle: Bool, revealing quote: String? = nil) -> DigestTransform {
         let audio = container.audioController
+        let mode = bookSpeechSettings.mode
         let rawLines = PureReadSpeechPlanner.paragraphs(in: session.chapterBody)
         let titleOffset = hasTitle ? 1 : 0
         let identityMap = (hasTitle ? [-1] : []) + Array(rawLines.indices)
-        guard audio.speechLevel != .original, !rawLines.isEmpty else {
+        guard !rawLines.isEmpty else {
             return DigestTransform(displayLines: rawLines, marks: [:], displayToRaw: identityMap, transformsBody: false)
         }
         let spokenBody = Self.stripImageTokensForTTS(session.chapterBody)
@@ -6263,12 +6794,14 @@ struct PureReadReaderView: View {
                 if segmentBySpoken[p] == nil {
                     segmentBySpoken[p] = i
                 }
-                if audio.speechLevel == .brief, let brief = audio.transcriptBrief(at: i), brief.first == i {
+                if mode != .full, let brief = audio.transcriptBrief(at: i), brief.first == i {
                     briefBySpokenStart[brief.paragraphRange.lowerBound] = (brief.paragraphRange.count, brief.text, i)
                 }
             }
             for (p, seg) in segmentBySpoken {
-                if audio.transcriptBrief(at: seg) == nil, audio.shouldSkip(seg) {
+                if audio.transcriptBrief(at: seg) == nil,
+                   let threshold = audio.speechCuts[p],
+                   mode.skips(threshold) {
                     skippedSpoken.insert(p)
                 }
             }
@@ -6276,11 +6809,11 @@ struct PureReadReaderView: View {
             let insight = (session.readingSpeechInsightChapter == session.currentIndex
                 && session.readingSpeechInsight?.matchesSpeechSource(spokenBody) == true)
                 ? session.readingSpeechInsight : nil
-            let cuts = PureReadSpeechPlanner.skipLevels(in: spokenBody, insight: insight)
-            for (p, threshold) in cuts where audio.speechLevel.skips(threshold) {
+            let cuts = PureReadSpeechPlanner.cuts(in: spokenBody, insight: insight)
+            for (p, threshold) in cuts where mode.skips(threshold) {
                 skippedSpoken.insert(p)
             }
-            if audio.speechLevel == .brief, let briefs = insight?.speechBriefs {
+            if mode != .full, let briefs = insight?.speechBriefs {
                 var covered = Set<Int>()
                 for start in briefs.keys.sorted() {
                     guard let text = briefs[start] else { continue }
@@ -6305,6 +6838,11 @@ struct PureReadReaderView: View {
         var marks: [Int: PureReadListeningParagraph] = [:]
         var transformsBody = false
 
+        func revealsQuote(_ start: Int, _ count: Int) -> Bool {
+            guard let quote, !quote.isEmpty else { return false }
+            return rawLines[start..<min(start + count, rawLines.count)].contains { $0.contains(quote) }
+        }
+
         var rawIdx = 0
         while rawIdx < rawLines.count {
             if let spoken = rawToSpoken[rawIdx], let brief = briefBySpokenStart[spoken] {
@@ -6319,7 +6857,7 @@ struct PureReadReaderView: View {
                     }
                 }
                 if canCoverAll {
-                    let expanded = session.expandedDigestParagraphs.contains(spoken)
+                    let expanded = session.expandedDigestParagraphs.contains(spoken) || revealsQuote(rawIdx, brief.span)
                     let displayIdx = displayLines.count + titleOffset
                     let mark = PureReadListeningParagraph(
                         kind: .brief(text: brief.text, span: brief.span),
@@ -6330,14 +6868,29 @@ struct PureReadReaderView: View {
                     marks[displayIdx] = mark
                     transformsBody = true
                     if expanded {
-                        displayLines.append(mark.label + "  " + rawLines[rawIdx])
-                        displayToRaw.append(rawIdx)
-                        for offset in 1..<brief.span {
-                            displayLines.append(rawLines[rawIdx + offset])
-                            displayToRaw.append(rawIdx + offset)
+                        if brief.span <= 1 {
+                            displayLines.append(rawLines[rawIdx] + " " + mark.label)
+                            displayToRaw.append(rawIdx)
+                        } else {
+                            displayLines.append(rawLines[rawIdx])
+                            displayToRaw.append(rawIdx)
+                            for offset in 1..<brief.span {
+                                let isLast = (offset == brief.span - 1)
+                                let childIdx = displayLines.count + titleOffset
+                                let childMark = PureReadListeningParagraph(
+                                    kind: .briefExpandedContinuation(isLast: isLast, span: brief.span),
+                                    sourceParagraph: spoken + offset,
+                                    groupStartParagraph: spoken,
+                                    segment: segmentBySpoken[spoken + offset] ?? brief.segment,
+                                    expanded: true
+                                )
+                                marks[childIdx] = childMark
+                                displayLines.append(isLast ? (rawLines[rawIdx + offset] + " " + childMark.label) : rawLines[rawIdx + offset])
+                                displayToRaw.append(rawIdx + offset)
+                            }
                         }
                     } else {
-                        displayLines.append(mark.label + "  " + brief.text)
+                        displayLines.append(brief.text + " " + mark.label)
                         displayToRaw.append(rawIdx)
                     }
                     rawIdx += brief.span
@@ -6346,57 +6899,71 @@ struct PureReadReaderView: View {
             }
 
             if let spoken = rawToSpoken[rawIdx], !rawLines[rawIdx].contains("[[IMG:"), skippedSpoken.contains(spoken) {
-                if isViewingSpokenChapter {
-                    let displayIdx = displayLines.count + titleOffset
-                    marks[displayIdx] = PureReadListeningParagraph(
-                        kind: .skippedInline,
+                var span = 1
+                while rawIdx + span < rawLines.count,
+                      let nextSpoken = rawToSpoken[rawIdx + span],
+                      nextSpoken == spoken + span,
+                      !rawLines[rawIdx + span].contains("[[IMG:"),
+                      briefBySpokenStart[nextSpoken] == nil,
+                      skippedSpoken.contains(nextSpoken) {
+                    span += 1
+                }
+                let replayingInside = isViewingSpokenChapter && (audio.replayingParagraph.map {
+                    spoken <= $0 && $0 < spoken + span
+                } ?? false)
+                let expanded = session.expandedDigestParagraphs.contains(spoken) || replayingInside || revealsQuote(rawIdx, span)
+                // 收起时不占行：挂到上一段末尾。章首或紧跟插图时没有可挂的段落，才单独占一行。
+                if !expanded, let host = displayLines.last, !host.contains("[[IMG:"),
+                   marks[displayLines.count + titleOffset - 1]?.isCollapsedSkip != true {
+                    let mark = PureReadListeningParagraph(
+                        kind: .skippedTail(count: span),
                         sourceParagraph: spoken,
                         segment: segmentBySpoken[spoken],
                         expanded: false
                     )
-                    displayLines.append(rawLines[rawIdx])
-                    displayToRaw.append(rawIdx)
-                    rawIdx += 1
-                } else {
-                    var span = 1
-                    while rawIdx + span < rawLines.count,
-                          let nextSpoken = rawToSpoken[rawIdx + span],
-                          nextSpoken == spoken + span,
-                          !rawLines[rawIdx + span].contains("[[IMG:"),
-                          briefBySpokenStart[nextSpoken] == nil,
-                          skippedSpoken.contains(nextSpoken) {
-                        span += 1
-                    }
-                    let expanded = session.expandedDigestParagraphs.contains(spoken)
-                    let displayIdx = displayLines.count + titleOffset
-                    let mark = PureReadListeningParagraph(
-                        kind: .skippedFolded(count: span),
-                        sourceParagraph: spoken,
-                        segment: nil,
-                        expanded: expanded
-                    )
-                    marks[displayIdx] = mark
+                    marks[PureReadListeningParagraph.tailKey(after: displayLines.count + titleOffset - 1)] = mark
+                    displayLines[displayLines.count - 1] = host + " " + mark.label
                     transformsBody = true
-                    if expanded {
-                        displayLines.append(mark.label + "  " + rawLines[rawIdx])
+                    rawIdx += span
+                    continue
+                }
+                let displayIdx = displayLines.count + titleOffset
+                let mark = PureReadListeningParagraph(
+                    kind: .skippedFolded(count: span),
+                    sourceParagraph: spoken,
+                    groupStartParagraph: spoken,
+                    segment: segmentBySpoken[spoken],
+                    expanded: expanded
+                )
+                marks[displayIdx] = mark
+                transformsBody = true
+                if expanded {
+                    if span <= 1 {
+                        displayLines.append(rawLines[rawIdx] + " " + mark.label)
+                        displayToRaw.append(rawIdx)
+                    } else {
+                        displayLines.append(rawLines[rawIdx])
                         displayToRaw.append(rawIdx)
                         for offset in 1..<span {
+                            let isLast = (offset == span - 1)
                             let childIdx = displayLines.count + titleOffset
-                            marks[childIdx] = PureReadListeningParagraph(
-                                kind: .skippedExpandedContinuation,
-                                sourceParagraph: spoken,
-                                segment: nil,
+                            let childMark = PureReadListeningParagraph(
+                                kind: .skippedExpandedContinuation(isLast: isLast, count: span),
+                                sourceParagraph: spoken + offset,
+                                groupStartParagraph: spoken,
+                                segment: segmentBySpoken[spoken + offset],
                                 expanded: true
                             )
-                            displayLines.append(rawLines[rawIdx + offset])
+                            marks[childIdx] = childMark
+                            displayLines.append(isLast ? (rawLines[rawIdx + offset] + " " + childMark.label) : rawLines[rawIdx + offset])
                             displayToRaw.append(rawIdx + offset)
                         }
-                    } else {
-                        displayLines.append(mark.label)
-                        displayToRaw.append(rawIdx)
                     }
-                    rawIdx += span
+                } else {
+                    displayLines.append(mark.label)
+                    displayToRaw.append(rawIdx)
                 }
+                rawIdx += span
                 continue
             }
 
@@ -6427,9 +6994,9 @@ struct PureReadReaderView: View {
         guard !spokenBody.isEmpty else { return }
 
         let audio = container.audioController
-        let level = audio.speechLevel
-        let aggressiveness = audio.speechAggressiveness
-        let useAI = PureReadAudioPlaybackController.isAIOptimizationEnabled && !activeBook.isPrivate
+        let settings = bookSpeechSettings
+        let mode = settings.mode
+        let useAI = settings.aiOptimizationEnabled && !activeBook.isPrivate
         let book = activeBook
         let bookKey = companionBookKey
         let chapters = session.chapters
@@ -6441,18 +7008,10 @@ struct PureReadReaderView: View {
             }
             : []
 
-        if level == .original {
-            session.readingSpeechLoadTask = Task { @MainActor in
-                let store = await engine.store
-                let cached = await store.speechInsight(bookKey: bookKey, chapterIndex: chapter)
-                guard !Task.isCancelled, session.currentIndex == chapter, companionBookKey == bookKey else { return }
-                session.readingSpeechInsightChapter = chapter
-                if let cached, cached.matchesSpeechSource(spokenBody) {
-                    session.readingSpeechInsight = cached
-                } else {
-                    session.readingSpeechInsight = nil
-                }
-            }
+        if !useAI {
+            session.readingSpeechInsight = nil
+            session.readingSpeechInsightChapter = chapter
+            refreshListeningParagraphs()
             return
         }
 
@@ -6470,7 +7029,8 @@ struct PureReadReaderView: View {
             }
             let store = await engine.store
             var current = forceRefresh ? nil : await store.speechInsight(bookKey: bookKey, chapterIndex: chapter)
-            guard !Task.isCancelled, session.currentIndex == chapter, companionBookKey == bookKey else { return }
+            guard !Task.isCancelled, session.currentIndex == chapter, companionBookKey == bookKey,
+                  audio.speechSettings(for: book) == settings else { return }
 
             if let cached = current, cached.matchesSpeechSource(spokenBody) {
                 session.readingSpeechInsight = cached
@@ -6479,12 +7039,13 @@ struct PureReadReaderView: View {
             }
 
             let needsFetch = forceRefresh
-                || current?.hasSpeechPlans(for: level, aggressiveness: aggressiveness) != true
+                || current?.hasSpeechPlans(for: mode) != true
                 || current?.matchesSpeechSource(spokenBody) != true
 
-            if useAI, needsFetch {
+            if needsFetch {
                 let apiKey = await ai.loadAPIKey()
-                guard !Task.isCancelled, session.currentIndex == chapter, companionBookKey == bookKey else { return }
+                guard !Task.isCancelled, session.currentIndex == chapter, companionBookKey == bookKey,
+                      audio.speechSettings(for: book) == settings else { return }
                 if !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     session.isLoadingReadingSpeechMarks = true
                     session.readingSpeechMarksError = nil
@@ -6494,17 +7055,15 @@ struct PureReadReaderView: View {
                         source: source,
                         chapter: chapter,
                         preferredText: spokenBody,
-                        level: level,
-                        aggressiveness: aggressiveness,
+                        mode: mode,
                         forceRefresh: forceRefresh
                     )
                     current = await store.speechInsight(bookKey: bookKey, chapterIndex: chapter)
                     guard !Task.isCancelled, session.currentIndex == chapter, companionBookKey == bookKey,
-                          PureReadAudioPlaybackController.isAIOptimizationEnabled,
-                          audio.speechLevel == level, audio.speechAggressiveness == aggressiveness else { return }
+                          audio.speechSettings(for: book) == settings else { return }
                     session.isLoadingReadingSpeechMarks = false
                     if let current, current.matchesSpeechSource(spokenBody),
-                       current.hasSpeechPlans(for: level, aggressiveness: aggressiveness) {
+                       current.hasSpeechPlans(for: mode) {
                         session.readingSpeechInsight = current
                         session.readingSpeechInsightChapter = chapter
                         session.readingSpeechMarksError = nil
@@ -6531,10 +7090,11 @@ struct PureReadReaderView: View {
             } else {
                 nextBody = nil
             }
-            guard let nextBody, !nextBody.isEmpty, !Task.isCancelled else { return }
+            guard let nextBody, !nextBody.isEmpty, !Task.isCancelled,
+                  audio.speechSettings(for: book) == settings else { return }
             if let cachedNext = await store.speechInsight(bookKey: bookKey, chapterIndex: next),
                cachedNext.matchesSpeechSource(nextBody),
-               cachedNext.hasSpeechPlans(for: level, aggressiveness: aggressiveness) {
+               cachedNext.hasSpeechPlans(for: mode) {
                 return
             }
             let nextSource = container.companionChapterSource(book: book, chapters: chapters, allowFetch: false)
@@ -6543,8 +7103,7 @@ struct PureReadReaderView: View {
                 source: nextSource,
                 chapter: next,
                 preferredText: nextBody,
-                level: level,
-                aggressiveness: aggressiveness,
+                mode: mode,
                 forceRefresh: false
             )
         }
@@ -6564,20 +7123,13 @@ struct PureReadReaderView: View {
 
     private func tapListeningParagraph(_ index: Int) {
         guard let mark = session.listeningParagraphs[index] else { return }
-        switch mark.kind {
-        case .skippedInline:
-            playListeningParagraph(mark)
-        case .brief, .skippedFolded:
-            if isViewingSpokenChapter { noteSpeechBrowseActivity() }
-            if mark.expanded {
-                session.expandedDigestParagraphs.remove(mark.sourceParagraph)
-            } else {
-                session.expandedDigestParagraphs.insert(mark.sourceParagraph)
-            }
-            refreshListeningParagraphs(keeping: index)
-        case .skippedExpandedContinuation:
-            break
+        if isViewingSpokenChapter { noteSpeechBrowseActivity() }
+        if mark.expanded {
+            session.expandedDigestParagraphs.remove(mark.groupStartParagraph)
+        } else {
+            session.expandedDigestParagraphs.insert(mark.groupStartParagraph)
         }
+        refreshListeningParagraphs(keeping: PureReadListeningParagraph.hostParagraph(of: index))
     }
 
     private struct DigestRepaginateAnchor {
@@ -6593,19 +7145,7 @@ struct PureReadReaderView: View {
               session.pages.indices.contains(session.currentPageIndex) else { return }
         let previous = session.listeningParagraphs
         let transform = buildDigestTransform(hasTitle: session.chapterLayoutTitle != nil)
-        let marks = transform.marks
-        guard marks != previous else { return }
-        let oldTransformsBody = previous.values.contains(where: \.transformsBody)
-        if !transform.transformsBody && !oldTransformsBody {
-            // 补听只更新删除线，无须重新分页或改变滚动位置。
-            var nextState = session.displayState
-            nextState.listeningParagraphs = marks
-            nextState.displayToRawParagraph = transform.displayToRaw
-            session.previewLayout.liveSnapshot = nil
-            session.displayState = nextState
-            session.spokenHighlightRevision &+= 1
-            return
-        }
+        guard transform.marks != previous else { return }
         let oldPage = session.pages[session.currentPageIndex]
         let oldDisplayAnchor = paragraph ?? oldPage.firstParagraphIndex
         let oldMap = session.displayState.displayToRawParagraph
@@ -6623,26 +7163,33 @@ struct PureReadReaderView: View {
     private func applyLayout(
         _ original: PureReadChapterLayout,
         landOnLastPage: Bool,
-        digestAnchor: DigestRepaginateAnchor? = nil
+        digestAnchor: DigestRepaginateAnchor? = nil,
+        positionAnchor: LayoutPositionAnchor? = nil
     ) {
         session.isApplyingLayout = true
         defer { session.isApplyingLayout = false }
         let enteringChapter = session.chapterLayoutChapterIndex != session.currentIndex
         if enteringChapter { session.expandedDigestParagraphs.removeAll() }
-        let transform = buildDigestTransform(hasTitle: original.chapterTitle != nil)
+        let revealedQuote = session.pendingLayoutAnchorChapterIndex == session.currentIndex
+            ? session.pendingLayoutAnchor?.quote.trimmingCharacters(in: .whitespacesAndNewlines) : nil
+        let transform = buildDigestTransform(hasTitle: original.chapterTitle != nil, revealing: revealedQuote)
+        if revealedQuote != nil {
+            session.expandedDigestParagraphs.formUnion(
+                transform.marks.values.filter(\.expanded).map(\.groupStartParagraph)
+            )
+        }
         if !transform.marks.values.contains(where: \.expanded) { session.expandedDigestParagraphs.removeAll() }
         // 仅替换当前显示视图的排版输入，预取、正文、TTS 均保留原文。
         var layout = original
         if transform.transformsBody {
             layout = buildChapterLayout(
-                title: currentChapter?.title ?? "",
+                title: displayedCurrentChapterTitle ?? "",
                 body: transform.displayLines.joined(separator: "\n"),
                 listeningParagraphs: transform.marks
             ) ?? original
         }
-        session.pendingPageDragCommit?.workItem.cancel()
-        session.pendingPageDragCommit = nil
-        session.isAnimatingTapTurn = false
+        session.pageSettleAnimator.stop()
+        session.pendingPageTurnTarget = nil
         let anchorMatchesChapter = session.pendingLayoutAnchorChapterIndex == nil
             || session.pendingLayoutAnchorChapterIndex == session.currentIndex
         let pendingAnchor: CorpusAnchor?
@@ -6666,15 +7213,18 @@ struct PureReadReaderView: View {
             resolveAnchorInLayout($0, layoutText: layout.fullText, pages: layout.pages)
         }
 
-        let textChanged = !session.chapterLayoutText.utf8.elementsEqual(layout.fullText.utf8)
+        let textChanged = !session.chapterRenderText.utf8.elementsEqual(layout.rawText.utf8)
+            || !session.chapterLayoutText.utf8.elementsEqual(layout.fullText.utf8)
         let nextTextKey = (textChanged || session.chapterLayoutTitle != layout.chapterTitle)
-            ? PureReadPaginator.chapterTextKey(layout.fullText, title: layout.chapterTitle)
+            ? PureReadPaginator.chapterTextKey(layout.rawText, title: layout.chapterTitle)
             : session.chapterTextKey
 
+        let isFreeScroll = (pageMode == .scroll) || session.isAutoReading
         var nextPageIndex = session.currentPageIndex
         var nextScrollY = session.autoReadScrollY
         var triggerSpokenScroll = false
         var triggerFocusScroll = false
+        var triggerOriginScroll = false
         if session.pendingJumpToSpokenSegment {
             session.pendingJumpToSpokenSegment = false
             if let target = spokenPageIndex(in: layout.fullText, pages: layout.pages, listeningMarks: transform.marks),
@@ -6694,13 +7244,16 @@ struct PureReadReaderView: View {
             session.pendingInitialPageIndex = nil
             nextPageIndex = min(max(0, restoredPage), max(0, layout.pages.count - 1))
             nextScrollY = layout.pages.indices.contains(nextPageIndex) ? layout.pages[nextPageIndex].originY : 0
+            triggerOriginScroll = isFreeScroll
         } else if landOnLastPage {
             nextPageIndex = max(0, layout.pages.count - 1)
             nextScrollY = layout.pages.indices.contains(nextPageIndex) ? layout.pages[nextPageIndex].originY : 0
+            triggerOriginScroll = isFreeScroll
         } else if let digestAnchor {
             if let preservedY = digestAnchor.preserveScrollY {
                 nextPageIndex = min(session.currentPageIndex, max(0, layout.pages.count - 1))
                 nextScrollY = preservedY
+                triggerOriginScroll = isFreeScroll
             } else {
                 let newMap = transform.displayToRaw
                 let anchorIdx: Int
@@ -6724,15 +7277,56 @@ struct PureReadReaderView: View {
                     nextPageIndex = min(session.currentPageIndex, max(0, layout.pages.count - 1))
                 }
                 nextScrollY = layout.pages.indices.contains(nextPageIndex) ? layout.pages[nextPageIndex].originY : 0
+                triggerOriginScroll = isFreeScroll
             }
+        } else if !enteringChapter, let positionAnchor, !layout.pages.isEmpty {
+            let newTextLen = (layout.fullText as NSString).length
+            let targetOffset: Int
+            if positionAnchor.oldTextLength > 0 && newTextLen > 0 {
+                if positionAnchor.oldTextLength == newTextLen {
+                    targetOffset = min(max(0, positionAnchor.utf16Offset), max(0, newTextLen - 1))
+                } else {
+                    let ratio = Double(positionAnchor.utf16Offset) / Double(positionAnchor.oldTextLength)
+                    targetOffset = min(max(0, Int(round(ratio * Double(newTextLen)))), max(0, newTextLen - 1))
+                }
+            } else {
+                targetOffset = 0
+            }
+            if let exactPage = layout.pages.firstIndex(where: { NSLocationInRange(targetOffset, $0.range) }) {
+                nextPageIndex = exactPage
+            } else if let nearestPage = layout.pages.enumerated().min(by: {
+                abs($0.element.range.location - targetOffset) < abs($1.element.range.location - targetOffset)
+            })?.offset {
+                nextPageIndex = nearestPage
+            } else {
+                nextPageIndex = min(session.currentPageIndex, max(0, layout.pages.count - 1))
+            }
+            let slice = layout.pages[nextPageIndex]
+            if positionAnchor.scrollRatio != nil {
+                let nextOriginY: CGFloat = (nextPageIndex + 1 < layout.pages.count)
+                    ? layout.pages[nextPageIndex + 1].originY
+                    : (slice.originY + max(1, slice.visibleHeight))
+                let spanY = max(1, nextOriginY - slice.originY)
+                let inPageFrac: CGFloat = slice.range.length > 0
+                    ? min(1, max(0, CGFloat(targetOffset - slice.range.location) / CGFloat(slice.range.length)))
+                    : 0
+                nextScrollY = max(0, slice.originY + spanY * inPageFrac)
+            } else {
+                nextScrollY = slice.originY
+            }
+            triggerOriginScroll = isFreeScroll
         } else {
             nextPageIndex = min(session.currentPageIndex, max(0, layout.pages.count - 1))
-            if textChanged {
-                nextScrollY = 0
+            if enteringChapter || textChanged {
+                nextScrollY = layout.pages.indices.contains(nextPageIndex) ? layout.pages[nextPageIndex].originY : 0
+                if isFreeScroll {
+                    triggerOriginScroll = true
+                }
             }
         }
 
         let nextDisplayState = PureReadReaderSession.ChapterDisplayState(
+            rawText: layout.rawText,
             text: layout.fullText,
             title: layout.chapterTitle,
             textKey: nextTextKey,
@@ -6754,6 +7348,9 @@ struct PureReadReaderView: View {
             }
             if triggerFocusScroll {
                 session.focusScrollToken = UUID()
+            }
+            if triggerOriginScroll {
+                session.scrollToOriginToken = UUID()
             }
             if pageMode == .scroll, let position = anchorResolution?.range?.location,
                let paragraph = PureReadPaginator.paragraphRanges(in: layout.fullText).firstIndex(where: { NSLocationInRange(position, $0) }) {
@@ -6855,21 +7452,29 @@ struct PureReadReaderView: View {
 
     /// 当前阅读位置对应的伴读上下文；锚点偏移与 `currentChapterText` 同为排版文本，按字符计。
     private func companionContext(selection: NSRange? = nil) -> PureReadCompanionContext {
-        let text = session.chapterLayoutText.isEmpty ? session.chapterBody : session.chapterLayoutText
+        let layoutText = session.chapterLayoutText.isEmpty ? session.chapterBody : session.chapterLayoutText
         let isScrolling = pageMode == .scroll || session.isAutoReading
         let reachedEnd = !session.pages.isEmpty
             && (isScrolling ? session.isScrollAtBottomOrShort : session.currentPageIndex == session.pages.count - 1)
+        let readEnd = selection.map(NSMaxRange)
+            ?? (reachedEnd ? layoutText.utf16.count : min(currentVisibleEndUTF16Offset ?? 0, layoutText.utf16.count))
+        let text: String
         let charOffset: Int
-        if let selection, let range = Range(selection, in: text) {
-            charOffset = text.distance(from: text.startIndex, to: range.upperBound)
-        } else if reachedEnd {
-            charOffset = text.count
+        if session.listeningParagraphs.isEmpty {
+            text = layoutText
+            charOffset = String(decoding: layoutText.utf16.prefix(readEnd), as: UTF16.self).count
         } else {
-            let utf16End = min(currentVisibleEndUTF16Offset ?? 0, text.utf16.count)
-            charOffset = String(decoding: text.utf16.prefix(utf16End), as: UTF16.self).count
+            // 精简 / 速览的正文里有 AI 简述，不能当原文引用；换回原文，并按段落对应到同一阅读位置。
+            let raw = PureReadSpeechPlanner.paragraphs(in: session.chapterBody).map(Self.stripImageTokensForTTS)
+            let map = session.displayState.displayToRawParagraph
+            let next = PureReadPaginator.paragraphRanges(in: layoutText).firstIndex {
+                selection == nil ? NSMaxRange($0) > readEnd : $0.location >= readEnd
+            }
+            let readCount = next.flatMap { map.indices.contains($0) ? max(0, map[$0]) : nil } ?? raw.count
+            text = raw.joined(separator: "\n")
+            charOffset = readCount >= raw.count ? text.count : raw.prefix(readCount).joined(separator: "\n").count
         }
-        var source = container.companionChapterSource(book: activeBook, chapters: session.chapters)
-        source.readChapters = session.readIndices
+        let source = container.companionChapterSource(book: activeBook, chapters: session.chapters)
         return PureReadCompanionContext(
             engine: container.companionEngine,
             aiService: container.aiService,
@@ -6927,16 +7532,23 @@ struct PureReadReaderView: View {
     private var readCharacterInsights: [PureReadChapterInsight] {
         let chapter = session.currentIndex
         guard session.characterIndexChapter == chapter, !activeBook.isPrivate else { return [] }
-        let read = session.readIndices
-        // 当前章笔记可定位出场；展示时另按本章阅读位置裁剪。
-        return session.companionInsights.filter {
-            $0.chapterIndex == chapter || ($0.chapterIndex < chapter && read.contains($0.chapterIndex))
-        }
+        // 当前位置之前都算已读。严格只纳入当前章之前的章节笔记：当前章即使已有缓存笔记，也绝不能提前将章末揭晓的别名/真身灌入整章虚线索引造成剧透。
+        return session.companionInsights.filter { $0.chapterIndex < chapter }
     }
 
     private func visibleCharacterInsights(_ ctx: PureReadCompanionContext) -> [PureReadChapterInsight] {
-        PureReadCharacterLookup.visibleInsights(
-            readCharacterInsights, anchor: ctx.anchor, currentText: ctx.currentChapterText ?? ""
+        guard session.characterIndexChapter == session.currentIndex, !activeBook.isPrivate else { return [] }
+        let anchorChapter = ctx.anchor.chapterIndex
+        // 严格以上下文锚点所在章为边界（听书防剧透时可能早于当前页），绝不带入锚点之后的章节笔记。
+        let prior = session.companionInsights.filter { $0.chapterIndex < anchorChapter }
+        let currentText = ctx.currentChapterText ?? ""
+        // 读至章中任意位置均严格遵守反剧透边界，仅在到达锚点所在章末尾时才纳入该章完整笔记。
+        guard !currentText.isEmpty, ctx.anchor.charOffset >= currentText.count else {
+            return prior
+        }
+        let withAnchorChapter = session.companionInsights.filter { $0.chapterIndex <= anchorChapter }
+        return PureReadCharacterLookup.visibleInsights(
+            withAnchorChapter, anchor: ctx.anchor, currentText: currentText
         )
     }
 
@@ -6993,27 +7605,61 @@ struct PureReadReaderView: View {
 
     private func openCharacterCard(name: String, at utf16Location: Int, entityID: String? = nil) {
         guard !activeBook.isPrivate else { return }
-        let ctx = companionContext(selection: NSRange(location: utf16Location, length: (name as NSString).length))
+        let currentCtx = companionContext(selection: NSRange(location: utf16Location, length: (name as NSString).length))
+        // 当前句仅用于从已知候选中消歧“点的是谁”，不写入上下文也不传给模型。
+        let tappedLayout = session.chapterLayoutText.isEmpty ? session.chapterBody : session.chapterLayoutText
+        let tappedEnd = min(tappedLayout.utf16.count, max(0, utf16Location + (name as NSString).length))
+        let tappedPrefix = String(decoding: tappedLayout.utf16.prefix(tappedEnd), as: UTF16.self)
+        let tappedSentence = Self.sentence(in: tappedPrefix, around: utf16Location)
+
+        let listeningLimit = confirmedListeningTarget(for: currentCtx.anchor)
+        let ctx: PureReadCompanionContext
+        let onConfirmListeningProgress: (() -> Void)?
+        if let listeningLimit {
+            ctx = currentCtx.withAnchor(listeningLimit.anchor, currentChapterText: listeningLimit.chapterText)
+            onConfirmListeningProgress = {
+                confirmListeningProgress()
+                openCharacterCard(name: name, at: utf16Location, entityID: entityID)
+            }
+        } else {
+            ctx = currentCtx
+            onConfirmListeningProgress = nil
+        }
+
         let insights = visibleCharacterInsights(ctx)
         let index = PureReadCharacterIndex(insights: insights)
-        let read = PureReadAnchoredContext.readPrefix(ctx.currentChapterText ?? "", offset: ctx.anchor.charOffset)
-        guard let person = entityID.flatMap({ id in index.identities.first { $0.name == id } })
+        guard let person = entityID.flatMap({ id in
+                index.identities.first { $0.name == id && $0.allNames.contains(name) }
+            })
             ?? PureReadCharacterLookup.resolve(
-                tapped: name, contextSentence: Self.sentence(in: read, around: utf16Location),
+                tapped: name, contextSentence: tappedSentence,
                 anchorChapter: ctx.anchor.chapterIndex, index: index
             ) else {
             let term = insights.reversed().lazy.compactMap { $0.terms.first { $0.term == name } }.first
+            // 听书防剧透生效时，若确认位置前未出现该人物，不得落入词条检索或带出后文信息，直接显示空状态。
+            let isUnseenCharacterUnderLimit = listeningLimit != nil && term == nil
+                && (entityID != nil || knownCharacterName(matching: name) != nil)
             session.characterCardRequest = PureReadCharacterCardRequest(
-                title: name, reminder: nil, context: ctx, term: term ?? .init(term: name, explanation: "")
+                title: name,
+                reminder: nil,
+                context: ctx,
+                term: isUnseenCharacterUnderLimit ? nil : (term ?? .init(term: name, explanation: "")),
+                onConfirmListeningProgress: onConfirmListeningProgress
             )
             return
         }
         let title = insights.contains(where: { note in note.characters.contains { $0.name == person.name } })
             ? person.name : name
+        // 确认位置更早时，不能假定人物已在确认锚点处出场，需按确认位置前已读正文核对，避免虚报久别重逢。
+        let confirmedRead = PureReadAnchoredContext.readPrefix(ctx.currentChapterText ?? "", offset: ctx.anchor.charOffset)
+        let appearsHere = listeningLimit == nil ? true : person.allNames.contains { confirmedRead.contains($0) }
         session.characterCardRequest = PureReadCharacterCardRequest(
             title: title,
-            reminder: PureReadCharacterLookup.reminder(for: person, at: ctx.anchor.chapterIndex, insights: insights, appearsHere: true),
-            context: ctx
+            reminder: PureReadCharacterLookup.reminder(
+                for: person, at: ctx.anchor.chapterIndex, insights: insights, appearsHere: appearsHere
+            ),
+            context: ctx,
+            onConfirmListeningProgress: onConfirmListeningProgress
         )
     }
 
@@ -7067,8 +7713,7 @@ struct PureReadReaderView: View {
         let engine = container.companionEngine
         let ai = container.aiService
         let key = companionBookKey
-        var source = container.companionChapterSource(book: activeBook, chapters: session.chapters)
-        source.readChapters = session.readIndices
+        let source = container.companionChapterSource(book: activeBook, chapters: session.chapters)
         session.companionPreprocessTask = Task(priority: .background) { @MainActor in
             try? await Task.sleep(nanoseconds: 1_500_000_000)
             guard !Task.isCancelled, !(await ai.loadAPIKey()).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
@@ -7115,13 +7760,21 @@ struct PureReadReaderView: View {
 
     private func repaginate(
         landOnLastPage: Bool = false,
-        digestAnchor: DigestRepaginateAnchor? = nil
+        digestAnchor: DigestRepaginateAnchor? = nil,
+        positionAnchor: LayoutPositionAnchor? = nil
     ) {
-        guard let layout = buildChapterLayout(title: currentChapter?.title ?? "", body: session.chapterBody) else {
+        let resolvedAnchor = positionAnchor
+            ?? ((!landOnLastPage && digestAnchor == nil) ? captureCurrentLayoutPositionAnchor() : nil)
+        guard let layout = buildChapterLayout(title: displayedCurrentChapterTitle ?? "", body: session.chapterBody) else {
             session.pendingLandOnLastPage = landOnLastPage
             return
         }
-        applyLayout(layout, landOnLastPage: landOnLastPage, digestAnchor: digestAnchor)
+        applyLayout(
+            layout,
+            landOnLastPage: landOnLastPage,
+            digestAnchor: digestAnchor,
+            positionAnchor: resolvedAnchor
+        )
     }
 
     private func applyBrightnessIfNeeded() {
@@ -7159,7 +7812,14 @@ struct PureReadReaderView: View {
             let coldAnchor = session.pendingInitialAnchor ?? initialCorpusAnchor
             session.companionLastReadAt = previousLastReadAt
             if activeBook.isLocal {
+                let bookDir = await container.localBookStore.bookDirectory(for: activeBook.bookUrl)
+                PureReadInlineImageCache.shared.setActiveLocalBook(
+                    bookUrl: activeBook.bookUrl,
+                    imagesDirectory: bookDir.appendingPathComponent("images", isDirectory: true)
+                )
                 session.epubExtras = await container.localBookStore.loadChapterExtras(bookUrl: activeBook.bookUrl)
+            } else {
+                PureReadInlineImageCache.shared.setActiveLocalBook(bookUrl: activeBook.bookUrl, imagesDirectory: nil)
             }
             guard !stored.isEmpty else {
                 session.isLoading = false
@@ -7351,7 +8011,7 @@ struct PureReadReaderView: View {
 
     private func jumpToCompanionText(chapter: Int, quote: String) {
         guard session.chapters.indices.contains(chapter),
-              chapter == session.currentIndex || session.readIndices.contains(chapter) else { return }
+              chapter <= session.currentIndex || session.readIndices.contains(chapter) else { return }
         closeCharacterCard()
         companion = nil
         if quote.isEmpty {
@@ -7377,9 +8037,6 @@ struct PureReadReaderView: View {
     @MainActor
     private func clearStaleChapterLayout() {
         resetInteractivePageTurn()
-        session.pendingPageDragCommit?.workItem.cancel()
-        session.pendingPageDragCommit = nil
-        session.isAnimatingTapTurn = false
         session.previewLayout = PureReadPreviewLayout()
         session.displayState = PureReadReaderSession.ChapterDisplayState()
         session.chapterLayoutChapterIndex = nil
@@ -7441,6 +8098,16 @@ struct PureReadReaderView: View {
         guard hasMatchingLayout else {
             session.pendingLayoutAnchor = anchor
             session.pendingLayoutAnchorChapterIndex = targetIdx
+            return
+        }
+
+        let quote = anchor.quote.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !session.listeningParagraphs.isEmpty, !quote.isEmpty,
+           !session.chapterLayoutText.contains(quote), session.chapterBody.contains(quote) {
+            // 引文在折叠段里：重排时展开所在的组，再由待定锚点定位。
+            session.pendingLayoutAnchor = anchor
+            session.pendingLayoutAnchorChapterIndex = targetIdx
+            repaginate()
             return
         }
 
@@ -7561,7 +8228,7 @@ struct PureReadReaderView: View {
                 applyLayout(memoLayout, landOnLastPage: landOnLastPage)
             } else {
                 session.currentPageIndex = 0
-                if let layout = buildChapterLayout(title: chapter.title, body: memoBody) {
+                if let layout = buildChapterLayout(title: applyTitleReplaceRules(chapter.title), body: memoBody) {
                     session.prefetchedLayouts[index] = layout
                     session.prefetchedLayoutSpecs[index] = layoutSig
                     applyLayout(layout, landOnLastPage: landOnLastPage)
@@ -7609,7 +8276,7 @@ struct PureReadReaderView: View {
             let convertMode = zhConvertMode
             let paragraphIndent = prefs.paragraphIndent
             let cjkAutoSpacing = typographySpec.cjkAutoSpacing
-            let chapterTitle = chapter.title
+            let chapterTitle = applyTitleReplaceRules(chapter.title)
             let processed = await Task.detached(priority: .userInitiated) { () -> (finalBody: String, prepared: (title: String, body: String)) in
                 var cleaned = rawText
                 for rule in scopedRules {
@@ -7632,7 +8299,7 @@ struct PureReadReaderView: View {
             session.chapterBody = finalBody
             if countReadingWords { session.sessionWordsRead += finalBody.count }
             session.currentPageIndex = 0
-            if let layout = buildChapterLayout(title: chapter.title, body: finalBody, prepared: processed.prepared) {
+            if let layout = buildChapterLayout(title: chapterTitle, body: finalBody, prepared: processed.prepared) {
                 session.prefetchedLayouts[index] = layout
                 session.prefetchedLayoutSpecs[index] = layoutSig
                 applyLayout(layout, landOnLastPage: landOnLastPage)
@@ -7846,7 +8513,7 @@ struct PureReadReaderView: View {
                 let needsLayout = immediateLayoutTargets.contains(targetIdx)
                     && (session.prefetchedLayouts[targetIdx] == nil || session.prefetchedLayoutSpecs[targetIdx] != layoutSig)
                 if needsLayout {
-                    let chTitle = session.chapters[targetIdx].title
+                    let chTitle = applyTitleReplaceRules(session.chapters[targetIdx].title)
                     let prepared = await Task.detached(priority: .utility) {
                         PureReadPaginator.prepareChapterText(
                             title: chTitle,
@@ -7887,17 +8554,66 @@ struct PureReadReaderView: View {
 
     private func runFTSSearch() async {
         let q = session.ftsQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else { session.ftsHits = []; return }
+        guard !q.isEmpty else {
+            session.ftsHits = []
+            session.ftsHasSearched = false
+            session.ftsLastQuery = ""
+            return
+        }
+        session.ftsIsSearching = true
+        session.ftsLastQuery = q
+        defer { session.ftsIsSearching = false }
+        let maxIndex: Int? = session.ftsReadOnlyScope ? maxReadChapterIndex : nil
         if let urls = try? await container.libraryStore.fts.searchChapterURLs(
             bookUrl: activeBook.bookUrl,
             query: q,
-            limit: 40,
-            maxChapterIndex: session.currentIndex,
+            limit: 60,
+            maxChapterIndex: maxIndex,
             orderByRelevance: true
         ) {
-            let urlSet = Set(urls)
-            session.ftsHits = session.chapters.filter { urlSet.contains($0.url) }
+            var chapterByURL: [String: PureReadChapter] = [:]
+            chapterByURL.reserveCapacity(session.chapters.count)
+            for ch in session.chapters where chapterByURL[ch.url] == nil {
+                chapterByURL[ch.url] = ch
+            }
+            // 严格保留 FTS5 BM25 相关性排序，不再按目录顺序覆写
+            session.ftsHits = urls.compactMap { chapterByURL[$0] }
+        } else {
+            session.ftsHits = []
         }
+        session.ftsHasSearched = true
+    }
+
+    private func findKeywordRange(in text: String, query: String) -> NSRange? {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !text.isEmpty else { return nil }
+        let ns = text as NSString
+        let direct = ns.range(of: trimmed, options: [.caseInsensitive])
+        if direct.location != NSNotFound, direct.length > 0 {
+            return direct
+        }
+        let foldedText = PureReadCJKFolder.foldSimplifiedLengthPreserving(text) as NSString
+        let foldedQuery = PureReadCJKFolder.foldSimplifiedLengthPreserving(trimmed)
+        if foldedText.length == ns.length {
+            let foldedFound = foldedText.range(of: foldedQuery, options: [.caseInsensitive])
+            if foldedFound.location != NSNotFound, foldedFound.length > 0 {
+                return foldedFound
+            }
+        }
+        let tokens = trimmed.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }
+        for token in tokens {
+            let r = ns.range(of: token, options: [.caseInsensitive])
+            if r.location != NSNotFound, r.length > 0 {
+                return r
+            }
+            if foldedText.length == ns.length {
+                let fr = foldedText.range(of: PureReadCJKFolder.foldSimplifiedLengthPreserving(token), options: [.caseInsensitive])
+                if fr.location != NSNotFound, fr.length > 0 {
+                    return fr
+                }
+            }
+        }
+        return nil
     }
 
     // MARK: - 滚动阻尼跨章、熔断透明提示、EPUB 气泡脚注、聚光灯与 AI 正则净化辅助
@@ -7942,7 +8658,9 @@ struct PureReadReaderView: View {
     }
 
     private func scrollChapterEndPill(nextIndex: Int) -> AnyView {
-        let nextTitle = session.chapters.indices.contains(nextIndex) ? session.chapters[nextIndex].title : "下一章"
+        let nextTitle = session.chapters.indices.contains(nextIndex)
+            ? applyTitleReplaceRules(session.chapters[nextIndex].title)
+            : "下一章"
         return AnyView(
             VStack {
                 Spacer()
@@ -8061,22 +8779,29 @@ struct PureReadReaderView: View {
         let expectedBookUrl = activeBook.bookUrl
         let expectedChapterIndex = session.currentIndex
         let cleanAlt = alt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isLocalBook = activeBook.isLocal
         Task {
-            if let data = await container.localBookStore.loadBookImageData(bookUrl: expectedBookUrl, filename: filename),
-               let img = UIImage(data: data) {
-                guard !Task.isCancelled,
-                      activeBook.bookUrl == expectedBookUrl,
-                      session.currentIndex == expectedChapterIndex else { return }
+            var resolvedImage: UIImage? = nil
+            if isLocalBook,
+               !filename.lowercased().hasPrefix("http://"),
+               !filename.lowercased().hasPrefix("https://"),
+               let data = await container.localBookStore.loadBookImageData(bookUrl: expectedBookUrl, filename: filename) {
+                resolvedImage = UIImage(data: data)
+            }
+            if resolvedImage == nil {
+                resolvedImage = await PureReadInlineImageCache.shared.loadFullResolutionImage(token: filename)
+            }
+            guard !Task.isCancelled,
+                  activeBook.bookUrl == expectedBookUrl,
+                  session.currentIndex == expectedChapterIndex else { return }
+            if let img = resolvedImage {
                 session.lightboxImage = img
                 session.lightboxCaption = cleanAlt
                 withAnimation(PRMotion.standard) {
                     session.showLightbox = true
                 }
             } else {
-                guard !Task.isCancelled,
-                      activeBook.bookUrl == expectedBookUrl,
-                      session.currentIndex == expectedChapterIndex else { return }
-                Toast.show("插图文件缺失或无法显示", kind: .warning)
+                Toast.show("插图文件缺失或无法加载", kind: .warning)
             }
         }
     }
@@ -8520,7 +9245,7 @@ struct PureReadReaderView: View {
                     Button {
                         session.reentryDismissTask?.cancel()
                         session.reentryGapDays = nil
-                        companion = .init(opening: .recap)
+                        openCompanion(opening: .recap)
                     } label: {
                         HStack(spacing: 6) {
                             Image(systemName: isDeepCatchUp ? "clock.arrow.circlepath" : "sparkles")
@@ -8578,10 +9303,10 @@ struct PureReadReaderView: View {
                     Button {
                         session.showBookCompletionNudge = false
                         session.bookCompletionNudgeDismissedForBook = true
-                        companion = .init(opening: .completion)
+                        session.showBookEndPage = true
                     } label: {
                         HStack(spacing: 6) {
-                            Text("已读完本书 · 查看全书解读")
+                            Text("已读完本书 · 查看完结纪念")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(theme.textColor)
                                 .lineLimit(1)

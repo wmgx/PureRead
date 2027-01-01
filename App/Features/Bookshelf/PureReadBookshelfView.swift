@@ -1,7 +1,8 @@
 import LocalAuthentication
+import PureReadLibrary
+import PureReadModels
 import SwiftUI
 import UniformTypeIdentifiers
-import PureReadModels
 
 /// 书架主视图：支持全部/在读/想读/搁置/已读完/本地 + 自定义书架分组、私密书架、远程目录更新徽章、4 种布局、多维排序与完整批量管理。
 struct PureReadBookshelfView: View {
@@ -43,9 +44,21 @@ struct PureReadBookshelfView: View {
     @AppStorage("pureread.bookshelfLayout") private var layoutRaw = LayoutStyle.grid3.rawValue
     @AppStorage("pureread.bookshelfSort") private var sortModeRaw = SortMode.recentRead.rawValue
     @AppStorage("pureread.autoRefreshShelfOnLaunch") private var autoRefreshShelfOnLaunch = false
+    @AppStorage("pureread.bookshelfShowTodayReadingBar") private var showTodayReadingBar = true
+    @AppStorage("pureread.dailyGoalMinutes") private var dailyGoalMinutes: Int = 30
 
-    @State private var filter: Filter = .all
-    @State private var activeGroupID: Int64? = nil
+    @State private var filter: Filter = {
+        let raw = UserDefaults.standard.string(forKey: "pureread.bookshelfFilterRaw") ?? ""
+        return Filter(rawValue: raw) ?? .all
+    }()
+    @State private var activeGroupID: Int64? = {
+        let raw = UserDefaults.standard.object(forKey: "pureread.bookshelfActiveGroupID") as? Int64
+            ?? (UserDefaults.standard.object(forKey: "pureread.bookshelfActiveGroupID") as? Int).map(Int64.init)
+        return (raw ?? 0) > 0 ? raw : nil
+    }()
+    @State private var todayStatsSummary: (minutes: Int, streakDays: Int)? = nil
+    @State private var showChaseUpdatesSheet = false
+    @State private var showTodayStatsSheet = false
     @State private var query = ""
     @State private var showSearchBar = false
     @FocusState private var shelfSearchFocused: Bool
@@ -56,6 +69,7 @@ struct PureReadBookshelfView: View {
     @State private var showSourcesManager = false
     @State private var showGroupManager = false
     @State private var showPrivateShelf = false
+    @State private var showRecentlyDeletedSheet = false
     @State private var showBatchGroupSheet = false
     @State private var showBatchDeleteConfirm = false
     @State private var pendingDeleteBook: PureReadBook? = nil
@@ -205,6 +219,25 @@ struct PureReadBookshelfView: View {
 
                 Section {
                     Button {
+                        showChaseUpdatesSheet = true
+                    } label: {
+                        let updateCount = container.books.filter { !$0.isLocal && $0.unreadUpdateCount > 0 }.count
+                        Label(
+                            updateCount > 0 ? "追更与更新（\(updateCount)）" : "追更与更新",
+                            systemImage: updateCount > 0 ? "bell.badge.fill" : "bell"
+                        )
+                    }
+
+                    Button {
+                        showTodayReadingBar.toggle()
+                    } label: {
+                        Label(
+                            showTodayReadingBar ? "隐藏顶部阅读时长条" : "显示顶部阅读时长条",
+                            systemImage: showTodayReadingBar ? "eye.slash" : "chart.bar"
+                        )
+                    }
+
+                    Button {
                         showGroupManager = true
                     } label: {
                         Label("书架分组管理", systemImage: "folder")
@@ -216,6 +249,16 @@ struct PureReadBookshelfView: View {
                         Label(
                             container.privateBooks.isEmpty ? "私密书架" : "私密书架（\(container.privateBooks.count)）",
                             systemImage: "lock.shield"
+                        )
+                    }
+
+                    Button {
+                        showRecentlyDeletedSheet = true
+                    } label: {
+                        let publicDeletedCount = container.recentlyDeletedBooks.filter { !$0.book.isPrivate }.count
+                        Label(
+                            publicDeletedCount == 0 ? "最近删除" : "最近删除（\(publicDeletedCount)）",
+                            systemImage: "trash"
                         )
                     }
 
@@ -260,9 +303,24 @@ struct PureReadBookshelfView: View {
             .background(ReadingTheme.canvas.ignoresSafeArea())
             .readingHideNavBar(when: horizontalSizeClass != .regular)
             .task {
+                await refreshTodayStatsSummary()
                 guard autoRefreshShelfOnLaunch, !didAutoRefreshOnLaunch, !container.books.isEmpty else { return }
                 didAutoRefreshOnLaunch = true
                 _ = await container.checkBookUpdates()
+            }
+            .onAppear {
+                Task { await refreshTodayStatsSummary() }
+            }
+            .onChange(of: filter) { newFilter in
+                UserDefaults.standard.set(newFilter.rawValue, forKey: "pureread.bookshelfFilterRaw")
+            }
+            .onChange(of: activeGroupID) { newGroupID in
+                UserDefaults.standard.set(Int(newGroupID ?? 0), forKey: "pureread.bookshelfActiveGroupID")
+            }
+            .onChange(of: container.bookGroups) { groups in
+                if let current = activeGroupID, !groups.contains(where: { $0.id == current }) {
+                    activeGroupID = nil
+                }
             }
             .onChange(of: layoutRaw) { newVal in
                 if let style = LayoutStyle(rawValue: newVal) {
@@ -323,6 +381,11 @@ struct PureReadBookshelfView: View {
                     searchBar
                 }
 
+                if showTodayReadingBar && !isSelecting && query.isEmpty,
+                   let today = todayStatsSummary {
+                    todayReadingStripBar(minutes: today.minutes, streakDays: today.streakDays)
+                }
+
                 if !container.books.isEmpty {
                     if activeGroupID == nil && filter == .all && query.isEmpty && !isSelecting,
                        let recent = filteredBooks.lazy.filter({ $0.lastReadAt != nil }).max(by: {
@@ -369,29 +432,33 @@ struct PureReadBookshelfView: View {
                     set: { if !$0 { pendingDeleteBook = nil } }
                 ), titleVisibility: .visible) {
                     if let target = pendingDeleteBook {
-                        Button("删除《\(target.name)》", role: .destructive) {
+                        Button("移入最近删除", role: .destructive) {
                             pendingDeleteBook = nil
-                            Task { await container.deleteBook(target) }
+                            Task {
+                                await container.deleteBook(target)
+                                Toast.show("已移入「最近删除」，30 天内可恢复")
+                            }
                         }
                     }
                     Button("取消", role: .cancel) { pendingDeleteBook = nil }
                 } message: {
                     if let target = pendingDeleteBook {
-                        Text("将从书架移除《\(target.name)》及其本地缓存记录。")
+                        Text("《\(target.name)》将移入「最近删除」，30 天内可在书架右上角菜单中无损恢复。")
                     }
                 }
-                .confirmationDialog("批量删除书籍", isPresented: $showBatchDeleteConfirm, titleVisibility: .visible) {
-                    Button("删除所选 \(selectedURLs.count) 本书籍", role: .destructive) {
+                .confirmationDialog("批量移出书架", isPresented: $showBatchDeleteConfirm, titleVisibility: .visible) {
+                    Button("移出所选 \(selectedURLs.count) 本书籍", role: .destructive) {
                         let targets = container.books.filter { selectedURLs.contains($0.bookUrl) }
                         Task {
-                            for b in targets { await container.deleteBook(b) }
+                            await container.batchDeleteBooks(targets)
                             isSelecting = false
                             selectedURLs.removeAll()
+                            Toast.show("已将 \(targets.count) 本书移入「最近删除」")
                         }
                     }
                     Button("取消", role: .cancel) {}
                 } message: {
-                    Text("将从书架移除所选书籍及其本地缓存记录，删除后不可恢复。")
+                    Text("所选书籍将移入「最近删除」，30 天内可随时恢复，阅读进度与本地文件将保留。")
                 }
     }
 
@@ -451,6 +518,32 @@ struct PureReadBookshelfView: View {
                     }
                     .environmentObject(container)
                 }
+                .sheet(isPresented: $showRecentlyDeletedSheet) {
+                    PureReadRecentlyDeletedBooksSheet()
+                        .environmentObject(container)
+                }
+                .sheet(isPresented: $showChaseUpdatesSheet, onDismiss: {
+                    if let next = pendingReaderBook {
+                        pendingReaderBook = nil
+                        activeBook = next
+                    }
+                }) {
+                    PureReadChaseUpdatesSheet { target in
+                        pendingReaderBook = target
+                        showChaseUpdatesSheet = false
+                    }
+                    .environmentObject(container)
+                }
+                .sheet(isPresented: $showTodayStatsSheet) {
+                    ReadingNavigationStack {
+                        PureReadStatisticsView()
+                            .toolbar {
+                                ToolbarItem(placement: .confirmationAction) {
+                                    Button("完成") { showTodayStatsSheet = false }
+                                }
+                            }
+                    }
+                }
                 .sheet(isPresented: $showBatchGroupSheet) {
                     batchGroupPickerSheet
                 }
@@ -475,9 +568,9 @@ struct PureReadBookshelfView: View {
                 .readingPushDestination(item: $activeBook) { book in
                     switch book.kind {
                     case .localPDF:
-                        PureReadPDFReaderView(book: book).environmentObject(container)
+                        PureReadPDFReaderView(book: book, usesNavigationPush: true).environmentObject(container)
                     case .localComic:
-                        PureReadComicReaderView(book: book).environmentObject(container)
+                        PureReadComicReaderView(book: book, usesNavigationPush: true).environmentObject(container)
                     default:
                         PureReadReaderView(book: book, usesNavigationPush: true).environmentObject(container)
                     }
@@ -670,13 +763,87 @@ struct PureReadBookshelfView: View {
         .padding(.bottom, 22)
     }
 
+    private func refreshTodayStatsSummary() async {
+        let snap = await container.statsStore.snapshot()
+        todayStatsSummary = (snap.todaySeconds / 60, snap.currentStreakDays)
+    }
+
+    private func todayReadingStripBar(minutes: Int, streakDays: Int) -> some View {
+        let goal = max(1, dailyGoalMinutes)
+        let ratio = min(1.0, Double(minutes) / Double(goal))
+        return Button {
+            PRHaptics.selection()
+            showTodayStatsSheet = true
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: ratio >= 1 ? "checkmark.seal.fill" : "clock")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(ratio >= 1 ? ReadingTheme.statusHealthy : ReadingTheme.accent)
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Text("今日已读 \(minutes) / \(goal) 分钟")
+                            .font(.caption.weight(.medium).monospacedDigit())
+                            .foregroundStyle(ReadingTheme.ink)
+                        if streakDays > 0 {
+                            Text("· 连续 \(streakDays) 天")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(ReadingTheme.secondaryInk)
+                        }
+                        Spacer(minLength: 4)
+                        Text("\(Int((ratio * 100).rounded()))%")
+                            .font(.caption2.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(ratio >= 1 ? ReadingTheme.statusHealthy : ReadingTheme.secondaryInk)
+                    }
+                    GeometryReader { g in
+                        ZStack(alignment: .leading) {
+                            Capsule()
+                                .fill(ReadingTheme.separator.opacity(0.45))
+                            Capsule()
+                                .fill(ratio >= 1 ? ReadingTheme.statusHealthy : ReadingTheme.accent)
+                                .frame(width: max(4, g.size.width * ratio))
+                        }
+                    }
+                    .frame(height: 4)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .padding(.horizontal, PRSpacing.page)
+            .padding(.bottom, PRSpacing.sm)
+        }
+        .buttonStyle(PureReadPressStyle(scale: 0.99))
+    }
+
     private var sectionSummaryRow: some View {
-        HStack(alignment: .center, spacing: 8) {
+        let updatedCount = container.books.filter { !$0.isLocal && $0.unreadUpdateCount > 0 }.count
+        return HStack(alignment: .center, spacing: 8) {
             VStack(alignment: .leading, spacing: 4) {
-                Text(activeSectionTitle)
-                    .font(.system(.title3, design: .serif).weight(.semibold))
-                    .foregroundStyle(ReadingTheme.ink)
-                    .accessibilityAddTraits(.isHeader)
+                HStack(spacing: 8) {
+                    Text(activeSectionTitle)
+                        .font(.system(.title3, design: .serif).weight(.semibold))
+                        .foregroundStyle(ReadingTheme.ink)
+                        .accessibilityAddTraits(.isHeader)
+                    if updatedCount > 0 {
+                        Button {
+                            PRHaptics.selection()
+                            showChaseUpdatesSheet = true
+                        } label: {
+                            HStack(spacing: 3) {
+                                Circle()
+                                    .fill(ReadingTheme.coral)
+                                    .frame(width: 6, height: 6)
+                                Text("\(updatedCount) 本更新")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(ReadingTheme.coral)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(ReadingTheme.coral.opacity(0.12), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
                 Text("\(filteredBooks.count) 本 · \(sortMode.rawValue)")
                     .font(.caption)
                     .foregroundStyle(ReadingTheme.secondaryInk)
@@ -976,7 +1143,7 @@ struct PureReadBookshelfView: View {
                 Button {
                     let targets = container.books.filter { selectedURLs.contains($0.bookUrl) }
                     Task {
-                        for b in targets { await container.togglePin(b) }
+                        await container.batchTogglePin(targets)
                         isSelecting = false
                         selectedURLs.removeAll()
                     }
@@ -995,7 +1162,7 @@ struct PureReadBookshelfView: View {
                 Button {
                     let targets = container.books.filter { selectedURLs.contains($0.bookUrl) }
                     Task {
-                        for b in targets { await container.setBookStatus(b, status: .finished) }
+                        await container.batchSetBookStatus(targets, status: .finished)
                         Toast.show("已标记 \(targets.count) 本为已读完")
                         isSelecting = false
                         selectedURLs.removeAll()
@@ -1044,7 +1211,7 @@ struct PureReadBookshelfView: View {
                 Button("移出所有自定义分组") {
                     let targets = container.books.filter { selectedURLs.contains($0.bookUrl) }
                     Task {
-                        for b in targets { await container.assignBookGroup(b, groupMask: 0) }
+                        await container.batchAssignBookGroup(targets, addGroupBit: nil)
                         showBatchGroupSheet = false
                         isSelecting = false
                         selectedURLs.removeAll()
@@ -1055,9 +1222,7 @@ struct PureReadBookshelfView: View {
                     Button {
                         let targets = container.books.filter { selectedURLs.contains($0.bookUrl) }
                         Task {
-                            for b in targets {
-                                await container.assignBookGroup(b, groupMask: b.groupMask | group.id)
-                            }
+                            await container.batchAssignBookGroup(targets, addGroupBit: group.id)
                             showBatchGroupSheet = false
                             isSelecting = false
                             selectedURLs.removeAll()
@@ -1216,6 +1381,8 @@ struct PureReadBookGroupManagerSheet: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var container: PureReadAppContainer
     @State private var newGroupName = ""
+    @State private var renamingGroup: PureReadBookGroup? = nil
+    @State private var renameText = ""
 
     var body: some View {
         ReadingNavigationStack {
@@ -1242,7 +1409,7 @@ struct PureReadBookGroupManagerSheet: View {
                     }
                 }
 
-                Section("已有分组（\(container.bookGroups.count)）") {
+                Section {
                     if container.bookGroups.isEmpty {
                         Text("暂无自定义分组")
                             .font(.subheadline)
@@ -1257,22 +1424,58 @@ struct PureReadBookGroupManagerSheet: View {
                                     .font(.caption.monospacedDigit())
                                     .foregroundStyle(ReadingTheme.secondaryInk)
                             }
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                renamingGroup = group
+                                renameText = group.name
+                            }
                             .swipeActions(edge: .trailing) {
                                 Button(role: .destructive) {
                                     container.deleteBookGroup(id: group.id)
                                 } label: {
                                     Label("删除", systemImage: "trash")
                                 }
+                                Button {
+                                    renamingGroup = group
+                                    renameText = group.name
+                                } label: {
+                                    Label("重命名", systemImage: "pencil")
+                                }
+                                .tint(ReadingTheme.accent)
                             }
                         }
+                        .onMove { offsets, toOffset in
+                            container.moveBookGroups(fromOffsets: offsets, toOffset: toOffset)
+                        }
                     }
+                } header: {
+                    Text("已有分组（\(container.bookGroups.count)，点击可重命名，编辑模式可排序）")
                 }
             }
             .navigationTitle("书架分组管理")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    if !container.bookGroups.isEmpty {
+                        EditButton()
+                    }
+                }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") { dismiss() }
+                }
+            }
+            .alert("重命名分组", isPresented: Binding(
+                get: { renamingGroup != nil },
+                set: { if !$0 { renamingGroup = nil } }
+            )) {
+                TextField("分组名称", text: $renameText)
+                Button("取消", role: .cancel) { renamingGroup = nil }
+                Button("保存") {
+                    if let target = renamingGroup,
+                       container.renameBookGroup(id: target.id, newName: renameText) {
+                        Toast.show("已重命名分组")
+                    }
+                    renamingGroup = nil
                 }
             }
         }
@@ -1365,13 +1568,486 @@ struct PureReadPrivateBookshelfSheet: View {
                 set: { if !$0 { pendingDeleteBook = nil } }
             ), titleVisibility: .visible) {
                 if let target = pendingDeleteBook {
-                    Button("删除《\(target.name)》", role: .destructive) {
+                    Button("移入最近删除", role: .destructive) {
                         pendingDeleteBook = nil
-                        Task { await container.deleteBook(target) }
+                        Task {
+                            await container.deleteBook(target)
+                            Toast.show("已移入「最近删除」，30 天内可恢复")
+                        }
                     }
                 }
                 Button("取消", role: .cancel) { pendingDeleteBook = nil }
             }
         }
+    }
+}
+
+// MARK: - 最近删除回收站
+
+struct PureReadRecentlyDeletedBooksSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var container: PureReadAppContainer
+    @State private var pendingPermanentDelete: PureReadDeletedBookRecord? = nil
+    @State private var showEmptyConfirm = false
+    @State private var isPrivateUnlocked = false
+
+    private var publicRecords: [PureReadDeletedBookRecord] {
+        container.recentlyDeletedBooks.filter { !$0.book.isPrivate }
+    }
+
+    private var privateRecords: [PureReadDeletedBookRecord] {
+        container.recentlyDeletedBooks.filter { $0.book.isPrivate }
+    }
+
+    private var visibleRecords: [PureReadDeletedBookRecord] {
+        isPrivateUnlocked ? container.recentlyDeletedBooks : publicRecords
+    }
+
+    var body: some View {
+        ReadingNavigationStack {
+            Group {
+                if visibleRecords.isEmpty {
+                    VStack(spacing: 12) {
+                        Image(systemName: "trash")
+                            .font(.largeTitle)
+                            .foregroundStyle(ReadingTheme.secondaryInk)
+                        Text("最近删除为空")
+                            .font(.subheadline.weight(.medium))
+                        Text("从书架移除的书籍会在此保留 \(PureReadDeletedBookRecord.retentionDays) 天，期间可无损恢复阅读进度、书签与本地文件。")
+                            .font(.caption)
+                            .foregroundStyle(ReadingTheme.secondaryInk)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 32)
+                        if !isPrivateUnlocked && !privateRecords.isEmpty {
+                            Button {
+                                Task { await authenticatePrivateTrash() }
+                            } label: {
+                                Label("验证身份查看私密已删书籍", systemImage: "lock.shield")
+                                    .font(.caption.weight(.medium))
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(ReadingTheme.accent)
+                            .padding(.top, 4)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    List {
+                        Section {
+                            ForEach(visibleRecords) { record in
+                                deletedBookRow(record)
+                            }
+                        } footer: {
+                            Text("书籍将在移入「最近删除」满 \(PureReadDeletedBookRecord.retentionDays) 天后自动彻底清理。")
+                        }
+                        if !isPrivateUnlocked && !privateRecords.isEmpty {
+                            Section {
+                                Button {
+                                    Task { await authenticatePrivateTrash() }
+                                } label: {
+                                    HStack(spacing: 10) {
+                                        Image(systemName: "lock.shield")
+                                            .foregroundStyle(ReadingTheme.accent)
+                                        Text("验证身份查看私密已删书籍")
+                                            .font(.subheadline)
+                                            .foregroundStyle(ReadingTheme.ink)
+                                        Spacer()
+                                        Image(systemName: "chevron.right")
+                                            .font(.caption2)
+                                            .foregroundStyle(ReadingTheme.secondaryInk)
+                                    }
+                                }
+                            } footer: {
+                                Text("私密书架已删除书籍默认隐藏，需通过面容 ID / 密码验证后方可查看与恢复。")
+                            }
+                        }
+                    }
+                    .listStyle(.insetGrouped)
+                    .prFormBackground()
+                }
+            }
+            .navigationTitle("最近删除")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("完成") { dismiss() }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    if !visibleRecords.isEmpty {
+                        Menu {
+                            Button {
+                                Task {
+                                    let restored = await container.restoreAllDeletedBooks(includePrivate: isPrivateUnlocked)
+                                    Toast.show("已恢复 \(restored) 本书籍")
+                                }
+                            } label: {
+                                Label("全部恢复到书架", systemImage: "arrow.uturn.left")
+                            }
+                            Button(role: .destructive) {
+                                showEmptyConfirm = true
+                            } label: {
+                                Label("清空最近删除", systemImage: "trash.slash")
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis.circle")
+                        }
+                    }
+                }
+            }
+            .confirmationDialog("彻底删除书籍", isPresented: Binding(
+                get: { pendingPermanentDelete != nil },
+                set: { if !$0 { pendingPermanentDelete = nil } }
+            ), titleVisibility: .visible) {
+                if let target = pendingPermanentDelete {
+                    Button("彻底删除《\(target.book.name)》", role: .destructive) {
+                        pendingPermanentDelete = nil
+                        Task {
+                            await container.permanentlyDeleteFromTrash(target)
+                            Toast.show("已彻底删除《\(target.book.name)》")
+                        }
+                    }
+                }
+                Button("取消", role: .cancel) { pendingPermanentDelete = nil }
+            } message: {
+                Text("彻底删除后将同时移除该书的离线下载、本地文件与伴读数据，且不可恢复。")
+            }
+            .confirmationDialog("清空最近删除", isPresented: $showEmptyConfirm, titleVisibility: .visible) {
+                Button("彻底删除全部 \(visibleRecords.count) 本书", role: .destructive) {
+                    Task {
+                        await container.emptyRecentlyDeletedBooks(includePrivate: isPrivateUnlocked)
+                        Toast.show("已清空最近删除")
+                    }
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("将彻底清除当前列表中的全部书籍及其离线缓存与本地文件，此操作不可恢复。")
+            }
+        }
+    }
+
+    private func authenticatePrivateTrash() async {
+        let context = LAContext()
+        var error: NSError?
+        if context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error) {
+            let passed = (try? await context.evaluatePolicy(
+                .deviceOwnerAuthentication,
+                localizedReason: "验证身份以查看和恢复私密书架已删除书籍"
+            )) ?? false
+            if passed {
+                isPrivateUnlocked = true
+            }
+        } else {
+            isPrivateUnlocked = true
+        }
+    }
+
+    private func deletedBookRow(_ record: PureReadDeletedBookRecord) -> some View {
+        let remaining = record.remainingDays()
+        let progressText: String = {
+            if record.book.totalChapters > 0 {
+                return "第 \(record.book.currentChapterIndex + 1)/\(record.book.totalChapters) 章"
+            }
+            return record.book.kind.isLocal ? "本地书籍" : "在线书源"
+        }()
+
+        return HStack(spacing: 12) {
+            PureReadBookCoverView(
+                title: record.book.name,
+                author: record.book.author,
+                coverURL: record.book.resolvedCoverUrl,
+                cornerRadius: 4
+            )
+            .frame(width: 40, height: 56)
+            .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(record.book.name)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(ReadingTheme.ink)
+                        .lineLimit(1)
+                    if record.book.isPrivate {
+                        Image(systemName: "lock.fill")
+                            .font(.caption2)
+                            .foregroundStyle(ReadingTheme.secondaryInk)
+                    }
+                }
+                Text("\(record.book.author.isEmpty ? "未知作者" : record.book.author) · \(progressText)")
+                    .font(.caption)
+                    .foregroundStyle(ReadingTheme.secondaryInk)
+                    .lineLimit(1)
+                Text(remaining > 0 ? "还剩 \(remaining) 天自动清理" : "即将自动清理")
+                    .font(.caption2)
+                    .foregroundStyle(ReadingTheme.tertiaryInk)
+            }
+
+            Spacer(minLength: 8)
+
+            Button("恢复") {
+                PRHaptics.selection()
+                Task {
+                    if await container.restoreDeletedBook(record) {
+                        Toast.show("已恢复《\(record.book.name)》")
+                    }
+                }
+            }
+            .font(.caption.weight(.semibold))
+            .buttonStyle(.bordered)
+            .tint(ReadingTheme.accent)
+        }
+        .padding(.vertical, 2)
+        .swipeActions(edge: .leading) {
+            Button {
+                Task {
+                    if await container.restoreDeletedBook(record) {
+                        Toast.show("已恢复《\(record.book.name)》")
+                    }
+                }
+            } label: {
+                Label("恢复", systemImage: "arrow.uturn.left")
+            }
+            .tint(.blue)
+        }
+        .swipeActions(edge: .trailing) {
+            Button(role: .destructive) {
+                pendingPermanentDelete = record
+            } label: {
+                Label("彻底删除", systemImage: "trash")
+            }
+        }
+    }
+}
+
+// MARK: - 追更与更新聚合视图
+
+struct PureReadChaseUpdatesSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var container: PureReadAppContainer
+    let onOpenBook: (PureReadBook) -> Void
+    @State private var isBatchDownloading = false
+
+    private var onlineBooks: [PureReadBook] {
+        container.books
+            .filter { !$0.isLocal }
+            .sorted { lhs, rhs in
+                if (lhs.unreadUpdateCount > 0) != (rhs.unreadUpdateCount > 0) {
+                    return lhs.unreadUpdateCount > 0
+                }
+                let lt = lhs.latestCheckedAt ?? lhs.lastReadAt ?? lhs.addedAt
+                let rt = rhs.latestCheckedAt ?? rhs.lastReadAt ?? rhs.addedAt
+                return lt > rt
+            }
+    }
+
+    private var updatedBooks: [PureReadBook] {
+        onlineBooks.filter { $0.unreadUpdateCount > 0 }
+    }
+
+    private var upToDateBooks: [PureReadBook] {
+        onlineBooks.filter { $0.unreadUpdateCount == 0 }
+    }
+
+    var body: some View {
+        ReadingNavigationStack {
+            Group {
+                if onlineBooks.isEmpty {
+                    VStack(spacing: 10) {
+                        Image(systemName: "bell.slash")
+                            .font(.largeTitle)
+                            .foregroundStyle(ReadingTheme.secondaryInk)
+                        Text("暂无在线追更书籍")
+                            .font(.subheadline.weight(.medium))
+                        Text("从书源添加连载小说到书架后，可在此集中查看章节更新并一键缓存新章节。")
+                            .font(.caption)
+                            .foregroundStyle(ReadingTheme.secondaryInk)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 32)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    List {
+                        Section {
+                            Toggle("后台静默追更提醒通知", isOn: Binding(
+                                get: { UserDefaults.standard.bool(forKey: "pureread.notifyBookUpdates") },
+                                set: { enabled in
+                                    UserDefaults.standard.set(enabled, forKey: "pureread.notifyBookUpdates")
+                                    if enabled {
+                                        Task {
+                                            let granted = await container.requestUpdateNotificationAuthorization()
+                                            if !granted {
+                                                UserDefaults.standard.set(false, forKey: "pureread.notifyBookUpdates")
+                                                Toast.show("请在系统设置中开启通知权限", kind: .warning)
+                                            } else {
+                                                PureReadAppContainer.scheduleShelfRefreshBackgroundTask()
+                                                Toast.show("已开启后台追更通知")
+                                            }
+                                        }
+                                    }
+                                }
+                            ))
+                            .tint(ReadingTheme.toggleTint)
+                        }
+
+                        if !updatedBooks.isEmpty {
+                            Section {
+                                ForEach(updatedBooks) { book in
+                                    chaseRow(book, hasUpdate: true)
+                                }
+                            } header: {
+                                HStack {
+                                    Text("有新章节（\(updatedBooks.count) 本）")
+                                    Spacer()
+                                    Button {
+                                        Task { await downloadAllUpdatedBooks() }
+                                    } label: {
+                                        Text(isBatchDownloading ? "下载中…" : "一键缓存全部新章")
+                                            .font(.caption.weight(.semibold))
+                                    }
+                                    .disabled(isBatchDownloading)
+                                }
+                            }
+                        }
+
+                        if !upToDateBooks.isEmpty {
+                            Section("追更清单（\(upToDateBooks.count) 本已同步）") {
+                                ForEach(upToDateBooks) { book in
+                                    chaseRow(book, hasUpdate: false)
+                                }
+                            }
+                        }
+                    }
+                    .listStyle(.insetGrouped)
+                    .prFormBackground()
+                }
+            }
+            .navigationTitle("追更与更新")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("完成") { dismiss() }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        Task {
+                            let count = await container.checkBookUpdates()
+                            Toast.show(count > 0 ? "发现 \(count) 本书籍有新章节" : "追更目录已是最新")
+                        }
+                    } label: {
+                        if container.isCheckingUpdates {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                    }
+                    .disabled(container.isCheckingUpdates || onlineBooks.isEmpty)
+                    .accessibilityLabel("检查追更更新")
+                }
+            }
+        }
+    }
+
+    private func chaseRow(_ book: PureReadBook, hasUpdate: Bool) -> some View {
+        HStack(spacing: 12) {
+            Button {
+                onOpenBook(book)
+            } label: {
+                HStack(spacing: 12) {
+                    PureReadBookCoverView(
+                        title: book.name,
+                        author: book.author,
+                        coverURL: book.resolvedCoverUrl,
+                        cornerRadius: 4
+                    )
+                    .frame(width: 40, height: 56)
+                    .accessibilityHidden(true)
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Text(book.name)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(ReadingTheme.ink)
+                                .lineLimit(1)
+                            if hasUpdate {
+                                Text("+\(book.unreadUpdateCount) 章")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(ReadingTheme.coral, in: Capsule())
+                            }
+                        }
+                        if let latest = book.latestChapterTitle, !latest.isEmpty {
+                            Text("最新：\(latest)")
+                                .font(.caption)
+                                .foregroundStyle(ReadingTheme.secondaryInk)
+                                .lineLimit(1)
+                        }
+                        Text(chaseTimeSubtitle(for: book))
+                            .font(.caption2)
+                            .foregroundStyle(ReadingTheme.tertiaryInk)
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+
+            Spacer(minLength: 4)
+
+            if hasUpdate {
+                Button {
+                    Task { await downloadRecentChapters(for: book) }
+                } label: {
+                    Image(systemName: "arrow.down.circle")
+                        .font(.title3)
+                        .foregroundStyle(ReadingTheme.accent)
+                        .frame(width: 36, height: 36)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("下载最新章节")
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func chaseTimeSubtitle(for book: PureReadBook) -> String {
+        let progress = book.totalChapters > 0 ? "读至 \(book.currentChapterIndex + 1)/\(book.totalChapters) 章" : "连载中"
+        guard let checked = book.latestCheckedAt else { return progress }
+        let df = RelativeDateTimeFormatter()
+        df.locale = Locale(identifier: "zh_Hans")
+        df.unitsStyle = .short
+        return "\(progress) · \(df.localizedString(for: checked, relativeTo: Date()))检查"
+    }
+
+    private func downloadRecentChapters(for book: PureReadBook) async {
+        guard let chapters = try? await container.libraryStore.loadChapters(bookUrl: book.bookUrl),
+              !chapters.isEmpty else {
+            Toast.show("暂无可下载目录")
+            return
+        }
+        let start = max(0, min(book.currentChapterIndex, chapters.count - 1))
+        let count = max(book.unreadUpdateCount, chapters.count - start)
+        await container.startBookDownload(
+            book: book,
+            chapters: chapters,
+            scope: .fromChapter(startIndex: start, count: count)
+        )
+        Toast.show("已开始下载《\(book.name)》最新章节")
+    }
+
+    private func downloadAllUpdatedBooks() async {
+        isBatchDownloading = true
+        defer { isBatchDownloading = false }
+        let targets = updatedBooks
+        for book in targets {
+            guard let chapters = try? await container.libraryStore.loadChapters(bookUrl: book.bookUrl),
+                  !chapters.isEmpty else { continue }
+            let start = max(0, min(book.currentChapterIndex, chapters.count - 1))
+            let count = max(book.unreadUpdateCount, chapters.count - start)
+            await container.startBookDownload(
+                book: book,
+                chapters: chapters,
+                scope: .fromChapter(startIndex: start, count: count)
+            )
+        }
+        Toast.show("已批量加入 \(targets.count) 本书最新章节下载队列")
     }
 }

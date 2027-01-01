@@ -74,58 +74,85 @@ struct PureReadAISettingsAndUsageView: View {
             Text("将删除所有书籍的问答历史、章节笔记、书籍类型、本地使用事件与 AI 用量账本。章节笔记和书籍类型会在阅读时按需重新生成。")
         }
         .task {
-            let loadedConfig = await container.aiService.loadConfig()
-            let loadedKey = await container.aiService.loadAPIKey()
-            lastPersistedConfig = loadedConfig
-            lastPersistedAPIKey = loadedKey
+            let rawConfig = await container.aiService.loadConfig()
+            let rawKey = await container.aiService.loadAPIKey()
+            let loadedConfig = normalizedConfig(rawConfig)
+            let loadedKey = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            lastPersistedConfig = rawConfig
+            lastPersistedAPIKey = rawKey
             config = loadedConfig
             apiKey = loadedKey
-            hasPendingConfigSave = false
-            hasPendingAPIKeySave = false
+            hasPendingConfigSave = loadedConfig != rawConfig
+            hasPendingAPIKeySave = loadedKey != rawKey
             didLoadInitialState = true
+            if hasPendingConfigSave { await persistConfig(loadedConfig) }
+            if hasPendingAPIKeySave { await persistAPIKey(loadedKey) }
             if !loadedKey.isEmpty && availableModels.isEmpty {
                 await fetchModels(silent: true)
+            }
+        }
+        .onChange(of: focusedField) { newFocus in
+            guard didLoadInitialState else { return }
+            if newFocus != "接口地址" {
+                let trimmed = config.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+                if config.baseURL != trimmed { config.baseURL = trimmed }
+            }
+            if newFocus != "API Key" {
+                let trimmed = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                if apiKey != trimmed { apiKey = trimmed }
+            }
+            if newFocus != "问答模型" {
+                let trimmed = config.model.trimmingCharacters(in: .whitespacesAndNewlines)
+                if config.model != trimmed { config.model = trimmed }
+            }
+            if newFocus != "笔记模型" {
+                let trimmed = config.notesModel.trimmingCharacters(in: .whitespacesAndNewlines)
+                if config.notesModel != trimmed { config.notesModel = trimmed }
             }
         }
         .onChange(of: config) { newValue in
             guard didLoadInitialState else { return }
             testStatus = nil
             saveConfigTask?.cancel()
-            hasPendingConfigSave = newValue != lastPersistedConfig
+            let normalized = normalizedConfig(newValue)
+            hasPendingConfigSave = normalized != lastPersistedConfig
             guard hasPendingConfigSave else { return }
             saveConfigTask = Task {
                 try? await Task.sleep(nanoseconds: 350_000_000)
                 guard !Task.isCancelled else { return }
-                await persistConfig(newValue)
+                await persistConfig(normalized)
             }
         }
         .onChange(of: config.baseURL) { newValue in
             modelFetchError = nil
-            if newValue != lastPersistedConfig?.baseURL { availableModels = [] }
+            if newValue.trimmingCharacters(in: .whitespacesAndNewlines) != lastPersistedConfig?.baseURL {
+                availableModels = []
+            }
         }
         .onChange(of: apiKey) { newValue in
             modelFetchError = nil
             guard didLoadInitialState else { return }
             testStatus = nil
             saveAPIKeyTask?.cancel()
-            hasPendingAPIKeySave = newValue != lastPersistedAPIKey
+            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            hasPendingAPIKeySave = trimmed != lastPersistedAPIKey
             guard hasPendingAPIKeySave else { return }
             availableModels = []
             saveAPIKeyTask = Task {
                 try? await Task.sleep(nanoseconds: 350_000_000)
                 guard !Task.isCancelled else { return }
-                await persistAPIKey(newValue)
+                await persistAPIKey(trimmed)
             }
         }
         .onDisappear {
             saveConfigTask?.cancel()
             saveAPIKeyTask?.cancel()
             guard didLoadInitialState else { return }
-            let shouldSaveConfig = hasPendingConfigSave || config != lastPersistedConfig
-            let shouldSaveKey = hasPendingAPIKeySave || apiKey != lastPersistedAPIKey
+            let latestConfig = normalizedConfig(config)
+            let latestKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            let shouldSaveConfig = hasPendingConfigSave || latestConfig != lastPersistedConfig
+            let shouldSaveKey = hasPendingAPIKeySave || latestKey != lastPersistedAPIKey
             guard shouldSaveConfig || shouldSaveKey else { return }
-            let latestConfig = config
-            let latestKey = apiKey
             Task {
                 if shouldSaveConfig { await persistConfig(latestConfig) }
                 if shouldSaveKey { await persistAPIKey(latestKey) }
@@ -349,21 +376,33 @@ struct PureReadAISettingsAndUsageView: View {
 
     // MARK: - Actions
 
+    private func normalizedConfig(_ value: PureReadAIProviderConfig) -> PureReadAIProviderConfig {
+        var normalized = value
+        normalized.baseURL = value.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        normalized.model = value.model.trimmingCharacters(in: .whitespacesAndNewlines)
+        normalized.fastModel = value.fastModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        normalized.notesModel = value.notesModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        normalized.reasoningEffort = value.reasoningEffort.trimmingCharacters(in: .whitespacesAndNewlines)
+        return normalized
+    }
+
     private func persistAPIKey(_ value: String) async {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
-            try await container.aiService.saveAPIKey(value)
-            lastPersistedAPIKey = value
-            hasPendingAPIKeySave = apiKey != value
+            try await container.aiService.saveAPIKey(trimmed)
+            lastPersistedAPIKey = trimmed
+            hasPendingAPIKeySave = apiKey.trimmingCharacters(in: .whitespacesAndNewlines) != trimmed
         } catch {
             Toast.show("API Key保存失败，请重试", kind: .warning)
         }
     }
 
     private func persistConfig(_ value: PureReadAIProviderConfig) async {
+        let normalized = normalizedConfig(value)
         do {
-            try await container.aiService.saveConfig(value)
-            lastPersistedConfig = value
-            hasPendingConfigSave = config != value
+            try await container.aiService.saveConfig(normalized)
+            lastPersistedConfig = normalized
+            hasPendingConfigSave = normalizedConfig(config) != normalized
         } catch {
             Toast.show("AI 配置保存失败，请重试", kind: .warning)
         }
@@ -385,11 +424,12 @@ struct PureReadAISettingsAndUsageView: View {
         isLoadingModels = true
         modelFetchError = nil
         defer { isLoadingModels = false }
-        let requestedURL = config.baseURL
-        let requestedKey = apiKey
+        let requestedURL = config.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let requestedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
             let list = try await container.aiService.fetchAvailableModels(baseURL: requestedURL, apiKey: requestedKey)
-            guard requestedURL == config.baseURL, requestedKey == apiKey else { return }
+            guard requestedURL == config.baseURL.trimmingCharacters(in: .whitespacesAndNewlines),
+                  requestedKey == apiKey.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
             availableModels = list
             if config.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, let first = list.first {
                 config.model = first
@@ -398,7 +438,9 @@ struct PureReadAISettingsAndUsageView: View {
                 Toast.show(list.isEmpty ? "未返回可用对话模型" : "已获取 \(list.count) 个可用模型")
             }
         } catch {
-            if !silent, requestedURL == config.baseURL, requestedKey == apiKey {
+            if !silent,
+               requestedURL == config.baseURL.trimmingCharacters(in: .whitespacesAndNewlines),
+               requestedKey == apiKey.trimmingCharacters(in: .whitespacesAndNewlines) {
                 modelFetchError = interfaceError(error)
             }
         }
@@ -408,20 +450,22 @@ struct PureReadAISettingsAndUsageView: View {
         isTesting = true
         testStatus = nil
         defer { isTesting = false }
-        let testedConfig = config
-        let testedKey = apiKey
+        let testedConfig = normalizedConfig(config)
+        let testedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
             let ms = try await container.aiService.testConnection(
-                baseURL: config.baseURL,
-                apiKey: apiKey,
-                model: config.model,
-                reasoningEffort: config.reasoningEffort, temperature: config.temperature
+                baseURL: testedConfig.baseURL,
+                apiKey: testedKey,
+                model: testedConfig.model,
+                reasoningEffort: testedConfig.reasoningEffort, temperature: testedConfig.temperature
             )
-            guard testedConfig == config, testedKey == apiKey else { return }
-            testStatus = "连接正常 · \(config.model) · \(ms) ms"
+            guard testedConfig == normalizedConfig(config),
+                  testedKey == apiKey.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
+            testStatus = "连接正常 · \(testedConfig.model) · \(ms) ms"
             Toast.show("AI 接口连接正常（\(ms) ms）")
         } catch {
-            guard testedConfig == config, testedKey == apiKey else { return }
+            guard testedConfig == normalizedConfig(config),
+                  testedKey == apiKey.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
             testStatus = "连接失败：\(interfaceError(error))"
         }
     }

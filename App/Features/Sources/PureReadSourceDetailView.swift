@@ -45,6 +45,9 @@ struct PureReadSourceDetailView: View {
     }
 
     private var hasSavedCookie: Bool {
+        if let source, PureReadSourceAuthStore.shared.hasSavedAuth(for: source.bookSourceUrl) {
+            return true
+        }
         guard let header = source?.header else { return false }
         let parsed = PureReadSourceHeaderSanitizer.parseHeaders(header)
         return parsed.contains { PureReadSourceHeaderSanitizer.isSensitiveKey($0.key) && !$0.value.isEmpty }
@@ -232,11 +235,23 @@ struct PureReadSourceDetailView: View {
             HStack {
                 Text("域名")
                 Spacer()
-                Text(source.host.isEmpty ? source.bookSourceUrl : source.host)
+                let hostText = manager.displayHost(for: source)
+                Text(hostText.isEmpty ? source.bookSourceUrl : hostText)
                     .font(.caption)
                     .foregroundStyle(ReadingTheme.secondaryInk)
                     .lineLimit(1)
                     .truncationMode(.middle)
+            }
+
+            let sameNameCount = manager.sameNameCount(for: source.bookSourceUrl)
+            if sameNameCount > 1 {
+                HStack {
+                    Text("同名书源")
+                    Spacer()
+                    Text("共 \(sameNameCount) 条（含当前）")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(ReadingTheme.secondaryInk)
+                }
             }
 
             HStack(alignment: .top) {
@@ -294,6 +309,7 @@ struct PureReadSourceDetailView: View {
                 }
             }
 
+            let compat = PureReadSourceCompatibilityAnalyzer.analyze(source)
             HStack(spacing: PRSpacing.xs) {
                 capabilityPill(
                     title: !(source.searchUrl ?? "").isEmpty ? "支持搜索" : "不支持搜索",
@@ -303,14 +319,29 @@ struct PureReadSourceDetailView: View {
                     title: !(source.exploreUrl ?? "").isEmpty ? "支持发现" : "无发现",
                     active: !(source.exploreUrl ?? "").isEmpty
                 )
-                if !(source.loginUrl ?? "").isEmpty || hasSavedCookie {
+                if compat.usesWebView {
+                    capabilityPill(title: "WebView 渲染", active: true)
+                }
+                if compat.requiresAuth || hasSavedCookie {
                     capabilityPill(
-                        title: hasSavedCookie ? "已存 Cookie" : "需登录",
+                        title: hasSavedCookie ? "已保存登录态" : (compat.hasLoginUI ? "表单登录" : "需登录"),
                         active: hasSavedCookie
                     )
                 }
             }
             .padding(.vertical, 2)
+
+            if compat.usesRhinoJVM {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(ReadingTheme.statusWarning)
+                        .font(.caption)
+                    Text(compat.summaryText)
+                        .font(.caption)
+                        .foregroundStyle(ReadingTheme.statusWarning)
+                }
+                .padding(.vertical, 2)
+            }
 
             if let comment = source.bookSourceComment?.trimmingCharacters(in: .whitespacesAndNewlines),
                !comment.isEmpty {
@@ -408,8 +439,9 @@ struct PureReadSourceDetailView: View {
             Button {
                 showLoginSheet = true
             } label: {
+                let compat = PureReadSourceCompatibilityAnalyzer.analyze(source)
                 HStack {
-                    Label("网页登录 / 捕获 Cookie", systemImage: "person.badge.key")
+                    Label(compat.hasLoginUI ? "表单登录 / 网页 Cookie" : "网页登录 / 捕获 Cookie", systemImage: "person.badge.key")
                     Spacer()
                     if hasSavedCookie {
                         Text("已登录")
@@ -589,15 +621,33 @@ struct PureReadSourceDetailView: View {
         .readingScrollableHalfSheet(fraction: 0.45)
     }
 
+    private struct ConflictDiffEntry: Identifiable {
+        let id: String
+        let label: String
+        let local: String
+        let remote: String
+    }
+
     private func conflictCompareSheet(local: PureReadBookSource, remote: PureReadBookSource) -> some View {
-        ReadingNavigationStack {
+        let diffs = Self.conflictDiffEntries(local: local, remote: remote)
+        return ReadingNavigationStack {
             List {
-                diffRow(label: "书源名称", local: local.bookSourceName, remote: remote.bookSourceName)
-                diffRow(label: "搜索地址", local: local.searchUrl ?? "（空）", remote: remote.searchUrl ?? "（空）")
-                diffRow(label: "搜索列表规则", local: local.ruleSearch?.bookList ?? "（空）", remote: remote.ruleSearch?.bookList ?? "（空）")
-                diffRow(label: "目录列表规则", local: local.ruleToc?.chapterList ?? "（空）", remote: remote.ruleToc?.chapterList ?? "（空）")
-                diffRow(label: "正文提取规则", local: local.ruleContent?.content ?? "（空）", remote: remote.ruleContent?.content ?? "（空）")
-                diffRow(label: "正文替换正则", local: local.ruleContent?.replaceRegex ?? "（空）", remote: remote.ruleContent?.replaceRegex ?? "（空）")
+                if diffs.isEmpty {
+                    Section {
+                        Text("未发现可展示的字段差异（本地与远端规则内容已一致）。")
+                            .font(.footnote)
+                            .foregroundStyle(ReadingTheme.secondaryInk)
+                    }
+                } else {
+                    Section {
+                        Text("共检测到 \(diffs.count) 处规则或元数据变更")
+                            .font(.caption)
+                            .foregroundStyle(ReadingTheme.secondaryInk)
+                    }
+                    ForEach(diffs) { item in
+                        diffRow(label: item.label, local: item.local, remote: item.remote)
+                    }
+                }
             }
             .listStyle(.insetGrouped)
             .navigationTitle("规则变更差异")
@@ -619,6 +669,150 @@ struct PureReadSourceDetailView: View {
         }
     }
 
+    private static func conflictDiffEntries(
+        local: PureReadBookSource,
+        remote: PureReadBookSource
+    ) -> [ConflictDiffEntry] {
+        var entries: [ConflictDiffEntry] = []
+
+        func display(_ value: String?) -> String {
+            guard let value, !value.isEmpty else { return "（空）" }
+            return value
+        }
+
+        func appendIfChanged(_ label: String, localValue: String?, remoteValue: String?) {
+            let l = localValue ?? ""
+            let r = remoteValue ?? ""
+            guard l != r else { return }
+            entries.append(ConflictDiffEntry(
+                id: label,
+                label: label,
+                local: display(localValue),
+                remote: display(remoteValue)
+            ))
+        }
+
+        func mediaTypeLabel(_ type: PureReadSourceMediaType) -> String {
+            switch type {
+            case .text: return "文字 (0)"
+            case .audio: return "有声 (1)"
+            case .image: return "图片/漫画 (2)"
+            }
+        }
+
+        func encodeJSONValue(_ value: PureJSONValue?) -> String {
+            guard let value else { return "（空）" }
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            if let data = try? encoder.encode(value),
+               let text = String(data: data, encoding: .utf8),
+               !text.isEmpty {
+                return text
+            }
+            return String(describing: value)
+        }
+
+        // 基础托管元数据
+        appendIfChanged("书源地址", localValue: local.bookSourceUrl, remoteValue: remote.bookSourceUrl)
+        appendIfChanged("书源名称", localValue: local.bookSourceName, remoteValue: remote.bookSourceName)
+        appendIfChanged("原始分组", localValue: local.bookSourceGroup, remoteValue: remote.bookSourceGroup)
+        appendIfChanged("书源备注", localValue: local.bookSourceComment, remoteValue: remote.bookSourceComment)
+        if local.bookSourceType != remote.bookSourceType {
+            appendIfChanged(
+                "书源类型",
+                localValue: mediaTypeLabel(local.bookSourceType),
+                remoteValue: mediaTypeLabel(remote.bookSourceType)
+            )
+        }
+
+        // 网络与脚本配置（请求头按 remoteSyncFingerprint 同样做敏感头脱敏对比）
+        appendIfChanged(
+            "请求头（已脱敏）",
+            localValue: PureReadSourceHeaderSanitizer.removingSensitiveHeaders(from: local.header),
+            remoteValue: PureReadSourceHeaderSanitizer.removingSensitiveHeaders(from: remote.header)
+        )
+        appendIfChanged("并发频率 (concurrentRate)", localValue: local.concurrentRate, remoteValue: remote.concurrentRate)
+        appendIfChanged("JS 公共库 (jsLib)", localValue: local.jsLib, remoteValue: remote.jsLib)
+        appendIfChanged("登录地址 (loginUrl)", localValue: local.loginUrl, remoteValue: remote.loginUrl)
+        appendIfChanged("登录校验脚本 (loginCheckJs)", localValue: local.loginCheckJs, remoteValue: remote.loginCheckJs)
+        appendIfChanged("搜索地址 (searchUrl)", localValue: local.searchUrl, remoteValue: remote.searchUrl)
+        appendIfChanged("发现地址 (exploreUrl)", localValue: local.exploreUrl, remoteValue: remote.exploreUrl)
+        appendIfChanged("详情链接正则 (bookUrlPattern)", localValue: local.bookUrlPattern, remoteValue: remote.bookUrlPattern)
+
+        // 搜索规则（ruleSearch）
+        appendIfChanged("搜索 · 列表 (bookList)", localValue: local.ruleSearch?.bookList, remoteValue: remote.ruleSearch?.bookList)
+        appendIfChanged("搜索 · 书名 (name)", localValue: local.ruleSearch?.name, remoteValue: remote.ruleSearch?.name)
+        appendIfChanged("搜索 · 作者 (author)", localValue: local.ruleSearch?.author, remoteValue: remote.ruleSearch?.author)
+        appendIfChanged("搜索 · 分类 (kind)", localValue: local.ruleSearch?.kind, remoteValue: remote.ruleSearch?.kind)
+        appendIfChanged("搜索 · 字数 (wordCount)", localValue: local.ruleSearch?.wordCount, remoteValue: remote.ruleSearch?.wordCount)
+        appendIfChanged("搜索 · 最新章 (lastChapter)", localValue: local.ruleSearch?.lastChapter, remoteValue: remote.ruleSearch?.lastChapter)
+        appendIfChanged("搜索 · 简介 (intro)", localValue: local.ruleSearch?.intro, remoteValue: remote.ruleSearch?.intro)
+        appendIfChanged("搜索 · 封面 (coverUrl)", localValue: local.ruleSearch?.coverUrl, remoteValue: remote.ruleSearch?.coverUrl)
+        appendIfChanged("搜索 · 书籍链接 (bookUrl)", localValue: local.ruleSearch?.bookUrl, remoteValue: remote.ruleSearch?.bookUrl)
+        appendIfChanged("搜索 · 校验词 (checkKeyWord)", localValue: local.ruleSearch?.checkKeyWord, remoteValue: remote.ruleSearch?.checkKeyWord)
+
+        // 发现规则（ruleExplore）
+        appendIfChanged("发现 · 列表 (bookList)", localValue: local.ruleExplore?.bookList, remoteValue: remote.ruleExplore?.bookList)
+        appendIfChanged("发现 · 书名 (name)", localValue: local.ruleExplore?.name, remoteValue: remote.ruleExplore?.name)
+        appendIfChanged("发现 · 作者 (author)", localValue: local.ruleExplore?.author, remoteValue: remote.ruleExplore?.author)
+        appendIfChanged("发现 · 分类 (kind)", localValue: local.ruleExplore?.kind, remoteValue: remote.ruleExplore?.kind)
+        appendIfChanged("发现 · 字数 (wordCount)", localValue: local.ruleExplore?.wordCount, remoteValue: remote.ruleExplore?.wordCount)
+        appendIfChanged("发现 · 最新章 (lastChapter)", localValue: local.ruleExplore?.lastChapter, remoteValue: remote.ruleExplore?.lastChapter)
+        appendIfChanged("发现 · 简介 (intro)", localValue: local.ruleExplore?.intro, remoteValue: remote.ruleExplore?.intro)
+        appendIfChanged("发现 · 封面 (coverUrl)", localValue: local.ruleExplore?.coverUrl, remoteValue: remote.ruleExplore?.coverUrl)
+        appendIfChanged("发现 · 书籍链接 (bookUrl)", localValue: local.ruleExplore?.bookUrl, remoteValue: remote.ruleExplore?.bookUrl)
+        appendIfChanged("发现 · 校验词 (checkKeyWord)", localValue: local.ruleExplore?.checkKeyWord, remoteValue: remote.ruleExplore?.checkKeyWord)
+
+        // 详情规则（ruleBookInfo）
+        appendIfChanged("详情 · 初始化 (init)", localValue: local.ruleBookInfo?.initializeRule, remoteValue: remote.ruleBookInfo?.initializeRule)
+        appendIfChanged("详情 · 书名 (name)", localValue: local.ruleBookInfo?.name, remoteValue: remote.ruleBookInfo?.name)
+        appendIfChanged("详情 · 作者 (author)", localValue: local.ruleBookInfo?.author, remoteValue: remote.ruleBookInfo?.author)
+        appendIfChanged("详情 · 分类 (kind)", localValue: local.ruleBookInfo?.kind, remoteValue: remote.ruleBookInfo?.kind)
+        appendIfChanged("详情 · 字数 (wordCount)", localValue: local.ruleBookInfo?.wordCount, remoteValue: remote.ruleBookInfo?.wordCount)
+        appendIfChanged("详情 · 最新章 (lastChapter)", localValue: local.ruleBookInfo?.lastChapter, remoteValue: remote.ruleBookInfo?.lastChapter)
+        appendIfChanged("详情 · 简介 (intro)", localValue: local.ruleBookInfo?.intro, remoteValue: remote.ruleBookInfo?.intro)
+        appendIfChanged("详情 · 封面 (coverUrl)", localValue: local.ruleBookInfo?.coverUrl, remoteValue: remote.ruleBookInfo?.coverUrl)
+        appendIfChanged("详情 · 目录链接 (tocUrl)", localValue: local.ruleBookInfo?.tocUrl, remoteValue: remote.ruleBookInfo?.tocUrl)
+
+        // 目录规则（ruleToc）
+        appendIfChanged("目录 · 列表 (chapterList)", localValue: local.ruleToc?.chapterList, remoteValue: remote.ruleToc?.chapterList)
+        appendIfChanged("目录 · 章节名 (chapterName)", localValue: local.ruleToc?.chapterName, remoteValue: remote.ruleToc?.chapterName)
+        appendIfChanged("目录 · 章节链接 (chapterUrl)", localValue: local.ruleToc?.chapterUrl, remoteValue: remote.ruleToc?.chapterUrl)
+        appendIfChanged("目录 · 卷名标识 (isVolume)", localValue: local.ruleToc?.isVolume, remoteValue: remote.ruleToc?.isVolume)
+        appendIfChanged("目录 · 下一页 (nextTocUrl)", localValue: local.ruleToc?.nextTocUrl, remoteValue: remote.ruleToc?.nextTocUrl)
+        appendIfChanged("目录 · 格式化脚本 (formatJs)", localValue: local.ruleToc?.formatJs, remoteValue: remote.ruleToc?.formatJs)
+
+        // 正文规则（ruleContent）
+        appendIfChanged("正文 · 提取规则 (content)", localValue: local.ruleContent?.content, remoteValue: remote.ruleContent?.content)
+        appendIfChanged("正文 · 标题 (title)", localValue: local.ruleContent?.title, remoteValue: remote.ruleContent?.title)
+        appendIfChanged("正文 · 下一页 (nextContentUrl)", localValue: local.ruleContent?.nextContentUrl, remoteValue: remote.ruleContent?.nextContentUrl)
+        appendIfChanged("正文 · 替换正则 (replaceRegex)", localValue: local.ruleContent?.replaceRegex, remoteValue: remote.ruleContent?.replaceRegex)
+        appendIfChanged("正文 · 图片样式 (imageStyle)", localValue: local.ruleContent?.imageStyle, remoteValue: remote.ruleContent?.imageStyle)
+        appendIfChanged("正文 · 资源正则 (sourceRegex)", localValue: local.ruleContent?.sourceRegex, remoteValue: remote.ruleContent?.sourceRegex)
+
+        // 段评规则（ruleParaComments）
+        appendIfChanged("段评 · 汇总地址 (summaryUrl)", localValue: local.ruleParaComments?.summaryUrl, remoteValue: remote.ruleParaComments?.summaryUrl)
+        appendIfChanged("段评 · 列表地址 (listUrl)", localValue: local.ruleParaComments?.listUrl, remoteValue: remote.ruleParaComments?.listUrl)
+        let localSorts = local.ruleParaComments?.supportedSorts.map(\.rawValue).joined(separator: ", ")
+        let remoteSorts = remote.ruleParaComments?.supportedSorts.map(\.rawValue).joined(separator: ", ")
+        appendIfChanged("段评 · 支持排序 (supportedSorts)", localValue: localSorts, remoteValue: remoteSorts)
+        appendIfChanged("段评 · 汇总解析 (summaryParser)", localValue: local.ruleParaComments?.summaryParser, remoteValue: remote.ruleParaComments?.summaryParser)
+        appendIfChanged("段评 · 列表解析 (listParser)", localValue: local.ruleParaComments?.listParser, remoteValue: remote.ruleParaComments?.listParser)
+
+        // 扩展字段（extraFields）
+        let extraKeys = Set(local.extraFields.keys).union(remote.extraFields.keys).sorted()
+        for key in extraKeys where local.extraFields[key] != remote.extraFields[key] {
+            entries.append(ConflictDiffEntry(
+                id: "extra:\(key)",
+                label: "扩展字段 · \(key)",
+                local: encodeJSONValue(local.extraFields[key]),
+                remote: encodeJSONValue(remote.extraFields[key])
+            ))
+        }
+
+        return entries
+    }
+
     @ViewBuilder
     private func diffRow(label: String, local: String, remote: String) -> some View {
         if local != remote {
@@ -627,9 +821,11 @@ struct PureReadSourceDetailView: View {
                     Text("本地：\(local)")
                         .font(.system(.caption, design: .monospaced))
                         .foregroundStyle(ReadingTheme.secondaryInk)
+                        .textSelection(.enabled)
                     Text("远端：\(remote)")
                         .font(.system(.caption, design: .monospaced))
                         .foregroundStyle(ReadingTheme.accent)
+                        .textSelection(.enabled)
                 }
             }
         }

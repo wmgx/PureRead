@@ -15,8 +15,29 @@ struct PureReadSettingsView: View {
         switch container.appThemeMode {
         case "1": return "浅色"
         case "2": return "深色"
+        case "3":
+            let d = PureReadThemeSchedule.formatMinutes(container.themeScheduleDarkMinutes)
+            let l = PureReadThemeSchedule.formatMinutes(container.themeScheduleLightMinutes)
+            return "定时 \(d)–\(l)"
         default: return "跟随系统"
         }
+    }
+
+    private func minutesDateBinding(_ minutes: Binding<Int>) -> Binding<Date> {
+        Binding<Date>(
+            get: {
+                let cal = Calendar.current
+                let clamped = PureReadThemeSchedule.clampedMinutes(minutes.wrappedValue)
+                var comps = cal.dateComponents([.year, .month, .day], from: Date())
+                comps.hour = clamped / 60
+                comps.minute = clamped % 60
+                return cal.date(from: comps) ?? Date()
+            },
+            set: { newDate in
+                let comps = Calendar.current.dateComponents([.hour, .minute], from: newDate)
+                minutes.wrappedValue = (comps.hour ?? 0) * 60 + (comps.minute ?? 0)
+            }
+        )
     }
 
     var body: some View {
@@ -111,6 +132,7 @@ struct PureReadSettingsView: View {
                                     Text("跟随系统").tag("0")
                                     Text("浅色").tag("1")
                                     Text("深色").tag("2")
+                                    Text("定时切换").tag("3")
                                 }
                             } label: {
                                 PureReadSettingsRow(
@@ -121,7 +143,50 @@ struct PureReadSettingsView: View {
                             }
                             .buttonStyle(PureReadPressStyle())
 
-                            if container.appThemeMode == "0" || container.appThemeMode == "2" {
+                            if container.appThemeMode == "3" {
+                                VStack(spacing: 0) {
+                                    HStack(spacing: PRSpacing.sm) {
+                                        Image(systemName: "moon.stars")
+                                            .font(.body)
+                                            .foregroundStyle(ReadingTheme.secondaryInk)
+                                            .frame(width: 24)
+                                        Text("进入深色时间")
+                                            .font(.subheadline)
+                                            .foregroundStyle(ReadingTheme.ink)
+                                        Spacer()
+                                        DatePicker(
+                                            "进入深色时间",
+                                            selection: minutesDateBinding($container.themeScheduleDarkMinutes),
+                                            displayedComponents: .hourAndMinute
+                                        )
+                                        .labelsHidden()
+                                    }
+                                    .padding(.horizontal, PRSpacing.md)
+                                    .padding(.vertical, 8)
+                                    Divider().padding(.leading, 52)
+                                    HStack(spacing: PRSpacing.sm) {
+                                        Image(systemName: "sun.max")
+                                            .font(.body)
+                                            .foregroundStyle(ReadingTheme.secondaryInk)
+                                            .frame(width: 24)
+                                        Text("恢复浅色时间")
+                                            .font(.subheadline)
+                                            .foregroundStyle(ReadingTheme.ink)
+                                        Spacer()
+                                        DatePicker(
+                                            "恢复浅色时间",
+                                            selection: minutesDateBinding($container.themeScheduleLightMinutes),
+                                            displayedComponents: .hourAndMinute
+                                        )
+                                        .labelsHidden()
+                                    }
+                                    .padding(.horizontal, PRSpacing.md)
+                                    .padding(.vertical, 8)
+                                    Divider().padding(.leading, 52)
+                                }
+                            }
+
+                            if container.appThemeMode == "0" || container.appThemeMode == "2" || container.appThemeMode == "3" {
                                 PureReadSettingsRow(
                                     title: "深色使用 OLED 纯黑背景",
                                     icon: "moon",
@@ -184,7 +249,9 @@ struct PureReadSettingsView: View {
     }
 
     private func refreshSummaryBadges() async {
-        let highlights = (try? await container.highlightStore.allHighlights()) ?? []
+        let privateBookURLs = Set(container.privateBooks.map(\.bookUrl))
+        let highlights = ((try? await container.highlightStore.allHighlights()) ?? [])
+            .filter { !privateBookURLs.contains($0.bookUrl) }
         highlightCount = highlights.count
         let aiCfg = await container.aiService.loadConfig()
         let key = await container.aiService.loadAPIKey().trimmingCharacters(in: .whitespacesAndNewlines)
@@ -574,6 +641,7 @@ struct PureReadStorageMaintenanceView: View {
     @State private var storageHealth: PureReadStorageHealth?
     @State private var cacheSizes: (permanentBytes: Int64, tempCacheBytes: Int64) = (0, 0)
     @State private var bookStorageItems: [BookStorageItem] = []
+    @State private var privateStorageBytes: Int64 = 0
     @State private var orphanCount: Int = 0
     @State private var orphanBytes: Int64 = 0
     @State private var showAllBookStorage: Bool = false
@@ -628,9 +696,12 @@ struct PureReadStorageMaintenanceView: View {
             }
 
             Section {
-                PureReadLabeledRow("书架与私密书籍", value: "\(container.books.count + container.privateBooks.count) 本")
+                PureReadLabeledRow("书架书籍", value: "\(container.books.count) 本")
                 PureReadLabeledRow("离线下载（永久保留）", value: formatBytes(cacheSizes.permanentBytes))
                 PureReadLabeledRow("临时阅读缓存", value: formatBytes(cacheSizes.tempCacheBytes))
+                if privateStorageBytes > 0 {
+                    PureReadLabeledRow("私密书架", value: formatBytes(privateStorageBytes))
+                }
                 if let health = storageHealth {
                     PureReadLabeledRow("数据库占用", value: formatBytes(health.databaseBytes + health.walBytes))
                 }
@@ -878,17 +949,24 @@ struct PureReadStorageMaintenanceView: View {
         }
     }
 
+    /// 包含公开书架、私密书架及 30 天最近删除回收站的全部受保护书籍 URL，防止清理残留缓存误删。
+    private var allProtectedKnownBookUrls: [String] {
+        container.books.map(\.bookUrl)
+            + container.privateBooks.map(\.bookUrl)
+            + container.recentlyDeletedBooks.map(\.book.bookUrl)
+    }
+
     private func refreshSizes() async {
         storageHealth = try? await container.libraryStore.pool.healthSnapshot()
         cacheSizes = await container.chapterCacheStore.storageSizes()
 
-        let allBooks = container.books + container.privateBooks
-        let allKnownUrls = allBooks.map(\.bookUrl)
-        let bookByUrl = Dictionary(allBooks.map { ($0.bookUrl, $0) }, uniquingKeysWith: { first, _ in first })
-        let breakdown = await container.chapterCacheStore.bookStorageBreakdown(knownBookUrls: allKnownUrls)
+        let publicBookByUrl = Dictionary(container.books.map { ($0.bookUrl, $0) }, uniquingKeysWith: { first, _ in first })
+        let privateBookUrls = Set(container.privateBooks.map(\.bookUrl))
+        let breakdown = await container.chapterCacheStore.bookStorageBreakdown(knownBookUrls: allProtectedKnownBookUrls)
 
         var nextOrphanCount = 0
         var nextOrphanBytes: Int64 = 0
+        var nextPrivateBytes: Int64 = 0
         var items: [BookStorageItem] = []
         items.reserveCapacity(breakdown.count)
 
@@ -899,8 +977,14 @@ struct PureReadStorageMaintenanceView: View {
                 continue
             }
             guard usage.totalBytes > 0 || usage.downloadedChapterCount > 0,
-                  let bookUrl = usage.bookUrl,
-                  let book = bookByUrl[bookUrl] else {
+                  let bookUrl = usage.bookUrl else {
+                continue
+            }
+            if privateBookUrls.contains(bookUrl) {
+                nextPrivateBytes += usage.totalBytes
+                continue
+            }
+            guard let book = publicBookByUrl[bookUrl] else {
                 continue
             }
 
@@ -940,14 +1024,14 @@ struct PureReadStorageMaintenanceView: View {
 
         orphanCount = nextOrphanCount
         orphanBytes = nextOrphanBytes
+        privateStorageBytes = nextPrivateBytes
         bookStorageItems = items
     }
 
     private func cleanOrphanCaches() async {
         isWorking = true
         defer { isWorking = false }
-        let allKnownUrls = (container.books + container.privateBooks).map(\.bookUrl)
-        let result = await container.chapterCacheStore.removeOrphanDirectories(knownBookUrls: allKnownUrls)
+        let result = await container.chapterCacheStore.removeOrphanDirectories(knownBookUrls: allProtectedKnownBookUrls)
         await refreshSizes()
         if result.removedCount > 0 {
             Toast.show("已清理 \(result.removedCount) 个残留缓存，释放 \(formatBytes(result.freedBytes))")
@@ -1360,7 +1444,7 @@ struct PureReadReadingHistoryView: View {
     private var recentBooks: [PureReadBook] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         let base = container.books.filter { book in
-            guard book.lastReadAt != nil || book.currentChapterIndex > 0 else { return false }
+            guard book.lastReadAt != nil else { return false }
             guard !q.isEmpty else { return true }
             return book.name.localizedCaseInsensitiveContains(q) || book.author.localizedCaseInsensitiveContains(q)
         }
@@ -1465,7 +1549,14 @@ struct PureReadReadingHistoryView: View {
             Button("取消", role: .cancel) {}
         }
         .fullScreenCover(item: $activeBook) { book in
-            PureReadReaderView(book: book).environmentObject(container)
+            switch book.kind {
+            case .localPDF:
+                PureReadPDFReaderView(book: book).environmentObject(container)
+            case .localComic:
+                PureReadComicReaderView(book: book).environmentObject(container)
+            default:
+                PureReadReaderView(book: book).environmentObject(container)
+            }
         }
     }
 
@@ -1847,7 +1938,7 @@ private struct PureReadFileManagementView: View {
     @EnvironmentObject private var container: PureReadAppContainer
 
     private var localBooks: [PureReadBook] {
-        (container.books + container.privateBooks).filter(\.isLocal)
+        container.books.filter(\.isLocal)
     }
 
     var body: some View {

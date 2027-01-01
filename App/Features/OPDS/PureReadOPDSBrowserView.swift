@@ -165,12 +165,23 @@ private struct PureReadOPDSFeedView: View {
     @State private var nextPageURL: String? = nil
     @State private var searchTemplateURL: String? = nil
     @State private var searchQuery = ""
+    @State private var isShowingRemoteSearch = false
     @State private var isLoading = true
     @State private var isLoadingMore = false
     @State private var errorMessage: String? = nil
     @State private var downloadingID: String? = nil
 
     private let client = OPDSClient()
+
+    private var displayedEntries: [OPDSEntry] {
+        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard searchTemplateURL == nil, !q.isEmpty else { return entries }
+        return entries.filter { entry in
+            entry.title.localizedCaseInsensitiveContains(q)
+                || entry.authorDisplay.localizedCaseInsensitiveContains(q)
+                || (entry.summary?.localizedCaseInsensitiveContains(q) ?? false)
+        }
+    }
 
     var body: some View {
         Group {
@@ -184,7 +195,12 @@ private struct PureReadOPDSFeedView: View {
                 .padding()
             } else {
                 List {
-                    ForEach(entries) { entry in
+                    if displayedEntries.isEmpty && !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Text("未找到与「\(searchQuery.trimmingCharacters(in: .whitespacesAndNewlines))」匹配的条目")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(displayedEntries) { entry in
                         if entry.isNavigationItem, let nav = entry.navigationLink {
                             NavigationLink {
                                 PureReadOPDSFeedView(
@@ -271,11 +287,19 @@ private struct PureReadOPDSFeedView: View {
         .onSubmit(of: .search) {
             let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !q.isEmpty, let tpl = searchTemplateURL, !tpl.isEmpty else { return }
-            let encoded = q.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? q
-            let target = tpl
-                .replacingOccurrences(of: "{searchTerms}", with: encoded)
-                .replacingOccurrences(of: "{query}", with: encoded)
-            Task { await load(urlOverride: target, append: false) }
+            guard let targetURL = OPDSParser.buildSearchURL(
+                template: tpl,
+                query: q,
+                baseURL: URL(string: urlString)
+            ) else { return }
+            isShowingRemoteSearch = true
+            Task { await load(urlOverride: targetURL.absoluteString, append: false) }
+        }
+        .onChange(of: searchQuery) { newValue in
+            if isShowingRemoteSearch && newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                isShowingRemoteSearch = false
+                Task { await load(urlOverride: nil, append: false) }
+            }
         }
         .task { await load(urlOverride: nil, append: false) }
     }
@@ -298,10 +322,11 @@ private struct PureReadOPDSFeedView: View {
             isLoadingMore = false
         }
         do {
+            let resolvedUser = (username?.isEmpty == false) ? username : nil
             let fetched = try await client.fetchFeed(
                 url: url,
                 trustedOriginURL: trustedOriginURL,
-                username: (username?.isEmpty == false) ? username : nil,
+                username: resolvedUser,
                 password: password
             )
             if append {
@@ -313,6 +338,15 @@ private struct PureReadOPDSFeedView: View {
             nextPageURL = fetched.nextPageURL
             if let tpl = fetched.searchTemplateURL, !tpl.isEmpty {
                 searchTemplateURL = tpl
+            } else if fetched.searchDescriptionURL != nil {
+                if let resolvedTpl = await client.resolveSearchTemplate(
+                    for: fetched,
+                    trustedOriginURL: trustedOriginURL,
+                    username: resolvedUser,
+                    password: password
+                ), !resolvedTpl.isEmpty {
+                    searchTemplateURL = resolvedTpl
+                }
             }
         } catch {
             if !append {
@@ -336,8 +370,13 @@ private struct PureReadOPDSFeedView: View {
                 username: (username?.isEmpty == false) ? username : nil,
                 password: password
             )
-            await container.importLocalFile(at: localURL)
-            Toast.show("《\(entry.title)》已下载并加入书架")
+            defer {
+                try? FileManager.default.removeItem(at: localURL.deletingLastPathComponent())
+            }
+            let importedOK = await container.importLocalFile(at: localURL)
+            if importedOK {
+                Toast.show("《\(entry.title)》已下载并加入书架")
+            }
         } catch {
             Toast.show("下载失败：\(error.localizedDescription)", kind: .warning)
         }

@@ -9,20 +9,13 @@ import PureReadTTS
 ///   只替换"送给合成引擎的文本"，显示文本（originalSegmentTexts）与进度分数（segmentChapterFractions）保持不变，跟读高亮不受影响。
 /// - 听书确认进度：记录用户交互与停止原因，供"可能睡着了"补救提示使用。
 extension PureReadAudioPlaybackController {
-    static let aiOptimizationDefaultsKey = "pureread.tts.aiOptimize"
-
-    /// 「AI 朗读优化」开关，默认开启。
-    static var isAIOptimizationEnabled: Bool {
-        let defaults = UserDefaults.standard
-        return defaults.object(forKey: aiOptimizationDefaultsKey) == nil || defaults.bool(forKey: aiOptimizationDefaultsKey)
-    }
-
     // MARK: - AI 朗读优化
 
     /// 新章节装载后记录基础文本，先应用内存中的朗读标注，再异步读取或生成标注。
     func prepareAIPlansForNewChapter(_ entries: [SpeakableSegmentEntry]) {
         speechEntries = entries
         aiPlans = [:]
+        bookPronunciations = []
         loadAIPlans()
     }
 
@@ -32,27 +25,45 @@ extension PureReadAudioPlaybackController {
         refreshSpeechAudio()
     }
 
+    /// 用户在设置页新增、编辑、启停手动纠音规则或切换内置词典后，立即热更新当前章发声文本与预取缓存。
+    func reloadPronunciationRules() {
+        guard !speechEntries.isEmpty else { return }
+        let useAI = isAIOptimizationEnabled && activeBook?.isPrivate != true
+        let cached = useAI ? currentInsightCacheKey.flatMap { insightCache[$0] } : nil
+        applyAIInsight(cached)
+        refreshSpeechAudio()
+    }
+
     private func loadAIPlans(forceRefresh: Bool = false) {
         insightLoadTask?.cancel()
         insightLoadTask = nil
+        insightLoadToken = UUID()
         isLoadingSpeechMarks = false
         speechMarksError = nil
         guard !segments.isEmpty else { return }
-        let useAI = Self.isAIOptimizationEnabled && activeBook?.isPrivate != true
+        let useAI = isAIOptimizationEnabled && activeBook?.isPrivate != true
         PureReadDiagnostics.shared.record(
             .info,
             category: "AI-Speech",
-            message: "第\((currentChapterIndex ?? -1) + 1)章装载精听（level=\(speechLevel.rawValue)，aggr=\(speechAggressiveness.rawValue)，aiOn=\(Self.isAIOptimizationEnabled)，private=\(activeBook?.isPrivate == true)，force=\(forceRefresh)）"
+            message: "第\((currentChapterIndex ?? -1) + 1)章装载精听（mode=\(speechMode.rawValue)，aiOn=\(isAIOptimizationEnabled)，private=\(activeBook?.isPrivate == true)，force=\(forceRefresh)）"
         )
         let cached = (useAI && !forceRefresh) ? currentInsightCacheKey.flatMap { insightCache[$0] } : nil
         applyAIInsight(cached)
         if useAI { loadInsightsForCurrentChapter(forceRefresh: forceRefresh) }
     }
 
-    /// 片段读完后的停顿：开启 AI 优化时使用整形结果，否则沿用用户的段落停顿设置。
+    /// 片段读完后的停顿：按真实逻辑边界（引导语/半句衔接/句界/段尾/场景切换）并遵循用户「段间停顿」设置。
     func pauseAfterSegment(_ index: Int) -> TimeInterval {
-        if Self.isAIOptimizationEnabled, let plan = aiPlans[index] { return plan.pauseAfter }
-        return SpeechPacingSettings.current.paragraphPause
+        let userPause = SpeechPacingSettings.current.paragraphPause
+        guard speechEntries.indices.contains(index) else { return userPause }
+        let entry = speechEntries[index]
+        let breakKind: PureReadSpeechBreakKind = (speechBriefs[index] != nil) ? .paragraphEnd : entry.breakAfter
+        let display = originalSegmentTexts.indices.contains(index) ? originalSegmentTexts[index] : entry.displayText
+        return PureReadSpeechChunker.recommendedPause(
+            after: breakKind,
+            text: display,
+            userParagraphPause: userPause
+        )
     }
 
     /// 情绪近似后的语速（Edge/HTTP 引擎只能逐段调语速；音调仅系统语音生效）。
@@ -61,12 +72,12 @@ extension PureReadAudioPlaybackController {
     }
 
     func effectiveSpeechRate(plan: PureReadSpeechPlan?) -> Double {
-        guard Self.isAIOptimizationEnabled, let plan, plan.rateDelta != 0 else { return speechRate }
+        guard isAIOptimizationEnabled, let plan, plan.rateDelta != 0 else { return speechRate }
         return speechRate * (1 + Double(plan.rateDelta) / 100)
     }
 
     func pitchMultiplier(for index: Int) -> Float? {
-        guard Self.isAIOptimizationEnabled, let plan = aiPlans[index], plan.pitchDelta != 0 else { return nil }
+        guard isAIOptimizationEnabled, let plan = aiPlans[index], plan.pitchDelta != 0 else { return nil }
         return Float(1 + Double(plan.pitchDelta) / 100)
     }
 
@@ -80,7 +91,7 @@ extension PureReadAudioPlaybackController {
     }
 
     func upcomingInsight(book: PureReadBook, chapter: Int) -> PureReadChapterInsight? {
-        guard Self.isAIOptimizationEnabled, !book.isPrivate else { return nil }
+        guard isAIOptimizationEnabled(for: book), !book.isPrivate else { return nil }
         return insightCache[Self.insightKey(book: book, chapter: chapter)]
     }
 
@@ -93,9 +104,13 @@ extension PureReadAudioPlaybackController {
 
     /// 长段或多段合并简述可能对应多个 TTS 片段。简述只读一次，保留全部原片段和定位信息供切档和回看。
     func briefSegments(
-        entries: [SpeakableSegmentEntry], body: String, insight: PureReadChapterInsight?, cuts: [Int: PureReadSpeechLevel]
+        entries: [SpeakableSegmentEntry],
+        body: String,
+        insight: PureReadChapterInsight?,
+        cuts: [Int: PureReadSpeechCut],
+        mode: PureReadSpeechMode? = nil
     ) -> [Int: SpeechBrief] {
-        guard speechLevel == .brief, let briefs = insight?.speechBriefs, !briefs.isEmpty else { return [:] }
+        guard (mode ?? speechMode) != .full, let briefs = insight?.speechBriefs, !briefs.isEmpty else { return [:] }
         let paragraphs = PureReadSpeechPlanner.paragraphs(in: body)
         var covering: [Int: (start: Int, range: ClosedRange<Int>, text: String, original: String)] = [:]
         for (start, text) in briefs.sorted(by: { $0.key < $1.key }) {
@@ -131,33 +146,85 @@ extension PureReadAudioPlaybackController {
         return result
     }
 
-    static func speechPlan(for entry: SpeakableSegmentEntry, insight: PureReadChapterInsight?, brief: SpeechBrief?) -> PureReadSpeechPlan? {
-        PureReadSpeechPlanner.plan(
-            spoken: brief?.text ?? entry.segment.text, display: brief?.text ?? entry.displayText,
+    static func speechPlan(
+        for entry: SpeakableSegmentEntry,
+        insight: PureReadChapterInsight?,
+        brief: SpeechBrief?,
+        bookPronunciations: [PureReadPolyphoneFix] = [],
+        manualRules: [PureReadPronunciationEntry] = [],
+        enableBuiltInPolyphones: Bool = isBuiltInPolyphonesEnabled
+    ) -> PureReadSpeechPlan? {
+        let rawText = brief?.text ?? entry.displayText
+        guard var plan = PureReadSpeechPlanner.plan(
+            spoken: rawText,
+            display: rawText,
             isParagraphEnd: brief != nil || entry.isParagraphEnd,
-            insight: insight, skipClutter: false
-        )
+            insight: insight,
+            skipClutter: false,
+            applyPolyphones: false
+        ) else { return nil }
+
+        let normalized = PureReadSpeechTextNormalizer.normalizeForSpeech(plan.text)
+        let chapterAIRules = (insight?.polyphones ?? []).map {
+            PureReadPronunciationEntry(original: $0.word, replacement: $0.replacement)
+        }
+        let bookAIRules = bookPronunciations.map {
+            PureReadPronunciationEntry(original: $0.word, replacement: $0.replacement)
+        }
+        plan.text = PureReadPronunciationEngine.apply(
+            to: normalized,
+            manualRules: manualRules,
+            chapterAIRules: chapterAIRules,
+            bookAIRules: bookAIRules,
+            enableBuiltInLexicon: enableBuiltInPolyphones
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
+        return plan
     }
 
-    /// 先按完整原文决定略读范围，再逐片段纠音。切档和回听共用相同的标注。
-    private func applyAIInsight(_ insight: PureReadChapterInsight?) {
+    /// 先按完整原文决定略读范围，再按统一优先级逐片段纠音（手动规则 > 本章 AI > 全书继承 > 内置词典）。
+    /// `isPartial == true` 表示流式累计结果：不置 `hasSpeechMarks = true`，避免在加载未完成或中途失败时误显示为已完成。
+    @discardableResult
+    private func applyAIInsight(_ insight: PureReadChapterInsight?, isPartial: Bool = false) -> Bool {
         let marks = insight.flatMap { $0.matchesSpeechSource(activeChapterBody) ? $0 : nil }
-        hasSpeechMarks = marks?.hasSpeechPlans(for: speechLevel, aggressiveness: speechAggressiveness) == true
-        speechCuts = PureReadSpeechPlanner.skipLevels(in: activeChapterBody, insight: marks)
-        var briefs = briefSegments(entries: speechEntries, body: activeChapterBody, insight: marks, cuts: speechCuts)
-        if isPlaying, !aiPlans.isEmpty, speakingBrief == nil, let current = briefs[currentSegmentIndex] {
-            // 朗读原段时标注才到达，保留这一整段，避免直接略掉还没读的后半段。
-            briefs = briefs.filter { $0.value.first != current.first }
+        if !isPartial {
+            hasSpeechMarks = marks?.hasSpeechPlans(for: speechMode) == true
         }
+        var cuts = PureReadSpeechPlanner.cuts(in: activeChapterBody, insight: marks)
+        var briefs = briefSegments(entries: speechEntries, body: activeChapterBody, insight: marks, cuts: cuts)
+        if isPlaying, !aiPlans.isEmpty {
+            if speakingBrief == nil, let current = briefs[currentSegmentIndex] {
+                // 朗读原段时标注才到达，保留这一整段（含多段简述覆盖的原文），避免直接略掉还没读的后半段。
+                briefs = briefs.filter { $0.value.first != current.first }
+            }
+            if speechEntries.indices.contains(currentSegmentIndex) {
+                // 正在朗读的自然段不被新标注标成略过，避免长段拆成多片时后半段被截断。
+                cuts.removeValue(forKey: speechEntries[currentSegmentIndex].paragraphIndex)
+            }
+        }
+        speechCuts = cuts
         speechBriefs = briefs
+        let manualRules = Self.activeManualPronunciationEntries(
+            bookName: activeBook?.name ?? currentBookTitle,
+            sourceUrl: activeBook?.origin
+        )
+        let enableBuiltIn = Self.isBuiltInPolyphonesEnabled
+        let inherited = isAIOptimizationEnabled && activeBook?.isPrivate != true ? bookPronunciations : []
         var next = segments
         var changed = false
         for (index, entry) in speechEntries.enumerated() {
-            guard let plan = Self.speechPlan(for: entry, insight: marks, brief: speechBriefs[index]) else { continue }
+            guard let plan = Self.speechPlan(
+                for: entry,
+                insight: marks,
+                brief: speechBriefs[index],
+                bookPronunciations: inherited,
+                manualRules: manualRules,
+                enableBuiltInPolyphones: enableBuiltIn
+            ) else { continue }
             let oldPlan = aiPlans[index]
             aiPlans[index] = plan
             let old = segments[index]
-            if old.text != plan.text || oldPlan?.rateDelta != plan.rateDelta {
+            if old.text != plan.text || oldPlan?.rateDelta != plan.rateDelta
+                || (index > currentSegmentIndex && shouldSkip(index)) {
                 if !(isSynthesizing && index == currentSegmentIndex) {
                     invalidatePrefetch(at: index)
                 }
@@ -170,6 +237,7 @@ extension PureReadAudioPlaybackController {
             }
         }
         if changed { segments = next }
+        return changed
     }
 
     /// 先处理当前章的朗读标注，再准备连播的下一章。
@@ -178,8 +246,10 @@ extension PureReadAudioPlaybackController {
         let bookKey = PureReadAppContainer.companionBookKey(for: book)
         let preprocess = companionPreprocess
         let body = activeChapterBody
-        let level = speechLevel
-        let aggressiveness = speechAggressiveness
+        let settings = speechSettings(for: book)
+        let mode = settings.mode
+        let loadToken = UUID()
+        insightLoadToken = loadToken
         insightLoadTask = Task { [weak self] in
             defer {
                 if !Task.isCancelled {
@@ -190,6 +260,19 @@ extension PureReadAudioPlaybackController {
                 }
             }
             let store = await engine.store
+            // 先从本地立即加载本书前文一致读音并生效，无需等待本章网络预处理完成
+            let inherited = await store.pronunciations(bookKey: bookKey, before: chapter, in: body)
+            guard !Task.isCancelled else { return }
+            if let self, self.currentChapterIndex == chapter,
+               self.activeBook?.bookUrl == book.bookUrl, self.speechSettings(for: book) == settings {
+                if self.bookPronunciations != inherited {
+                    self.bookPronunciations = inherited
+                    let cachedCurrent = forceRefresh ? nil : self.insightCache[Self.insightKey(book: book, chapter: chapter)]
+                    if self.applyAIInsight(cachedCurrent), self.isPlaying {
+                        self.schedulePrefetchWindow(around: self.currentSegmentIndex + 1)
+                    }
+                }
+            }
             let next = chapter + 1
             let nextKey = Self.insightKey(book: book, chapter: next)
             let cachedNext = await store.speechInsight(bookKey: bookKey, chapterIndex: next)
@@ -198,23 +281,39 @@ extension PureReadAudioPlaybackController {
             var current = forceRefresh ? nil : await store.speechInsight(bookKey: bookKey, chapterIndex: chapter)
             var currentError: String? = nil
             if let preprocess, !Task.isCancelled,
-               forceRefresh || current?.hasSpeechPlans(for: level, aggressiveness: aggressiveness) != true || current?.matchesSpeechSource(body) != true {
+               forceRefresh || current?.hasSpeechPlans(for: mode) != true || current?.matchesSpeechSource(body) != true {
                 self?.isLoadingSpeechMarks = true
                 self?.speechMarksError = nil
-                currentError = await preprocess(book, chapter, forceRefresh)
+                currentError = await preprocess(book, chapter, forceRefresh) { [weak self] partial in
+                    Task { @MainActor [weak self] in
+                        guard let self,
+                              self.insightLoadToken == loadToken,
+                              self.isLoadingSpeechMarks,
+                              self.currentChapterIndex == chapter,
+                              self.activeBook?.bookUrl == book.bookUrl,
+                              self.speechSettings(for: book) == settings,
+                              self.activeChapterBody == body,
+                              partial.matchesSpeechSource(body) else { return }
+                        self.applyAIInsight(partial, isPartial: true)
+                        if self.isPlaying {
+                            self.schedulePrefetchWindow(around: self.currentSegmentIndex + 1)
+                        }
+                    }
+                }
+                // 重新分析失败时也取回原有标注，避免只剩半截累计结果。
                 current = await store.speechInsight(bookKey: bookKey, chapterIndex: chapter)
             }
             guard let self, !Task.isCancelled, self.currentChapterIndex == chapter,
-                  self.activeBook?.bookUrl == book.bookUrl, Self.isAIOptimizationEnabled else { return }
+                  self.activeBook?.bookUrl == book.bookUrl, self.speechSettings(for: book) == settings else { return }
             self.isLoadingSpeechMarks = false
-            if let current, current.matchesSpeechSource(body) && current.hasSpeechPlans(for: level, aggressiveness: aggressiveness) {
+            if let current, current.matchesSpeechSource(body) && current.hasSpeechPlans(for: mode) {
                 self.speechMarksError = nil
                 self.insightCache[Self.insightKey(book: book, chapter: chapter)] = current
                 self.applyAIInsight(current)
                 PureReadDiagnostics.shared.record(
                     .info,
                     category: "AI-Speech",
-                    message: "第\(chapter + 1)章精听已生效（level=\(level.rawValue)，aggr=\(aggressiveness.rawValue)，cuts=\(self.speechCuts.count)，briefs=\(Set(self.speechBriefs.values.map(\.first)).count)，hasMarks=\(self.hasSpeechMarks)）"
+                    message: "第\(chapter + 1)章精听已生效（mode=\(mode.rawValue)，cuts=\(self.speechCuts.count)，briefs=\(Set(self.speechBriefs.values.map(\.first)).count)，hasMarks=\(self.hasSpeechMarks)）"
                 )
                 if self.isPlaying {
                     self.schedulePrefetchWindow(around: self.currentSegmentIndex + 1)
@@ -223,8 +322,8 @@ extension PureReadAudioPlaybackController {
                 self.speechMarksError = currentError
             }
             guard !Task.isCancelled else { return }
-            if cachedNext?.hasSpeechPlans(for: level, aggressiveness: aggressiveness) != true {
-                _ = await preprocess?(book, next, false)
+            if cachedNext?.hasSpeechPlans(for: mode) != true {
+                _ = await preprocess?(book, next, false, nil)
             }
             if let upcoming = await store.speechInsight(bookKey: bookKey, chapterIndex: next),
                !Task.isCancelled, upcoming != cachedNext {
@@ -238,6 +337,22 @@ extension PureReadAudioPlaybackController {
         prefetchCache.removeValue(forKey: index)
         prefetchTasks.removeValue(forKey: index)?.cancel()
         prefetchedCount = prefetchCache.count
+    }
+
+    /// 听书从第 N 章进入第 N+1 章时，在后台独立为第 N 章生成阅读笔记。
+    /// 遵守自动笔记开关、私密书与 API Key 限制，与「AI 朗读优化」开关无关，不阻塞也不取消朗读标注任务。
+    func scheduleListeningNotesPreprocess(book: PureReadBook, completedChapter: Int) {
+        guard !book.isPrivate, completedChapter >= 0, let preprocessNotes = companionNotesPreprocess else { return }
+        let defaults = UserDefaults.standard
+        let automaticNotes = defaults.object(forKey: "pureread.aiAutomaticNotes") as? Bool ?? true
+        guard automaticNotes else { return }
+        let taskKey = "\(PureReadAppContainer.companionBookKey(for: book))#\(completedChapter)"
+        guard listeningNotesTasks[taskKey] == nil else { return }
+        // 任务按值捕获 book 与 completedChapter，切书或停止时不强行取消，让已发出的单章请求跑完且不串书。
+        listeningNotesTasks[taskKey] = Task(priority: .background) { [weak self] in
+            defer { self?.listeningNotesTasks.removeValue(forKey: taskKey) }
+            await preprocessNotes(book, completedChapter)
+        }
     }
 
     // MARK: - 听书确认进度
@@ -297,12 +412,15 @@ extension PureReadAudioPlaybackController {
 }
 
 extension PureReadAppContainer {
-    /// 给听书控制器装配伴读能力：章节笔记存储 + 后台预处理（当前章及下一章）。
+    /// 给听书控制器装配伴读能力：章节笔记存储 + 后台预处理（当前章及下一章）+ 正文净化规则。
     func installAudioCompanionHooks() {
         let engine = companionEngine
         let ai = aiService
         audioController.companionEngine = engine
-        audioController.companionPreprocess = { [weak self] book, chapter, forceRefresh in
+        audioController.replaceRulesProvider = { [weak self] in
+            self?.replaceRules ?? []
+        }
+        audioController.companionPreprocess = { [weak self] book, chapter, forceRefresh, onPartial in
             guard let self, !book.isPrivate else {
                 PureReadDiagnostics.shared.record(.info, category: "AI-Speech", message: "第\(chapter + 1)章跳过精听：私密书籍或容器已释放")
                 return nil
@@ -314,7 +432,8 @@ extension PureReadAppContainer {
             }
             let chapters = (try? await self.libraryStore.loadChapters(bookUrl: book.bookUrl)) ?? []
             let audio = self.audioController
-            guard !Task.isCancelled, PureReadAudioPlaybackController.isAIOptimizationEnabled,
+            let settings = audio.speechSettings(for: book)
+            guard !Task.isCancelled, settings.aiOptimizationEnabled,
                   audio.activeBook?.bookUrl == book.bookUrl else {
                 PureReadDiagnostics.shared.record(.info, category: "AI-Speech", message: "第\(chapter + 1)章跳过精听：开关关闭、已切书或任务取消")
                 return nil
@@ -328,8 +447,11 @@ extension PureReadAppContainer {
             let preferredText: String?
             if isCurrent && !activeBody.isEmpty {
                 preferredText = activeBody
+            } else if let rawNext = await audio.onRequestNextChapter?(chapter, .prefetch)?.body {
+                let cleaned = audio.sanitizeTextForSpeech(rawNext, book: book, bookTitle: book.name)
+                preferredText = cleaned.isEmpty ? nil : cleaned
             } else {
-                preferredText = await audio.onRequestNextChapter?(chapter, .prefetch)?.body
+                preferredText = nil
             }
             let source: PureReadChapterSource
             if chapters.indices.contains(chapter) {
@@ -345,23 +467,48 @@ extension PureReadAppContainer {
                 source: source,
                 chapter: chapter,
                 preferredText: preferredText,
-                level: audio.speechLevel,
-                aggressiveness: audio.speechAggressiveness,
-                forceRefresh: forceRefresh
+                mode: settings.mode,
+                forceRefresh: forceRefresh,
+                onPartial: onPartial
+            )
+        }
+        audioController.companionNotesPreprocess = { [weak self] book, chapter in
+            guard let self, !book.isPrivate else { return }
+            let defaults = UserDefaults.standard
+            let automaticNotes = defaults.object(forKey: "pureread.aiAutomaticNotes") as? Bool ?? true
+            guard automaticNotes else { return }
+            let apiKey = await ai.loadAPIKey()
+            guard !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            let chapters = (try? await self.libraryStore.loadChapters(bookUrl: book.bookUrl)) ?? []
+            guard chapters.indices.contains(chapter) else { return }
+            let source = self.companionChapterSource(book: book, chapters: chapters)
+            _ = await engine.preprocess(
+                bookKey: Self.companionBookKey(for: book),
+                source: source,
+                chapters: [chapter]
             )
         }
     }
 
-    /// 从书籍详情或听书锚点开播时没有阅读页，两种加载都只取正文。
+    /// 从书籍详情或听书锚点开播时没有阅读页，统一执行正文替换净化与插图标记清理。
     func listeningChapterLoader(book: PureReadBook, chapters: [PureReadChapter]) -> PureReadAudioPlaybackController.NextChapterLoader {
         let source = companionChapterSource(book: book, chapters: chapters, allowFetch: true)
-        return { index, _ in
+        return { [weak self] index, _ in
             guard let body = await source.loadText(index), !body.isEmpty else { return nil }
-            return (source.title(index), body)
+            let sanitized = self?.audioController.sanitizeTextForSpeech(body, book: book)
+                ?? PureReadSpeechTextSanitizer.sanitize(
+                    body,
+                    bookName: book.name,
+                    sourceUrl: book.origin,
+                    replaceRules: self?.replaceRules ?? [],
+                    enableReplaceRules: PureReadAudioPlaybackController.isReplaceRulesEnabled
+                )
+            guard !sanitized.isEmpty else { return nil }
+            return (source.title(index), sanitized)
         }
     }
 
-    /// 从指定锚点开始听书：同章已装载时直接跳句，否则加载该章正文重新开播。
+    /// 从指定锚点开始听书：同章已装载时直接跳句，否则加载并净化该章正文后重新开播。
     @discardableResult
     func startListening(book: PureReadBook, anchor: PureReadReadingAnchor, sentence: String?) async -> Bool {
         let audio = audioController
@@ -371,9 +518,11 @@ extension PureReadAppContainer {
             audio.seekToSegment(index)
             return true
         }
-        guard let body = await loadCachedOrLocalChapterBody(book: book, chapterIndex: anchor.chapterIndex), !body.isEmpty else {
+        guard let rawBody = await loadCachedOrLocalChapterBody(book: book, chapterIndex: anchor.chapterIndex), !rawBody.isEmpty else {
             return false
         }
+        let cleanBody = audio.sanitizeTextForSpeech(rawBody, book: book)
+        guard !cleanBody.isEmpty else { return false }
         let chapters = (try? await libraryStore.loadChapters(bookUrl: book.bookUrl)) ?? []
         let title = chapters.indices.contains(anchor.chapterIndex) ? chapters[anchor.chapterIndex].title : book.name
         let engine = defaultTTSEngine
@@ -384,8 +533,9 @@ extension PureReadAppContainer {
         }
         audio.startReading(
             book: book, bookTitle: book.name, chapterTitle: title, chapterIndex: anchor.chapterIndex,
-            text: body, engine: engine, apiKey: apiKey,
-            startingAtText: sentence ?? PureReadAudioPlaybackController.excerpt(in: body, atCharOffset: anchor.charOffset)
+            text: cleanBody, engine: engine, apiKey: apiKey,
+            startingAtText: sentence ?? PureReadAudioPlaybackController.excerpt(in: cleanBody, atCharOffset: anchor.charOffset),
+            preserveSleepTimer: true
         )
         return true
     }
@@ -395,8 +545,7 @@ extension PureReadAppContainer {
         let chapters = (try? await libraryStore.loadChapters(bookUrl: book.bookUrl)) ?? []
         let audio = audioController
         let sameChapter = audio.activeBook?.bookUrl == book.bookUrl && audio.currentChapterIndex == anchor.chapterIndex
-        var source = companionChapterSource(book: book, chapters: chapters)
-        source.readChapters = await chapterCacheStore.readIndices(bookUrl: book.bookUrl)
+        let source = companionChapterSource(book: book, chapters: chapters)
         return PureReadCompanionContext(
             engine: companionEngine,
             aiService: aiService,

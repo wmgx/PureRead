@@ -22,6 +22,7 @@ struct PureReadSourceEditorView: View {
     let onSaved: ((PureReadBookSource) -> Void)?
 
     @State private var activeTab: EditorTab = .form
+    @State private var baseSourceSnapshot: PureReadBookSource
     @State private var workingExtraFields: [String: PureJSONValue]
 
     @State private var name: String
@@ -52,6 +53,17 @@ struct PureReadSourceEditorView: View {
     @State private var sWordCount: String
     @State private var sCheckKeyWord: String
 
+    @State private var showExploreRuleFields: Bool
+    @State private var eBookList: String
+    @State private var eName: String
+    @State private var eAuthor: String
+    @State private var eBookUrl: String
+    @State private var eCoverUrl: String
+    @State private var eIntro: String
+    @State private var eLastChapter: String
+    @State private var eKind: String
+    @State private var eWordCount: String
+
     @State private var iInit: String
     @State private var iName: String
     @State private var iAuthor: String
@@ -73,6 +85,7 @@ struct PureReadSourceEditorView: View {
     @State private var cNextContentUrl: String
     @State private var cReplaceRegex: String
     @State private var cSourceRegex: String
+    @State private var cWebJs: String
 
     @State private var rawJSONText: String = ""
     @State private var rawJSONError: String? = nil
@@ -92,6 +105,7 @@ struct PureReadSourceEditorView: View {
         self.initialCustomGroupOverride = initialCustomGroupOverride
         self.onSaved = onSaved
 
+        _baseSourceSnapshot = State(initialValue: source)
         _workingExtraFields = State(initialValue: source.extraFields)
         _name = State(initialValue: source.bookSourceName)
         _url = State(initialValue: source.bookSourceUrl)
@@ -121,6 +135,18 @@ struct PureReadSourceEditorView: View {
         _sWordCount = State(initialValue: source.ruleSearch?.wordCount ?? "")
         _sCheckKeyWord = State(initialValue: source.ruleSearch?.checkKeyWord ?? "")
 
+        let hasExploreRule = source.ruleExplore != nil
+        _showExploreRuleFields = State(initialValue: hasExploreRule)
+        _eBookList = State(initialValue: source.ruleExplore?.bookList ?? "")
+        _eName = State(initialValue: source.ruleExplore?.name ?? "")
+        _eAuthor = State(initialValue: source.ruleExplore?.author ?? "")
+        _eBookUrl = State(initialValue: source.ruleExplore?.bookUrl ?? "")
+        _eCoverUrl = State(initialValue: source.ruleExplore?.coverUrl ?? "")
+        _eIntro = State(initialValue: source.ruleExplore?.intro ?? "")
+        _eLastChapter = State(initialValue: source.ruleExplore?.lastChapter ?? "")
+        _eKind = State(initialValue: source.ruleExplore?.kind ?? "")
+        _eWordCount = State(initialValue: source.ruleExplore?.wordCount ?? "")
+
         _iInit = State(initialValue: source.ruleBookInfo?.initializeRule ?? "")
         _iName = State(initialValue: source.ruleBookInfo?.name ?? "")
         _iAuthor = State(initialValue: source.ruleBookInfo?.author ?? "")
@@ -142,6 +168,7 @@ struct PureReadSourceEditorView: View {
         _cNextContentUrl = State(initialValue: source.ruleContent?.nextContentUrl ?? "")
         _cReplaceRegex = State(initialValue: source.ruleContent?.replaceRegex ?? "")
         _cSourceRegex = State(initialValue: source.ruleContent?.sourceRegex ?? "")
+        _cWebJs = State(initialValue: source.ruleContent?.webJs ?? "")
     }
 
     var body: some View {
@@ -286,6 +313,20 @@ struct PureReadSourceEditorView: View {
                 ruleField("校验关键词 (checkKeyWord)", text: $sCheckKeyWord)
             }
 
+            Section("发现规则（ruleExplore，留空复用搜索规则）") {
+                DisclosureGroup("展开独立发现列表规则", isExpanded: $showExploreRuleFields) {
+                    ruleField("书籍列表 (bookList)", text: $eBookList)
+                    ruleField("书名 (name)", text: $eName)
+                    ruleField("作者 (author)", text: $eAuthor)
+                    ruleField("详情链接 (bookUrl)", text: $eBookUrl)
+                    ruleField("封面 (coverUrl)", text: $eCoverUrl)
+                    ruleField("简介 (intro)", text: $eIntro)
+                    ruleField("最新章节 (lastChapter)", text: $eLastChapter)
+                    ruleField("分类 (kind)", text: $eKind)
+                    ruleField("字数 (wordCount)", text: $eWordCount)
+                }
+            }
+
             Section("详情规则（ruleBookInfo）") {
                 ruleField("预处理 (init)", text: $iInit)
                 ruleField("书名 (name)", text: $iName)
@@ -312,6 +353,7 @@ struct PureReadSourceEditorView: View {
                 ruleField("正文下一页 (nextContentUrl)", text: $cNextContentUrl)
                 ruleField("正文替换正则 (replaceRegex)", text: $cReplaceRegex)
                 ruleField("资源嗅探正则 (sourceRegex)", text: $cSourceRegex)
+                ruleField("WebView 注入脚本 (webJs)", text: $cWebJs)
             }
 
             if !workingExtraFields.isEmpty {
@@ -513,6 +555,7 @@ struct PureReadSourceEditorView: View {
     }
 
     private func applySourceToForm(_ src: PureReadBookSource) {
+        baseSourceSnapshot = src
         workingExtraFields = src.extraFields
         name = src.bookSourceName
         url = src.bookSourceUrl
@@ -541,6 +584,19 @@ struct PureReadSourceEditorView: View {
         sWordCount = src.ruleSearch?.wordCount ?? ""
         sCheckKeyWord = src.ruleSearch?.checkKeyWord ?? ""
 
+        eBookList = src.ruleExplore?.bookList ?? ""
+        eName = src.ruleExplore?.name ?? ""
+        eAuthor = src.ruleExplore?.author ?? ""
+        eBookUrl = src.ruleExplore?.bookUrl ?? ""
+        eCoverUrl = src.ruleExplore?.coverUrl ?? ""
+        eIntro = src.ruleExplore?.intro ?? ""
+        eLastChapter = src.ruleExplore?.lastChapter ?? ""
+        eKind = src.ruleExplore?.kind ?? ""
+        eWordCount = src.ruleExplore?.wordCount ?? ""
+        if src.ruleExplore != nil {
+            showExploreRuleFields = true
+        }
+
         iInit = src.ruleBookInfo?.initializeRule ?? ""
         iName = src.ruleBookInfo?.name ?? ""
         iAuthor = src.ruleBookInfo?.author ?? ""
@@ -562,10 +618,11 @@ struct PureReadSourceEditorView: View {
         cNextContentUrl = src.ruleContent?.nextContentUrl ?? ""
         cReplaceRegex = src.ruleContent?.replaceRegex ?? ""
         cSourceRegex = src.ruleContent?.sourceRegex ?? ""
+        cWebJs = src.ruleContent?.webJs ?? ""
     }
 
     private func buildSourceFromForm() -> PureReadBookSource {
-        var copy = originalSource
+        var copy = baseSourceSnapshot
         copy.bookSourceName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         copy.bookSourceUrl = url.trimmingCharacters(in: .whitespacesAndNewlines)
         copy.bookSourceGroup = nonEmpty(group)
@@ -596,6 +653,23 @@ struct PureReadSourceEditorView: View {
         rs.checkKeyWord = nonEmpty(sCheckKeyWord)
         copy.ruleSearch = rs
 
+        let hasAnyExploreRuleField = [
+            eBookList, eName, eAuthor, eBookUrl, eCoverUrl, eIntro, eLastChapter, eKind, eWordCount
+        ].contains { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        if hasAnyExploreRuleField || copy.ruleExplore != nil {
+            var re = copy.ruleExplore ?? PureReadSearchRule()
+            re.bookList = nonEmpty(eBookList)
+            re.name = nonEmpty(eName)
+            re.author = nonEmpty(eAuthor)
+            re.bookUrl = nonEmpty(eBookUrl)
+            re.coverUrl = nonEmpty(eCoverUrl)
+            re.intro = nonEmpty(eIntro)
+            re.lastChapter = nonEmpty(eLastChapter)
+            re.kind = nonEmpty(eKind)
+            re.wordCount = nonEmpty(eWordCount)
+            copy.ruleExplore = hasAnyExploreRuleField ? re : nil
+        }
+
         var ri = copy.ruleBookInfo ?? PureReadBookInfoRule()
         ri.initializeRule = nonEmpty(iInit)
         ri.name = nonEmpty(iName)
@@ -622,6 +696,7 @@ struct PureReadSourceEditorView: View {
         rc.nextContentUrl = nonEmpty(cNextContentUrl)
         rc.replaceRegex = nonEmpty(cReplaceRegex)
         rc.sourceRegex = nonEmpty(cSourceRegex)
+        rc.webJs = nonEmpty(cWebJs)
         copy.ruleContent = rc
 
         return copy
@@ -820,63 +895,286 @@ struct PureReadExpressionDebuggerSheet: View {
     }
 }
 
-// MARK: - WebView 登录 / 验证 Cookie 捕获页
+// MARK: - 书源登录弹窗（支持 Legado `loginUi` 动态表单 + `loginUrl` 网页/Cookie 捕获）
 
 struct PureReadSourceLoginSheet: View {
+    private enum LoginTab: String, CaseIterable, Identifiable {
+        case form = "表单 / Token"
+        case web = "网页 / Cookie"
+        var id: String { rawValue }
+    }
+
     @Environment(\.dismiss) private var dismiss
     let source: PureReadBookSource
     let onCaptureCookies: (String) -> Void
 
+    @State private var activeTab: LoginTab = .web
+    @State private var loginFields: [PureReadSourceLoginField] = []
+    @State private var formValues: [String: String] = [:]
+    @State private var isLoadingFields = false
+    @State private var isRunningAction = false
+    @State private var statusMessage: String? = nil
     @State private var webViewRef: WKWebView? = nil
+    @State private var overrideWebURL: URL? = nil
 
     private var targetURL: URL {
-        let raw = (source.loginUrl?.isEmpty == false ? source.loginUrl! : source.bookSourceUrl)
-        return URL(string: raw) ?? URL(string: "https://example.com")!
+        if let overrideWebURL { return overrideWebURL }
+        if let webURL = PureReadSourceAuthStore.webLoginURL(for: source) {
+            return webURL
+        }
+        let cleanBase = source.bookSourceUrl.split(separator: "#", maxSplits: 1).first.map(String.init) ?? source.bookSourceUrl
+        return URL(string: cleanBase) ?? URL(string: "https://example.com")!
+    }
+
+    private var hasFormFields: Bool {
+        !loginFields.isEmpty
     }
 
     var body: some View {
         ReadingNavigationStack {
-            PureReadLoginWebView(url: targetURL, webViewRef: $webViewRef)
-                .navigationTitle("登录 / 验证 · \(source.bookSourceName)")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button("取消") { dismiss() }
+            VStack(spacing: 0) {
+                if hasFormFields {
+                    Picker("登录方式", selection: $activeTab) {
+                        ForEach(LoginTab.allCases) { tab in
+                            Text(tab.rawValue).tag(tab)
+                        }
                     }
-                    ToolbarItem(placement: .confirmationAction) {
+                    .pickerStyle(.segmented)
+                    .padding(.horizontal)
+                    .padding(.vertical, 8)
+                }
+
+                if activeTab == .form && hasFormFields {
+                    loginFormBody
+                } else {
+                    PureReadLoginWebView(url: targetURL, webViewRef: $webViewRef)
+                }
+            }
+            .navigationTitle("登录 / 验证 · \(source.bookSourceName)")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    if activeTab == .form && hasFormFields {
+                        Button("保存表单") {
+                            PureReadSourceAuthStore.shared.putLoginInfo(formValues, for: source.bookSourceUrl)
+                            Toast.show("已保存书源登录信息")
+                            dismiss()
+                        }
+                    } else {
                         Button("保存 Cookie") {
-                            webViewRef?.configuration.websiteDataStore.httpCookieStore.getAllCookies { cookies in
-                                let host = targetURL.host?.lowercased() ?? ""
-                                let matched = cookies.filter {
-                                    host.isEmpty || host.hasSuffix($0.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased())
-                                }
-                                let list = matched.isEmpty ? cookies : matched
-                                for c in list {
-                                    HTTPCookieStorage.shared.setCookie(c)
-                                }
-                                let header = list.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
-                                DispatchQueue.main.async {
-                                    onCaptureCookies(header)
-                                    dismiss()
-                                }
-                            }
+                            captureWebViewCookies()
                         }
                     }
                 }
+            }
+            .task {
+                await loadLoginFormIfNeeded()
+            }
+        }
+    }
+
+    private var loginFormBody: some View {
+        Form {
+            let inputFields = loginFields.filter { $0.type == .text || $0.type == .password }
+            if !inputFields.isEmpty {
+                Section("账号 / Token 凭证") {
+                    ForEach(inputFields) { field in
+                        let binding = Binding<String>(
+                            get: { formValues[field.name] ?? "" },
+                            set: { formValues[field.name] = $0 }
+                        )
+                        if field.type == .password {
+                            SecureField(field.name, text: binding)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled(true)
+                        } else {
+                            TextField(field.name, text: binding)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled(true)
+                        }
+                    }
+                }
+            }
+
+            let actionButtons = loginFields.filter { $0.type == .button }
+            if !actionButtons.isEmpty {
+                Section("书源登录操作") {
+                    ForEach(actionButtons) { btn in
+                        Button {
+                            runFormAction(btn.action, label: btn.name)
+                        } label: {
+                            HStack {
+                                Text(btn.name)
+                                Spacer()
+                                if isRunningAction {
+                                    ProgressView().controlSize(.small)
+                                }
+                            }
+                        }
+                        .disabled(isRunningAction)
+                    }
+                }
+            }
+
+            if let statusMessage, !statusMessage.isEmpty {
+                Section("执行反馈") {
+                    Text(statusMessage)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+            }
+
+            if PureReadSourceAuthStore.shared.hasSavedAuth(for: source.bookSourceUrl) {
+                Section {
+                    Button(role: .destructive) {
+                        PureReadSourceAuthStore.shared.clearAuth(for: source.bookSourceUrl)
+                        formValues = [:]
+                        statusMessage = "已清除此书源的登录凭证与动态请求头"
+                        Toast.show("已清除书源登录态")
+                    } label: {
+                        Label("清除已保存登录态", systemImage: "trash")
+                    }
+                }
+            }
+        }
+    }
+
+    private func loadLoginFormIfNeeded() async {
+        guard !isLoadingFields else { return }
+        isLoadingFields = true
+        defer { isLoadingFields = false }
+
+        let saved = PureReadSourceAuthStore.shared.loginInfoMap(for: source.bookSourceUrl)
+        formValues = saved
+
+        let parsed = await PureReadSourceAuthStore.parseLoginUI(
+            for: source,
+            ruleEngine: PureReadRuleEngine()
+        )
+        loginFields = parsed
+        if !parsed.isEmpty {
+            activeTab = .form
+        }
+    }
+
+    private func runFormAction(_ action: String?, label: String) {
+        isRunningAction = true
+        statusMessage = nil
+        Task {
+            do {
+                let result = try await PureReadSourceAuthStore.executeLoginAction(
+                    action: action,
+                    source: source,
+                    formValues: formValues,
+                    ruleEngine: PureReadRuleEngine()
+                )
+                if let url = URL(string: result),
+                   let scheme = url.scheme?.lowercased(),
+                   scheme == "http" || scheme == "https" {
+                    overrideWebURL = url
+                    activeTab = .web
+                    statusMessage = "已切换到网页完成「\(label)」"
+                } else {
+                    statusMessage = result
+                    Toast.show("已执行「\(label)」")
+                }
+            } catch {
+                statusMessage = "执行失败：\(error.localizedDescription)"
+            }
+            isRunningAction = false
+        }
+    }
+
+    private func captureWebViewCookies() {
+        webViewRef?.configuration.websiteDataStore.httpCookieStore.getAllCookies { cookies in
+            let currentURL = webViewRef?.url ?? targetURL
+            let cleanBaseStr = source.bookSourceUrl.split(separator: "#", maxSplits: 1).first.map(String.init) ?? source.bookSourceUrl
+            let sourceBaseURL = URL(string: cleanBaseStr)
+            let sourceHost = sourceBaseURL?.host?.lowercased() ?? ""
+            let currentHost = currentURL.host?.lowercased() ?? ""
+
+            func hostMatches(_ host: String, cookieDomain: String) -> Bool {
+                guard !host.isEmpty && !cookieDomain.isEmpty else { return false }
+                return host == cookieDomain || host.hasSuffix(".\(cookieDomain)") || cookieDomain.hasSuffix(".\(host)")
+            }
+
+            // 按域名分组写入当前书源隔离的 CookieJar，不污染全局 HTTPCookieStorage.shared，同时兼顾跨域 SSO 登录（如小米账号跳转多看）
+            var byDomain: [String: [HTTPCookie]] = [:]
+            var sourceMatched: [HTTPCookie] = []
+            var currentMatched: [HTTPCookie] = []
+            for cookie in cookies {
+                let domain = cookie.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+                if !domain.isEmpty {
+                    byDomain[domain, default: []].append(cookie)
+                }
+                if hostMatches(sourceHost, cookieDomain: domain) {
+                    sourceMatched.append(cookie)
+                }
+                if hostMatches(currentHost, cookieDomain: domain) {
+                    currentMatched.append(cookie)
+                }
+            }
+
+            let primaryList: [HTTPCookie]
+            if !sourceMatched.isEmpty {
+                primaryList = sourceMatched
+            } else if !currentMatched.isEmpty {
+                primaryList = currentMatched
+            } else {
+                primaryList = cookies
+            }
+            let primaryHeader = primaryList.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+
+            Task {
+                if let jar = PureReadNetworkRegistry.shared.cookieJar {
+                    for (domain, domainCookies) in byDomain {
+                        let domainHeader = domainCookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+                        if !domainHeader.isEmpty, let domainURL = URL(string: "https://\(domain)") {
+                            await jar.setManualCookieHeader(domainHeader, for: domainURL, scopeID: source.bookSourceUrl)
+                        }
+                    }
+                    if !primaryHeader.isEmpty {
+                        await jar.setManualCookieHeader(primaryHeader, for: currentURL, scopeID: source.bookSourceUrl)
+                        if let sourceBaseURL {
+                            await jar.setManualCookieHeader(primaryHeader, for: sourceBaseURL, scopeID: source.bookSourceUrl)
+                        }
+                    }
+                }
+                if !primaryHeader.isEmpty,
+                   let headerJSONData = try? JSONSerialization.data(withJSONObject: ["Cookie": primaryHeader]),
+                   let headerJSON = String(data: headerJSONData, encoding: .utf8) {
+                    PureReadSourceAuthStore.shared.putLoginHeader(headerJSON, for: source.bookSourceUrl)
+                }
+                await MainActor.run {
+                    onCaptureCookies(primaryHeader)
+                    dismiss()
+                }
+            }
         }
     }
 }
 
-private struct PureReadLoginWebView: UIViewRepresentable {
+struct PureReadLoginWebView: UIViewRepresentable {
     let url: URL
     @Binding var webViewRef: WKWebView?
 
     func makeUIView(context: Context) -> WKWebView {
-        let wv = WKWebView(frame: .zero)
+        let config = WKWebViewConfiguration()
+        config.defaultWebpagePreferences.allowsContentJavaScript = true
+        let wv = WKWebView(frame: .zero, configuration: config)
+        wv.customUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
         wv.load(URLRequest(url: url))
         DispatchQueue.main.async { webViewRef = wv }
         return wv
     }
 
-    func updateUIView(_ uiView: WKWebView, context: Context) {}
+    func updateUIView(_ uiView: WKWebView, context: Context) {
+        if uiView.url == nil {
+            uiView.load(URLRequest(url: url))
+        }
+    }
 }

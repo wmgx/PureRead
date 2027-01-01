@@ -31,6 +31,8 @@ struct PureReadStatisticsView: View {
         let periodSessions: [PureReadReadingSession]
         let periodTotalSeconds: Int
         let periodListeningSeconds: Int
+        let periodReadingSeconds: Int
+        let periodReadingWords: Int
         let periodTotalWords: Int
         let periodTopBooks: [PureReadBookStatEntry]
         let chartBuckets: [ChartBucket]
@@ -39,6 +41,8 @@ struct PureReadStatisticsView: View {
             periodSessions: [],
             periodTotalSeconds: 0,
             periodListeningSeconds: 0,
+            periodReadingSeconds: 0,
+            periodReadingWords: 0,
             periodTotalWords: 0,
             periodTopBooks: [],
             chartBuckets: []
@@ -77,6 +81,8 @@ struct PureReadStatisticsView: View {
     @State private var selectedBucketID: String? = nil
     @State private var selectedHeatmapDay: PureReadHeatmapDay? = nil
     @State private var showShareCardSheet = false
+    @State private var highlightTotalCount: Int = 0
+    @State private var showAchievementsSheet = false
 
     @State private var aiPeriod: PureReadAIAnalyticsPeriod = .week
     @State private var aiSnapshot: PureReadAIAnalyticsSnapshot? = nil
@@ -105,6 +111,8 @@ struct PureReadStatisticsView: View {
     private var periodSessions: [PureReadReadingSession] { readingCache.periodSessions }
     private var periodTotalSeconds: Int { readingCache.periodTotalSeconds }
     private var periodListeningSeconds: Int { readingCache.periodListeningSeconds }
+    private var periodReadingSeconds: Int { readingCache.periodReadingSeconds }
+    private var periodReadingWords: Int { readingCache.periodReadingWords }
     private var periodTotalWords: Int { readingCache.periodTotalWords }
     private var periodTopBooks: [PureReadBookStatEntry] { readingCache.periodTopBooks }
     private var chartBuckets: [ChartBucket] { readingCache.chartBuckets }
@@ -159,6 +167,8 @@ struct PureReadStatisticsView: View {
 
         var totalSeconds = 0
         var listeningSeconds = 0
+        var readingSeconds = 0
+        var readingWords = 0
         var totalWords = 0
         var bookMap: [String: (title: String, sec: Int, words: Int, count: Int)] = [:]
 
@@ -166,6 +176,9 @@ struct PureReadStatisticsView: View {
             totalSeconds += s.durationSeconds
             if s.isListening {
                 listeningSeconds += s.durationSeconds
+            } else {
+                readingSeconds += s.durationSeconds
+                readingWords += s.wordsRead
             }
             totalWords += s.wordsRead
             var entry = bookMap[s.bookUrl] ?? (s.bookTitle, 0, 0, 0)
@@ -261,6 +274,8 @@ struct PureReadStatisticsView: View {
             periodSessions: filtered,
             periodTotalSeconds: totalSeconds,
             periodListeningSeconds: listeningSeconds,
+            periodReadingSeconds: readingSeconds,
+            periodReadingWords: readingWords,
             periodTotalWords: totalWords,
             periodTopBooks: topBooks,
             chartBuckets: buckets
@@ -356,8 +371,10 @@ struct PureReadStatisticsView: View {
         .task(id: dashboardMode) {
             if dashboardMode == .reading && snapshot == nil {
                 let loaded = await container.statsStore.loadSessions()
+                let hlCount = (try? await container.highlightStore.allHighlights().count) ?? 0
                 guard !Task.isCancelled else { return }
                 sessions = loaded
+                highlightTotalCount = hlCount
                 snapshot = PureReadReadingStatsStore.computeSnapshot(sessions: loaded)
                 readingCache = Self.computeReadingPeriodCache(sessions: loaded, period: period)
             }
@@ -402,6 +419,18 @@ struct PureReadStatisticsView: View {
                 )
             }
         }
+        .sheet(isPresented: $showAchievementsSheet) {
+            if let snap = snapshot {
+                PureReadAchievementsWallSheet(
+                    achievements: PureReadReadingAchievement.evaluate(
+                        snapshot: snap,
+                        sessions: sessions,
+                        books: container.books,
+                        highlightCount: highlightTotalCount
+                    )
+                )
+            }
+        }
     }
 
     @ViewBuilder
@@ -430,11 +459,77 @@ struct PureReadStatisticsView: View {
             .statisticsSurface()
             readingVsListeningCard(snap)
             heatmapCard(snap)
+            achievementsPreviewCard(snap)
             leaderboardCard
         } else {
             ProgressView("正在汇总阅读统计…")
                 .frame(maxWidth: .infinity, minHeight: 220)
         }
+    }
+
+    private func achievementsPreviewCard(_ snap: PureReadReadingStatsSnapshot) -> some View {
+        let items = PureReadReadingAchievement.evaluate(
+            snapshot: snap,
+            sessions: sessions,
+            books: container.books,
+            highlightCount: highlightTotalCount
+        )
+        let unlocked = items.filter(\.unlocked)
+        let previewItems = Array((unlocked + items.filter { !$0.unlocked }).prefix(4))
+        return VStack(alignment: .leading, spacing: PRSpacing.sm) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("阅读成就")
+                        .font(.subheadline.weight(.semibold))
+                    Text("已解锁 \(unlocked.count) / \(items.count) 枚里程碑勋章")
+                        .font(.caption)
+                        .foregroundStyle(ReadingTheme.secondaryInk)
+                }
+                Spacer()
+                Button {
+                    PRHaptics.selection()
+                    showAchievementsSheet = true
+                } label: {
+                    HStack(spacing: 3) {
+                        Text("全部勋章")
+                            .font(.caption.weight(.semibold))
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                    .foregroundStyle(ReadingTheme.accent)
+                }
+                .buttonStyle(.plain)
+            }
+
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 4), spacing: 10) {
+                ForEach(previewItems) { badge in
+                    VStack(spacing: 6) {
+                        ZStack {
+                            Circle()
+                                .fill(badge.unlocked ? ReadingTheme.accentSoft : ReadingTheme.separator.opacity(0.28))
+                                .frame(width: 44, height: 44)
+                            Image(systemName: badge.systemImage)
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(badge.unlocked ? ReadingTheme.accent : ReadingTheme.tertiaryInk)
+                        }
+                        Text(badge.title)
+                            .font(.caption2.weight(badge.unlocked ? .semibold : .regular))
+                            .foregroundStyle(badge.unlocked ? ReadingTheme.ink : ReadingTheme.secondaryInk)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 6)
+                    .opacity(badge.unlocked ? 1 : 0.65)
+                }
+            }
+            .contentShape(Rectangle())
+            .onTapGesture {
+                PRHaptics.selection()
+                showAchievementsSheet = true
+            }
+        }
+        .statisticsSurface()
     }
 
     private func readingGoals(_ snap: PureReadReadingStatsSnapshot) -> some View {
@@ -592,7 +687,9 @@ struct PureReadStatisticsView: View {
             case .all: return "历史累计"
             }
         }()
-        let wpm = periodTotalSeconds >= 30 ? Int((Double(periodTotalWords) / (Double(periodTotalSeconds) / 60.0)).rounded()) : snap.wordsPerMinute
+        let wpm = periodReadingSeconds >= 30
+            ? Int((Double(periodReadingWords) / (Double(periodReadingSeconds) / 60.0)).rounded())
+            : snap.wordsPerMinute
 
         return LazyVGrid(columns: metricColumns, alignment: .leading, spacing: PRSpacing.md) {
             quadMetric(title: periodLabel, value: formatDuration(periodTotalSeconds))
@@ -1504,6 +1601,253 @@ struct PureReadStatsShareCardSheet: View {
                 )
                 y += 66
             }
+        }
+    }
+}
+
+// MARK: - 纯本地阅读成就勋章墙
+
+struct PureReadAchievementsWallSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let achievements: [PureReadReadingAchievement]
+
+    @State private var selectedBadge: PureReadReadingAchievement? = nil
+    @State private var shareImage: UIImage? = nil
+    @State private var showShareSheet = false
+
+    private var unlockedBadges: [PureReadReadingAchievement] {
+        achievements.filter(\.unlocked)
+    }
+
+    private var completionRatio: Double {
+        guard !achievements.isEmpty else { return 0 }
+        return Double(unlockedBadges.count) / Double(achievements.count)
+    }
+
+    var body: some View {
+        ReadingNavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: PRSpacing.lg) {
+                    summaryHeader
+                    badgeGrid
+                }
+                .padding(.horizontal, PRSpacing.md)
+                .padding(.vertical, PRSpacing.md)
+            }
+            .background(ReadingTheme.canvas.ignoresSafeArea())
+            .navigationTitle("阅读成就")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        PRHaptics.selection()
+                        shareImage = renderAchievementsPoster()
+                        showShareSheet = true
+                    } label: {
+                        Label("分享成就图", systemImage: "square.and.arrow.up")
+                    }
+                }
+            }
+            .alert(
+                selectedBadge?.title ?? "",
+                isPresented: Binding(
+                    get: { selectedBadge != nil },
+                    set: { if !$0 { selectedBadge = nil } }
+                )
+            ) {
+                Button("知道了", role: .cancel) { selectedBadge = nil }
+            } message: {
+                if let badge = selectedBadge {
+                    Text("\(badge.subtitle)\n当前进度：\(badge.progressLabel)\(badge.unlocked ? "（已达成）" : "")")
+                }
+            }
+            .sheet(isPresented: $showShareSheet) {
+                if let img = shareImage {
+                    PureReadActivityShareSheet(items: [img])
+                }
+            }
+        }
+    }
+
+    private var summaryHeader: some View {
+        VStack(alignment: .leading, spacing: PRSpacing.sm) {
+            HStack(alignment: .firstTextBaseline) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("已解锁 \(unlockedBadges.count) / \(achievements.count) 枚成就")
+                        .font(.headline)
+                        .foregroundStyle(ReadingTheme.ink)
+                    Text("基于本机阅读时长、完本书籍与笔记实时结算")
+                        .font(.caption)
+                        .foregroundStyle(ReadingTheme.secondaryInk)
+                }
+                Spacer()
+                Text("\(Int((completionRatio * 100).rounded()))%")
+                    .font(.system(.title3, design: .rounded).weight(.bold))
+                    .foregroundStyle(ReadingTheme.accent)
+            }
+            ProgressView(value: completionRatio)
+                .tint(ReadingTheme.accent)
+        }
+        .statisticsSurface()
+    }
+
+    private var badgeGrid: some View {
+        let columns = Array(repeating: GridItem(.flexible(), spacing: 12), count: 3)
+        return LazyVGrid(columns: columns, spacing: 12) {
+            ForEach(achievements) { badge in
+                Button {
+                    PRHaptics.selection()
+                    selectedBadge = badge
+                } label: {
+                    VStack(spacing: 8) {
+                        ZStack(alignment: .bottomTrailing) {
+                            Circle()
+                                .fill(badge.unlocked ? ReadingTheme.accentSoft : ReadingTheme.separator.opacity(0.22))
+                                .overlay(
+                                    Circle()
+                                        .strokeBorder(
+                                            badge.unlocked ? ReadingTheme.accent.opacity(0.45) : ReadingTheme.separator.opacity(0.35),
+                                            lineWidth: 1.2
+                                        )
+                                )
+                                .frame(width: 54, height: 54)
+                                .overlay(
+                                    Image(systemName: badge.systemImage)
+                                        .font(.title3.weight(.semibold))
+                                        .foregroundStyle(badge.unlocked ? ReadingTheme.accent : ReadingTheme.tertiaryInk)
+                                )
+                            if badge.unlocked {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.system(size: 16))
+                                    .foregroundStyle(ReadingTheme.accent)
+                                    .background(Circle().fill(ReadingTheme.surface).padding(2))
+                                    .offset(x: 2, y: 2)
+                            }
+                        }
+
+                        Text(badge.title)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(badge.unlocked ? ReadingTheme.ink : ReadingTheme.secondaryInk)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+
+                        ProgressView(value: badge.progressFraction)
+                            .tint(badge.unlocked ? ReadingTheme.accent : ReadingTheme.tertiaryInk)
+                            .scaleEffect(x: 1, y: 0.7, anchor: .center)
+
+                        Text(badge.progressLabel)
+                            .font(.system(size: 10, design: .rounded))
+                            .foregroundStyle(ReadingTheme.secondaryInk)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
+                    .padding(.horizontal, 8)
+                    .background(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .fill(ReadingTheme.surface)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .strokeBorder(
+                                        badge.unlocked ? ReadingTheme.accent.opacity(0.26) : ReadingTheme.separator.opacity(0.3),
+                                        lineWidth: 0.8
+                                    )
+                            )
+                    )
+                    .opacity(badge.unlocked ? 1.0 : 0.72)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private func renderAchievementsPoster() -> UIImage {
+        let size = CGSize(width: 900, height: 1240)
+        let renderer = UIGraphicsImageRenderer(size: size)
+        return renderer.image { ctx in
+            let rect = CGRect(origin: .zero, size: size)
+            let colors = [
+                UIColor(red: 0.10, green: 0.12, blue: 0.16, alpha: 1).cgColor,
+                UIColor(red: 0.17, green: 0.19, blue: 0.24, alpha: 1).cgColor
+            ]
+            if let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors as CFArray, locations: [0, 1]) {
+                ctx.cgContext.drawLinearGradient(gradient, start: .zero, end: CGPoint(x: size.width, y: size.height), options: [])
+            } else {
+                UIColor(red: 0.12, green: 0.14, blue: 0.18, alpha: 1).setFill()
+                ctx.fill(rect)
+            }
+
+            let eyebrowAttr: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 28, weight: .semibold),
+                .foregroundColor: UIColor.white.withAlphaComponent(0.72)
+            ]
+            ("纯阅 · 本地阅读成就墙" as NSString).draw(at: CGPoint(x: 64, y: 70), withAttributes: eyebrowAttr)
+
+            let heroAttr: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 72, weight: .bold),
+                .foregroundColor: UIColor.white
+            ]
+            ("\(unlockedBadges.count) / \(achievements.count) 枚已解锁" as NSString).draw(at: CGPoint(x: 64, y: 128), withAttributes: heroAttr)
+
+            // 进度条
+            let barRect = CGRect(x: 64, y: 234, width: size.width - 128, height: 16)
+            UIColor.white.withAlphaComponent(0.16).setFill()
+            UIBezierPath(roundedRect: barRect, cornerRadius: 8).fill()
+            let fillWidth = max(16, barRect.width * CGFloat(completionRatio))
+            UIColor(red: 0.94, green: 0.75, blue: 0.36, alpha: 1).setFill()
+            UIBezierPath(roundedRect: CGRect(x: barRect.minX, y: barRect.minY, width: fillWidth, height: barRect.height), cornerRadius: 8).fill()
+
+            // 两列勋章列表（优先展示已解锁，再展示进行中）
+            let ordered = unlockedBadges + achievements.filter { !$0.unlocked }
+            let cardW: CGFloat = (size.width - 128 - 24) / 2
+            let cardH: CGFloat = 112
+            let startY: CGFloat = 292
+            for (idx, badge) in ordered.prefix(12).enumerated() {
+                let col = idx % 2
+                let row = idx / 2
+                let x = 64 + CGFloat(col) * (cardW + 24)
+                let y = startY + CGFloat(row) * (cardH + 18)
+                let cardRect = CGRect(x: x, y: y, width: cardW, height: cardH)
+                UIColor.white.withAlphaComponent(badge.unlocked ? 0.14 : 0.06).setFill()
+                UIBezierPath(roundedRect: cardRect, cornerRadius: 18).fill()
+
+                let iconTint = badge.unlocked
+                    ? UIColor(red: 0.96, green: 0.78, blue: 0.40, alpha: 1)
+                    : UIColor.white.withAlphaComponent(0.35)
+                if let symbol = UIImage(systemName: badge.systemImage)?
+                    .withTintColor(iconTint, renderingMode: .alwaysOriginal) {
+                    symbol.draw(in: CGRect(x: x + 20, y: y + 32, width: 42, height: 42))
+                }
+
+                let titleAttr: [NSAttributedString.Key: Any] = [
+                    .font: UIFont.systemFont(ofSize: 28, weight: .semibold),
+                    .foregroundColor: badge.unlocked ? UIColor.white : UIColor.white.withAlphaComponent(0.55)
+                ]
+                (badge.title as NSString).draw(
+                    in: CGRect(x: x + 78, y: y + 22, width: cardW - 94, height: 36),
+                    withAttributes: titleAttr
+                )
+
+                let subAttr: [NSAttributedString.Key: Any] = [
+                    .font: UIFont.systemFont(ofSize: 22, weight: .regular),
+                    .foregroundColor: UIColor.white.withAlphaComponent(badge.unlocked ? 0.78 : 0.42)
+                ]
+                let subLine = badge.unlocked ? "✓ \(badge.progressLabel)" : badge.progressLabel
+                (subLine as NSString).draw(
+                    in: CGRect(x: x + 78, y: y + 62, width: cardW - 94, height: 30),
+                    withAttributes: subAttr
+                )
+            }
+
+            let footerAttr: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 24, weight: .medium),
+                .foregroundColor: UIColor.white.withAlphaComponent(0.55)
+            ]
+            ("PureRead · 纯粹的本地阅读记录" as NSString).draw(at: CGPoint(x: 64, y: size.height - 84), withAttributes: footerAttr)
         }
     }
 }

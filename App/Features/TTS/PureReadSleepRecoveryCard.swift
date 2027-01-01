@@ -64,6 +64,14 @@ struct PureReadSleepRecoveryCard: View {
 extension PureReadCompanionContext {
     /// 换用自定义锚点（例如听书"最后一次操作位置"）。锚点不在当前章时不再携带当前章正文，避免越界。
     func withAnchor(_ anchor: PureReadReadingAnchor) -> PureReadCompanionContext {
+        withAnchor(
+            anchor,
+            currentChapterText: anchor.chapterIndex == self.anchor.chapterIndex ? currentChapterText : nil
+        )
+    }
+
+    /// 换用自定义锚点并显式指定同章正文（或传 nil 清空当前章正文，避免坐标系差异导致越界）。
+    func withAnchor(_ anchor: PureReadReadingAnchor, currentChapterText: String?) -> PureReadCompanionContext {
         PureReadCompanionContext(
             engine: engine,
             aiService: aiService,
@@ -72,7 +80,7 @@ extension PureReadCompanionContext {
             isPrivate: isPrivate,
             source: source,
             anchor: anchor,
-            currentChapterText: anchor.chapterIndex == self.anchor.chapterIndex ? currentChapterText : nil,
+            currentChapterText: currentChapterText,
             lastReadAt: lastReadAt, typography: typography, onJumpToText: onJumpToText, highlights: highlights
         )
     }

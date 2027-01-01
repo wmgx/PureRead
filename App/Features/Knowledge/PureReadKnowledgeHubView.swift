@@ -33,10 +33,17 @@ struct PureReadKnowledgeHubView: View {
     @State private var quickOnlyNotes = false
     @State private var isSelecting = false
     @State private var selectedIDs: Set<String> = []
+    private struct JumpTarget: Identifiable {
+        let id = UUID()
+        let book: PureReadBook
+        let initialCorpusAnchor: CorpusAnchor?
+    }
+
     @State private var selectedForCard: ReadingHighlight? = nil
     @State private var editingHighlight: ReadingHighlight? = nil
-    @State private var jumpBook: PureReadBook? = nil
+    @State private var jumpTarget: JumpTarget? = nil
     @State private var showBatchDeleteConfirm: Bool = false
+    @State private var exportedShareURL: URL? = nil
     @State private var reviewIndex: Int = 0
     @State private var reviewDragOffset: CGFloat = 0
 
@@ -157,6 +164,21 @@ struct PureReadKnowledgeHubView: View {
                     Button {
                         Task {
                             let md = await container.highlightStore.exportMarkdown(for: filtered)
+                            guard !md.isEmpty else {
+                                Toast.show("暂无可导出的划线笔记", kind: .information)
+                                return
+                            }
+                            let fileURL = FileManager.default.temporaryDirectory
+                                .appendingPathComponent("PureRead-Highlights.md")
+                            try? Data(md.utf8).write(to: fileURL, options: .atomic)
+                            exportedShareURL = fileURL
+                        }
+                    } label: {
+                        Label("导出划线 Markdown 文件 (.md)", systemImage: "arrow.up.doc")
+                    }
+                    Button {
+                        Task {
+                            let md = await container.highlightStore.exportMarkdown(for: filtered)
                             if md.isEmpty {
                                 Toast.show("暂无可导出的划线笔记", kind: .information)
                             } else {
@@ -166,6 +188,18 @@ struct PureReadKnowledgeHubView: View {
                         }
                     } label: {
                         Label("复制划线 Markdown", systemImage: "doc.text")
+                    }
+                    Button {
+                        let enc = JSONEncoder()
+                        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+                        if let d = try? enc.encode(filteredBookmarks) {
+                            let fileURL = FileManager.default.temporaryDirectory
+                                .appendingPathComponent("PureRead-Bookmarks.json")
+                            try? d.write(to: fileURL, options: .atomic)
+                            exportedShareURL = fileURL
+                        }
+                    } label: {
+                        Label("导出书签 JSON 文件 (.json)", systemImage: "square.and.arrow.up.on.square")
                     }
                     Button {
                         let enc = JSONEncoder()
@@ -182,7 +216,18 @@ struct PureReadKnowledgeHubView: View {
                 }
             }
         }
+        .sheet(isPresented: Binding(
+            get: { exportedShareURL != nil },
+            set: { if !$0 { exportedShareURL = nil } }
+        )) {
+            if let shareURL = exportedShareURL {
+                PureReadActivityShareSheet(items: [shareURL])
+            }
+        }
         .task { await load() }
+        .onChange(of: container.privateBooks.map(\.bookUrl)) { _ in
+            Task { await load() }
+        }
         .sheet(item: $selectedForCard) { item in
             PureReadQuoteCardSheet(highlight: item)
         }
@@ -195,8 +240,18 @@ struct PureReadKnowledgeHubView: View {
                 }
             }
         }
-        .fullScreenCover(item: $jumpBook) { target in
-            PureReadReaderView(book: target).environmentObject(container)
+        .fullScreenCover(item: $jumpTarget) { target in
+            switch target.book.kind {
+            case .localPDF:
+                PureReadPDFReaderView(book: target.book).environmentObject(container)
+            case .localComic:
+                PureReadComicReaderView(book: target.book).environmentObject(container)
+            default:
+                PureReadReaderView(
+                    book: target.book,
+                    initialCorpusAnchor: target.initialCorpusAnchor
+                ).environmentObject(container)
+            }
         }
     }
 
@@ -393,7 +448,12 @@ struct PureReadKnowledgeHubView: View {
                                         .lineLimit(1)
                                     Spacer()
                                     Button("跳转") {
-                                        jumpToBook(bookUrl: bm.bookUrl, bookName: bm.bookName, chapterIndex: bm.chapterIndex)
+                                        jumpToBook(
+                                            bookUrl: bm.bookUrl,
+                                            bookName: bm.bookName,
+                                            chapterIndex: bm.chapterIndex,
+                                            chapterPosition: bm.chapterPosition
+                                        )
                                     }
                                     .font(.caption.weight(.medium))
                                     .foregroundStyle(ReadingTheme.accent)
@@ -414,11 +474,21 @@ struct PureReadKnowledgeHubView: View {
                                 .background(ReadingTheme.flatCard, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                                 .contentShape(Rectangle())
                                 .onTapGesture {
-                                    jumpToBook(bookUrl: bm.bookUrl, bookName: bm.bookName, chapterIndex: bm.chapterIndex)
+                                    jumpToBook(
+                                        bookUrl: bm.bookUrl,
+                                        bookName: bm.bookName,
+                                        chapterIndex: bm.chapterIndex,
+                                        chapterPosition: bm.chapterPosition
+                                    )
                                 }
                                 .contextMenu {
                                 Button {
-                                    jumpToBook(bookUrl: bm.bookUrl, bookName: bm.bookName, chapterIndex: bm.chapterIndex)
+                                    jumpToBook(
+                                        bookUrl: bm.bookUrl,
+                                        bookName: bm.bookName,
+                                        chapterIndex: bm.chapterIndex,
+                                        chapterPosition: bm.chapterPosition
+                                    )
                                 } label: {
                                     Label("跳转阅读该章", systemImage: "book")
                                 }
@@ -505,7 +575,13 @@ struct PureReadKnowledgeHubView: View {
                 Spacer()
                 if !isSelecting {
                     Button {
-                        jumpToBook(bookUrl: item.bookUrl, bookName: item.bookName, chapterIndex: item.chapterIndex)
+                        jumpToBook(
+                            bookUrl: item.bookUrl,
+                            bookName: item.bookName,
+                            chapterIndex: item.chapterIndex,
+                            chapterPosition: 0,
+                            highlight: item
+                        )
                     } label: {
                         Image(systemName: "arrow.up.right.square")
                             .font(.caption)
@@ -554,7 +630,13 @@ struct PureReadKnowledgeHubView: View {
         }
         .contextMenu {
             Button {
-                jumpToBook(bookUrl: item.bookUrl, bookName: item.bookName, chapterIndex: item.chapterIndex)
+                jumpToBook(
+                    bookUrl: item.bookUrl,
+                    bookName: item.bookName,
+                    chapterIndex: item.chapterIndex,
+                    chapterPosition: 0,
+                    highlight: item
+                )
             } label: {
                 Label("跳转阅读该章", systemImage: "book")
             }
@@ -702,11 +784,41 @@ struct PureReadKnowledgeHubView: View {
         }
     }
 
-    private func jumpToBook(bookUrl: String, bookName: String, chapterIndex: Int) {
-        if var found = container.books.first(where: { $0.bookUrl == bookUrl || $0.name == bookName })
-            ?? container.privateBooks.first(where: { $0.bookUrl == bookUrl || $0.name == bookName }) {
-            found.currentChapterIndex = max(0, chapterIndex)
-            jumpBook = found
+    private func jumpToBook(
+        bookUrl: String,
+        bookName: String,
+        chapterIndex: Int,
+        chapterPosition: Int = 0,
+        highlight: ReadingHighlight? = nil
+    ) {
+        let privateBookURLs = Set(container.privateBooks.map(\.bookUrl))
+        guard !privateBookURLs.contains(bookUrl) else {
+            Toast.show("书架中未找到《\(bookName)》", kind: .warning)
+            return
+        }
+        if var found = container.books.first(where: { $0.bookUrl == bookUrl })
+            ?? container.books.first(where: { $0.name == bookName }) {
+            let safeChapterIndex = max(0, chapterIndex)
+            found.currentChapterIndex = safeChapterIndex
+            found.currentChapterPosition = max(0, chapterPosition)
+            let anchor: CorpusAnchor?
+            if let highlight, found.kind != .localPDF, found.kind != .localComic {
+                let trimmedQuote = highlight.quote.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmedQuote.isEmpty {
+                    anchor = CorpusAnchor(
+                        ord: Int32(clamping: safeChapterIndex * 1024),
+                        quote: trimmedQuote,
+                        prefix8: String(highlight.prefix.suffix(8)),
+                        suffix8: String(highlight.suffix.prefix(8)),
+                        u16Hint: Int32(clamping: max(0, highlight.startOffset))
+                    )
+                } else {
+                    anchor = nil
+                }
+            } else {
+                anchor = nil
+            }
+            jumpTarget = JumpTarget(book: found, initialCorpusAnchor: anchor)
         } else {
             Toast.show("书架中未找到《\(bookName)》", kind: .warning)
         }
@@ -718,8 +830,11 @@ struct PureReadKnowledgeHubView: View {
     }
 
     private func load() async {
-        highlights = (try? await container.highlightStore.allHighlights()) ?? []
-        bookmarks = (try? await container.libraryStore.loadBookmarks()) ?? []
+        let privateBookURLs = Set(container.privateBooks.map(\.bookUrl))
+        let allHighlights = (try? await container.highlightStore.allHighlights()) ?? []
+        let allBookmarks = (try? await container.libraryStore.loadBookmarks()) ?? []
+        highlights = allHighlights.filter { !privateBookURLs.contains($0.bookUrl) }
+        bookmarks = allBookmarks.filter { !privateBookURLs.contains($0.bookUrl) }
     }
 }
 

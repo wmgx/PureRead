@@ -62,13 +62,7 @@ struct PureReadCitedAnswerView: View {
                                     .foregroundStyle(ReadingTheme.companionMuted)
                             }
                             .foregroundStyle(ReadingTheme.companionBlue)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(ReadingTheme.companionChip.opacity(0.7), in: Capsule())
-                            .overlay {
-                                Capsule().strokeBorder(ReadingTheme.companionBorder, lineWidth: 0.5)
-                            }
-                            .frame(minHeight: 36)
+                            .frame(minHeight: 44)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -290,7 +284,7 @@ struct PureReadAnswerRating: View {
                 .accessibilityLabel(copied ? "已复制回答" : "复制回答")
             }
 
-            if let onRegenerate {
+            if let onRegenerate, !compact {
                 Button {
                     PRHaptics.tap(intensity: 0.8)
                     onRegenerate()
@@ -322,7 +316,7 @@ struct PureReadAnswerRating: View {
                 .accessibilityLabel(isSaved ? "已存为笔记" : "存为笔记")
             }
 
-            ForEach([true, false], id: \.self) { positive in
+            ForEach(compact ? [] : [true, false], id: \.self) { positive in
                 let selected = currentRating == positive
                 Button {
                     toggleRating(positive)
@@ -341,6 +335,25 @@ struct PureReadAnswerRating: View {
 
             if onCopyFull != nil || onDelete != nil {
                 Menu {
+                    if compact {
+                        if let onRegenerate {
+                            Button {
+                                PRHaptics.tap(intensity: 0.8)
+                                onRegenerate()
+                            } label: {
+                                Label("重新生成", systemImage: "arrow.clockwise")
+                            }
+                            .disabled(!canMutate)
+                        }
+                        ForEach([true, false], id: \.self) { positive in
+                            Button { toggleRating(positive) } label: {
+                                Label(positive ? "回答有帮助" : "回答没有帮助",
+                                      systemImage: (positive ? "hand.thumbsup" : "hand.thumbsdown")
+                                          + (currentRating == positive ? ".fill" : ""))
+                            }
+                        }
+                        Divider()
+                    }
                     if let onCopyFull {
                         Button {
                             PRHaptics.selection()

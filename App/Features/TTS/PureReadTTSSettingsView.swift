@@ -39,10 +39,13 @@ enum PureReadPronunciationStore {
 // MARK: - 1. 顶级朗读设置页（对齐原版完整 5 大分区：声音 / 对话配音 / 语速 / 试听 / 额外与更多播放设置）
 
 struct PureReadTTSSettingsView: View {
+    var book: PureReadBook? = nil
     @EnvironmentObject private var container: PureReadAppContainer
 
     @AppStorage("pureread.systemTtsVoice") private var systemVoiceID: String = ""
     @AppStorage("pureread.speechUseDefaultRate") private var useDefaultRate: Bool = true
+    @AppStorage(PureReadAudioPlaybackController.builtInPolyphonesDefaultsKey)
+    private var enableBuiltInPolyphones: Bool = true
 
     @State private var auditionText: String = "微风拂过青石巷口，远山暮色正缓缓降临。"
     @State private var isAuditioning = false
@@ -70,6 +73,15 @@ struct PureReadTTSSettingsView: View {
 
     private var enabledPronunciationCount: Int {
         pronunciationRules.filter(\.isEnabled).count
+    }
+
+    private var pronunciationSummaryText: String {
+        switch (enableBuiltInPolyphones, enabledPronunciationCount) {
+        case (true, 0): return "内置词典"
+        case (true, let n): return "内置 + \(n) 条规则"
+        case (false, 0): return ""
+        case (false, let n): return "\(n) 条手动规则"
+        }
     }
 
     var body: some View {
@@ -141,11 +153,17 @@ struct PureReadTTSSettingsView: View {
         Section {
             Toggle("对话自动音高微调", isOn: $container.audioController.enableDialoguePitch)
                 .tint(ReadingTheme.toggleTint)
-            SpeechOptimizationToggle(audio: container.audioController)
+            if let book {
+                SpeechOptimizationToggle(audio: container.audioController, book: book)
+            }
         } header: {
             Text("对话表现").textCase(nil)
         } footer: {
-            Text("系统语音可用音高区分旁白和对话。开启 AI 后，会将当前章和下一章交给笔记模型，按语境校正读音、断句和对白语速，保留原文。私密书籍不发送。")
+            if let book {
+                Text("系统语音可用音高区分旁白和对话。AI 朗读优化仅对《\(book.name)》生效，开启后会将当前章和下一章交给笔记模型，按语境校正读音、断句和对白语速。私密书籍不发送。")
+            } else {
+                Text("系统语音可用音高区分旁白和对话。AI 精读、精听与朗读优化均按单书独立生效，请在具体书籍的阅读页或听书页中设置。")
+            }
         }
     }
 
@@ -162,6 +180,9 @@ struct PureReadTTSSettingsView: View {
                         container.audioController.speechRate = 1.0
                     }
                 }
+
+            Toggle("按书籍记住独立语速", isOn: $container.audioController.rememberPerBookSpeechRate)
+                .tint(ReadingTheme.toggleTint)
 
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
@@ -210,7 +231,9 @@ struct PureReadTTSSettingsView: View {
         } header: {
             Text("语速").textCase(nil)
         } footer: {
-            Text("所有书籍共用，修改后立即生效。")
+            Text(container.audioController.rememberPerBookSpeechRate
+                 ? "开启后，在听书时调整的倍速会按书籍独立记住；未单独设置过的新书沿用默认语速。"
+                 : "所有书籍共用同一语速，修改后立即生效。")
         }
     }
 
@@ -271,14 +294,14 @@ struct PureReadTTSSettingsView: View {
                     Text("多音字与读音纠正")
                         .foregroundStyle(ReadingTheme.ink)
                 } value: {
-                    Text(enabledPronunciationCount == 0 ? "" : "\(enabledPronunciationCount) 条手动规则")
+                    Text(pronunciationSummaryText)
                         .font(.subheadline)
                         .foregroundStyle(ReadingTheme.secondaryInk)
                 }
             }
 
             NavigationLink {
-                PureReadPlaybackSettingsView(audio: container.audioController)
+                PureReadPlaybackSettingsView(audio: container.audioController, book: book)
             } label: {
                 Text("更多播放设置")
                     .foregroundStyle(ReadingTheme.ink)
@@ -483,42 +506,20 @@ struct PureReadVoiceSelectionView: View {
 
 // MARK: - 精读 / 精听
 
-extension PureReadSpeechLevel {
+extension PureReadSpeechMode {
     var title: String {
         switch self {
-        case .original: return "原文"
-        case .clean: return "去杂"
+        case .full: return "全文"
         case .concise: return "精简"
-        case .brief: return "速读"
+        case .fast: return "速览"
         }
     }
 
     fileprivate var detail: String {
         switch self {
-        case .original: return "保留完整正文，包含作者的话和章末提示"
-        case .clean: return "跳过求票、广告和作者闲话"
-        case .concise: return "再略过反复确认、客套和重复叙述"
-        case .brief: return "略过次要细节，用 AI 简述较长过程（脱水力度支持多段合并）"
-        }
-    }
-}
-
-extension PureReadSpeechAggressiveness {
-    var title: String {
-        switch self {
-        case .conservative: return "保守"
-        case .balanced: return "均衡"
-        case .aggressive: return "激进"
-        case .extreme: return "脱水"
-        }
-    }
-
-    fileprivate var detail: String {
-        switch self {
-        case .conservative: return "只略明显重复与纯景物罗列，完整保留心理推理与铺垫"
-        case .balanced: return "适度略过重复与次要过渡，保留关键推理与主线因果"
-        case .aggressive: return "积极略过铺垫与展开描写，仅保留核心剧情与关键对白"
-        case .extreme: return "专治后期水文：裁剪套路水对白，并将连续注水段合并为一句推进"
+        case .full: return "一句不落，只跳过广告和求票"
+        case .concise: return "略去重复、客套和注水对白，保留剧情和人物"
+        case .fast: return "只讲剧情推进，长段落和对白合并成简述"
         }
     }
 }
@@ -529,42 +530,57 @@ struct PureReadSpeechPickerContext {
     let isLoading: Bool
     let hasMarks: Bool
     let error: String?
-    let cutsCount: Int
     let skippedCount: Int
-    let higherCutsCount: Int
     let briefsCount: Int
     let briefCoveredParagraphs: Int
     let isListening: Bool
     let onReanalyze: () -> Void
-    let onToggleOptimization: () -> Void
 }
 
 private struct SpeechOptimizationToggle: View {
-    let audio: PureReadAudioPlaybackController
+    @ObservedObject var audio: PureReadAudioPlaybackController
+    let book: PureReadBook
     var title: String = "AI 朗读优化"
-    var onToggle: (() -> Void)? = nil
-    @AppStorage(PureReadAudioPlaybackController.aiOptimizationDefaultsKey) private var enabled = true
 
     var body: some View {
-        Toggle(title, isOn: Binding(get: { enabled }, set: { value in
-            enabled = value
-            audio.refreshAIPlans()
-            onToggle?()
-            PureReadLocalUsage.track(.optimization, result: value)
-        }))
+        Toggle(title, isOn: Binding(
+            get: { audio.isAIOptimizationEnabled(for: book) },
+            set: { value in
+                audio.setAIOptimizationEnabled(value, for: book)
+                if !book.isPrivate {
+                    PureReadLocalUsage.track(
+                        .optimization,
+                        book: PureReadAppContainer.companionBookKey(for: book),
+                        result: value
+                    )
+                }
+            }
+        ))
         .tint(ReadingTheme.toggleTint)
     }
 }
 
-struct PureReadSpeechLevelPicker: View {
+struct PureReadSpeechModePicker: View {
     @ObservedObject var audio: PureReadAudioPlaybackController
+    let book: PureReadBook
     var context: PureReadSpeechPickerContext? = nil
     @EnvironmentObject private var container: PureReadAppContainer
     @State private var hasKey: Bool?
-    @AppStorage(PureReadAudioPlaybackController.aiOptimizationDefaultsKey) private var aiEnabled = true
+
+    private var isAudioForThisBook: Bool {
+        guard audio.hasActiveSession, let active = audio.activeBook else { return false }
+        return PureReadAppContainer.companionBookKey(for: active) == PureReadAppContainer.companionBookKey(for: book)
+    }
+
+    private var settings: PureReadBookSpeechSettings {
+        audio.speechSettings(for: book)
+    }
+
+    private var mode: PureReadSpeechMode { settings.mode }
+    private var aiEnabled: Bool { settings.aiOptimizationEnabled }
 
     private var isActiveContext: Bool {
-        context != nil || audio.hasActiveSession
+        context != nil || isAudioForThisBook
     }
 
     private var isListeningContext: Bool {
@@ -572,77 +588,64 @@ struct PureReadSpeechLevelPicker: View {
     }
 
     private var isPrivateBook: Bool {
-        context?.isPrivateBook ?? (audio.hasActiveSession && audio.activeBook?.isPrivate == true)
+        context?.isPrivateBook ?? book.isPrivate
     }
 
     private var isLoadingMarks: Bool {
-        context?.isLoading ?? (audio.hasActiveSession && audio.isLoadingSpeechMarks)
+        context?.isLoading ?? (isAudioForThisBook && audio.isLoadingSpeechMarks)
     }
 
     private var hasMarks: Bool {
-        context?.hasMarks ?? (audio.hasActiveSession && audio.hasSpeechMarks)
+        context?.hasMarks ?? (isAudioForThisBook && audio.hasSpeechMarks)
     }
 
     private var marksError: String? {
-        context?.error ?? (audio.hasActiveSession ? audio.speechMarksError : nil)
+        context?.error ?? (isAudioForThisBook ? audio.speechMarksError : nil)
     }
 
     private var liveStatusText: String {
         if isPrivateBook {
-            return "私密书籍不发送正文，仅支持本地去杂。"
+            return "私密书籍不发送正文，只能跳过广告和求票。"
         }
-        if !aiEnabled { return "AI 精读与朗读优化已关闭，去杂及以上档位仅跳过求票等固定提示。" }
-        if hasKey == false { return "尚未配置 AI，当前仅支持本地去杂。可在「我的 → AI」配置模型。" }
+        if !aiEnabled { return "本书 AI 已关闭，各档位都只跳过广告和求票。" }
+        if hasKey == false { return "尚未配置 AI，各档位都只跳过广告和求票。可在「我的 → AI」配置模型。" }
         if isActiveContext {
             let modeName = isListeningContext ? "精听" : "精读"
             if isLoadingMarks {
                 return "正在用笔记模型分析本章\(modeName)标注…"
             }
             if !hasMarks, let err = marksError, !err.isEmpty {
-                return "本章\(modeName)分析未完成（\(err)），当前仅做本地去杂。"
+                return "本章\(modeName)分析未完成（\(err)），当前只跳过广告和求票。"
             }
             if hasMarks {
-                let totalCuts = context?.cutsCount ?? audio.speechCuts.count
-                if audio.speechLevel == .original {
-                    let hint = totalCuts > 0 ? "；切至更精简档位可略过 \(totalCuts) 段" : ""
-                    return "本章已完成分析（原文档不略过\(hint)）。"
-                }
-                let count = context?.skippedCount ?? audio.speechCuts.values.filter { audio.speechLevel.skips($0) }.count
-                let briefs = context?.briefsCount ?? Set(audio.speechBriefs.values.map(\.first)).count
-                let covered = context?.briefCoveredParagraphs ?? Set(audio.speechBriefs.values.map(\.first)).reduce(0) { acc, first in
-                    acc + (audio.speechBriefs[first]?.paragraphRange.count ?? 1)
-                }
+                let count = context?.skippedCount ?? (isAudioForThisBook
+                    ? audio.speechCuts.values.filter { mode.skips($0) }.count : 0)
+                let briefs = context?.briefsCount ?? (isAudioForThisBook
+                    ? Set(audio.speechBriefs.values.map(\.first)).count : 0)
+                let covered = context?.briefCoveredParagraphs ?? (isAudioForThisBook
+                    ? Set(audio.speechBriefs.values.map(\.first)).reduce(0) { acc, first in
+                        acc + (audio.speechBriefs[first]?.paragraphRange.count ?? 1)
+                    } : 0)
                 let briefSummary: String = if briefs > 0 {
                     covered > briefs ? "简述 \(briefs) 处（合并 \(covered) 段）" : "简述 \(briefs) 段"
                 } else {
                     ""
                 }
-                if isListeningContext {
-                    if briefs > 0 {
-                        let skipped = count > 0 ? "略过 \(count) 段，" : ""
-                        let replay = count > 0 ? "点删除线补听，" : ""
-                        return "本章\(skipped)\(briefSummary)。\(replay)点「AI 简述」查看原文。"
-                    }
-                    if count > 0 {
-                        return "本章略过 \(count) 段。点带删除线的段落可补听。"
-                    }
-                } else {
-                    if briefs > 0 {
-                        let skipped = count > 0 ? "已折叠略过 \(count) 段，" : ""
-                        let hint = count > 0 ? "点略过条或「AI 简述」可展开原文。" : "点「AI 简述」可展开原文。"
-                        return "本章\(skipped)\(briefSummary)。\(hint)"
-                    }
-                    if count > 0 {
-                        return "本章已折叠略过 \(count) 段，点「已略过」提示条可展开原文。"
-                    }
+                if briefs > 0 {
+                    let skipped = count > 0 ? "已折叠略过 \(count) 段，" : ""
+                    let tail = isListeningContext ? "展开后可点播补听。" : "可展开原文。"
+                    let target = count > 0 ? "点段尾的「⋯」或简述角标" : "点段尾的简述角标"
+                    return "本章\(skipped)\(briefSummary)。\(target)\(tail)"
                 }
-                let higher = context?.higherCutsCount ?? audio.speechCuts.values.filter { !audio.speechLevel.skips($0) }.count
-                return higher > 0
-                    ? "本章当前档位无可略过段落；切至更高档位可略过 \(higher) 段。"
-                    : "本章已完成分析，未发现需略过段落。"
+                if count > 0 {
+                    return isListeningContext
+                        ? "本章已折叠略过 \(count) 段，点段尾的「⋯」展开后可补听。"
+                        : "本章已折叠略过 \(count) 段，点段尾的「⋯」可展开原文。"
+                }
+                return mode == .full ? "本章已优化读音，正文完整保留。" : "本章写得紧凑，没有需要略过的段落。"
             }
         }
-        return "阅读与听书共用档位与缓存，开启后由笔记模型自动分析当前章和下一章。"
+        return "仅对《\(book.name)》生效，本书阅读与听书共用档位与缓存，开启后由笔记模型自动分析当前章和下一章。"
     }
 
     private var canReanalyze: Bool {
@@ -685,7 +688,7 @@ struct PureReadSpeechLevelPicker: View {
                         Button("重新分析") {
                             if let context {
                                 context.onReanalyze()
-                            } else {
+                            } else if isAudioForThisBook {
                                 audio.refreshAIPlans(forceRefresh: true)
                             }
                         }
@@ -697,16 +700,16 @@ struct PureReadSpeechLevelPicker: View {
                 .padding(.vertical, 2)
             }
             Section {
-                ForEach(PureReadSpeechLevel.allCases, id: \.self) { level in
-                    let selected = audio.speechLevel == level
+                ForEach(PureReadSpeechMode.allCases, id: \.self) { option in
+                    let selected = mode == option
                     Button {
-                        audio.speechLevel = level
+                        audio.setSpeechMode(option, for: book)
                     } label: {
                         HStack(spacing: 12) {
                             VStack(alignment: .leading, spacing: 3) {
-                                Text(level.title).font(.body.weight(.medium))
+                                Text(option.title).font(.body.weight(.medium))
                                     .foregroundStyle(selected ? ReadingTheme.accent : ReadingTheme.ink)
-                                Text(level.detail).font(.caption).foregroundStyle(ReadingTheme.secondaryInk)
+                                Text(option.detail).font(.caption).foregroundStyle(ReadingTheme.secondaryInk)
                             }
                             Spacer(minLength: 0)
                             if selected {
@@ -717,33 +720,19 @@ struct PureReadSpeechLevelPicker: View {
                         .padding(.vertical, 3)
                         .contentShape(Rectangle())
                     }
-                    .accessibilityLabel(level.title)
-                    .accessibilityHint(level.detail)
+                    .accessibilityLabel(option.title)
+                    .accessibilityHint(option.detail)
                     .accessibilityAddTraits(selected ? .isSelected : [])
                 }
             }
             Section {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("精简力度")
-                    Picker("精简力度", selection: $audio.speechAggressiveness) {
-                        ForEach(PureReadSpeechAggressiveness.allCases, id: \.self) { mode in
-                            Text(mode.title).tag(mode)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    Text(audio.speechAggressiveness.detail)
-                        .font(.caption)
-                        .foregroundStyle(ReadingTheme.secondaryInk)
-                }
-                .padding(.vertical, 2)
                 SpeechOptimizationToggle(
                     audio: audio,
-                    title: "AI 精读与朗读优化",
-                    onToggle: context?.onToggleOptimization
+                    book: book,
+                    title: "AI 精读与朗读优化"
                 )
             } footer: {
-                Text("阅读与听书共用档位与缓存，开启后自动分析当前章和下一章，私密书籍不发送正文。")
+                Text("仅对《\(book.name)》生效，本书阅读与听书共用档位；开启后自动分析当前章和下一章，私密书籍不发送正文。")
             }
         }
         .prFormBackground()
@@ -757,18 +746,39 @@ struct PureReadSpeechLevelPicker: View {
 
 struct PureReadPlaybackSettingsView: View {
     @ObservedObject var audio: PureReadAudioPlaybackController
+    var book: PureReadBook? = nil
     @AppStorage("pureread.speechKeepScreenOn") private var keepScreenOn = false
     @AppStorage("pureread.speechHeadphoneParagraph") private var headphoneSwitchParagraph = false
+    @AppStorage("pureread.doubleTapParagraphToSpeak") private var doubleTapParagraphToSpeak = true
 
     @State private var paragraphPause: Double = SpeechPacingSettings.defaultParagraphPause
 
     var body: some View {
         Form {
             Section {
-                Toggle("朗读时保持亮屏", isOn: $keepScreenOn).tint(ReadingTheme.toggleTint)
+                Toggle("朗读时保持亮屏", isOn: $keepScreenOn)
+                    .tint(ReadingTheme.toggleTint)
+                    .onChange(of: keepScreenOn) { newValue in
+                        audio.syncIdleTimer(keepAwakeOverride: newValue)
+                    }
                 Toggle("耳机切歌键改为切换段落", isOn: $headphoneSwitchParagraph).tint(ReadingTheme.toggleTint)
+                Toggle("听书时双击正文段落朗读", isOn: $doubleTapParagraphToSpeak).tint(ReadingTheme.toggleTint)
+                Toggle("按书籍记住独立语速", isOn: $audio.rememberPerBookSpeechRate).tint(ReadingTheme.toggleTint)
             } footer: {
-                Text("关闭「切换段落」时，耳机/锁屏上一首与下一首将直接切换章节。")
+                Text("关闭「切换段落」时，耳机/锁屏上一首与下一首将直接切换章节；开启「双击段落」后，仅在听书状态下双击任意段落即可从该段继续朗读。")
+            }
+
+            Section {
+                Toggle("允许与其他应用同时播放", isOn: $audio.allowMixWithOthers)
+                    .tint(ReadingTheme.toggleTint)
+                Toggle("音量响度均衡", isOn: $audio.enableLoudnessBalance)
+                    .tint(ReadingTheme.toggleTint)
+                Toggle("播完本书自动续播下一本", isOn: $audio.autoPlayNextBook)
+                    .tint(ReadingTheme.toggleTint)
+            } header: {
+                Text("音频与连播").textCase(nil)
+            } footer: {
+                Text("响度均衡会自动拉平不同在线音色之间的音量差异；开启自动续播后，全书播完将自动衔接书架中的下一本在读书籍。")
             }
 
             Section {
@@ -790,18 +800,21 @@ struct PureReadPlaybackSettingsView: View {
                 Text("节奏").textCase(nil)
             }
 
-            Section {
-                NavigationLink {
-                    PureReadSpeechLevelPicker(audio: audio)
-                } label: {
-                    HStack {
-                        Text("精听")
-                        Spacer()
-                        Text(audio.speechLevel.title).foregroundStyle(ReadingTheme.secondaryInk)
+            if let book {
+                let mode = audio.speechMode(for: book)
+                Section {
+                    NavigationLink {
+                        PureReadSpeechModePicker(audio: audio, book: book)
+                    } label: {
+                        HStack {
+                            Text("精听")
+                            Spacer()
+                            Text(mode.title).foregroundStyle(ReadingTheme.secondaryInk)
+                        }
                     }
+                } footer: {
+                    Text("仅对《\(book.name)》生效：\(mode.detail)")
                 }
-            } footer: {
-                Text(audio.speechLevel.detail)
             }
         }
         .prFormBackground()
@@ -817,6 +830,8 @@ struct PureReadPlaybackSettingsView: View {
 
 struct PureReadPronunciationSettingsView: View {
     @EnvironmentObject private var container: PureReadAppContainer
+    @AppStorage(PureReadAudioPlaybackController.builtInPolyphonesDefaultsKey)
+    private var enableBuiltInPolyphones = true
     @State private var bookReadings: [PureReadPolyphoneFix] = []
     @State private var rules: [PureReadPronunciationRule] = []
     @State private var editingRule: PureReadPronunciationRule? = nil
@@ -824,6 +839,16 @@ struct PureReadPronunciationSettingsView: View {
 
     var body: some View {
         List {
+            Section {
+                Toggle("内置网文多音字词典", isOn: $enableBuiltInPolyphones)
+                    .tint(ReadingTheme.toggleTint)
+                    .onChange(of: enableBuiltInPolyphones) { _ in
+                        container.audioController.reloadPronunciationRules()
+                    }
+            } footer: {
+                Text("自动纠正历史专名、复姓、仙侠词汇与易错成语（离线语音与未开启 AI 时也生效）。生效优先级：手动规则 > 本章 AI > 本书已学 > 内置词典。")
+            }
+
             if let book = container.audioController.activeBook, !book.isPrivate, !bookReadings.isEmpty {
                 Section {
                     ForEach(bookReadings, id: \.word) { fix in
@@ -882,12 +907,16 @@ struct PureReadPronunciationSettingsView: View {
                         Toggle("", isOn: $rule.isEnabled)
                             .labelsHidden()
                             .tint(ReadingTheme.toggleTint)
-                            .onChange(of: rule.isEnabled) { _ in PureReadPronunciationStore.save(rules) }
+                            .onChange(of: rule.isEnabled) { _ in
+                                PureReadPronunciationStore.save(rules)
+                                container.audioController.reloadPronunciationRules()
+                            }
                     }
                     .swipeActions {
                         Button(role: .destructive) {
                             rules.removeAll { $0.id == rule.id }
                             PureReadPronunciationStore.save(rules)
+                            container.audioController.reloadPronunciationRules()
                         } label: {
                             Label("删除", systemImage: "trash")
                         }
@@ -912,9 +941,8 @@ struct PureReadPronunciationSettingsView: View {
         .task {
             let audio = container.audioController
             guard let book = audio.activeBook, !book.isPrivate, let chapter = audio.currentChapterIndex else { return }
-            let read = await container.chapterCacheStore.readIndices(bookUrl: book.bookUrl)
             let words = await container.companionEngine.store.pronunciations(
-                bookKey: PureReadAppContainer.companionBookKey(for: book), before: chapter, readChapters: read
+                bookKey: PureReadAppContainer.companionBookKey(for: book), before: chapter
             )
             if audio.activeBook?.bookUrl == book.bookUrl { bookReadings = words }
         }
@@ -922,6 +950,7 @@ struct PureReadPronunciationSettingsView: View {
             PureReadPronunciationEditorSheet(existing: nil) { newRule in
                 rules.append(newRule)
                 PureReadPronunciationStore.save(rules)
+                container.audioController.reloadPronunciationRules()
             }
         }
         .sheet(item: $editingRule) { target in
@@ -929,6 +958,7 @@ struct PureReadPronunciationSettingsView: View {
                 if let idx = rules.firstIndex(where: { $0.id == updated.id }) {
                     rules[idx] = updated
                     PureReadPronunciationStore.save(rules)
+                    container.audioController.reloadPronunciationRules()
                 }
             }
         }
@@ -1318,11 +1348,28 @@ struct PureReadTTSImportPreviewSheet: View {
                   let rawURL = (item["url"] as? String) ?? (item["urlTemplate"] as? String), !rawURL.isEmpty else {
                 return nil
             }
-            let id = (item["id"] as? Int64) ?? Int64(Date().timeIntervalSince1970 * 1000) + Int64(idx)
+            let id = (item["id"] as? Int64)
+                ?? (item["id"] as? Int).map(Int64.init)
+                ?? (item["id"] as? NSNumber)?.int64Value
+                ?? Int64(Date().timeIntervalSince1970 * 1000) + Int64(idx)
             let url = PureReadHttpTTSService.normalizeEndpoint(rawURL)
             let header = (item["header"] as? String) ?? (item["headerJSON"] as? String)
             let ct = item["contentType"] as? String
-            return PureReadTTSEngineConfig(id: id, name: name, urlTemplate: url, headerJSON: header, contentType: ct)
+            let rawVoice = (item["voiceID"] as? String)
+                ?? (item["voiceId"] as? String)
+                ?? (item["voice_id"] as? String)
+                ?? (item["voice"] as? String)
+                ?? (item["voiceName"] as? String)
+            let trimmedVoice = rawVoice?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let voiceID = (trimmedVoice?.isEmpty == false) ? trimmedVoice : nil
+            return PureReadTTSEngineConfig(
+                id: id,
+                name: name,
+                urlTemplate: url,
+                headerJSON: header,
+                contentType: ct,
+                voiceID: voiceID
+            )
         }
 
         if decoded.isEmpty {

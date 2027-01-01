@@ -219,15 +219,77 @@ final class PureReadCrashReporter: NSObject, @unchecked Sendable {
         var lastBreadcrumb: String
     }
 
+    struct LaunchHealthState: Codable, Equatable, Sendable {
+        var consecutiveEarlyCrashCount: Int
+        var lastLaunchAt: Date
+        var lastLaunchStabilized: Bool
+        var lastCrashSummary: String?
+    }
+
+    static let safeModeCrashThreshold: Int = 2
+    static let launchStabilizeDelaySeconds: TimeInterval = 12
+    static let consecutiveCrashWindowSeconds: TimeInterval = 10 * 60
+
     private let lock = NSLock()
     private let markerWriteQueue = DispatchQueue(label: "top.wmgx.pureread.crash-marker", qos: .utility)
     private var started = false
     private var directoryURL: URL = PureReadPersistentDiagnosticSink.defaultDirectoryURL()
     private var crashFileURL: URL { directoryURL.appendingPathComponent("last_crash.log") }
     private var markerFileURL: URL { directoryURL.appendingPathComponent("session_marker.json") }
+    private var launchHealthFileURL: URL { directoryURL.appendingPathComponent("launch_health.json") }
     private var activeMarker: SessionMarker?
+    private var activeLaunchHealth: LaunchHealthState?
+    private var safeModeTriggered: Bool = false
+    private var stabilizationWorkItem: DispatchWorkItem?
     private var breadcrumbString: String = "app.launch"
     private var notificationObservers: [NSObjectProtocol] = []
+
+    var shouldEnterSafeMode: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return safeModeTriggered
+    }
+
+    var consecutiveEarlyCrashCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return activeLaunchHealth?.consecutiveEarlyCrashCount ?? 0
+    }
+
+    var lastCrashSummary: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return activeLaunchHealth?.lastCrashSummary
+    }
+
+    static func evaluateLaunchHealth(
+        previous: LaunchHealthState?,
+        didDetectPreviousCrash: Bool,
+        previousSummary: String?,
+        now: Date = Date()
+    ) -> (next: LaunchHealthState, shouldEnterSafeMode: Bool) {
+        var count = 0
+        if didDetectPreviousCrash {
+            if let prev = previous {
+                let withinWindow = now.timeIntervalSince(prev.lastLaunchAt) <= consecutiveCrashWindowSeconds
+                if !prev.lastLaunchStabilized && withinWindow {
+                    count = prev.consecutiveEarlyCrashCount + 1
+                } else {
+                    count = 0
+                }
+            } else {
+                count = 1
+            }
+        }
+        let enterSafe = count >= safeModeCrashThreshold
+        let next = LaunchHealthState(
+            consecutiveEarlyCrashCount: count,
+            lastLaunchAt: now,
+            lastLaunchStabilized: false,
+            lastCrashSummary: didDetectPreviousCrash ? (previousSummary ?? previous?.lastCrashSummary) : nil
+        )
+        return (next, enterSafe)
+    }
 
     private override init() {
         super.init()
@@ -257,8 +319,30 @@ final class PureReadCrashReporter: NSObject, @unchecked Sendable {
         // 2. 预分配异步信号安全缓冲区（路径与双缓冲面包屑）
         prepareSignalSafeBuffers()
 
-        // 3. 吸收上次会话遗留的崩溃文件与前台异常终止标记
-        ingestPreviousSessionCrashIfNeeded()
+        // 3. 吸收上次会话遗留的崩溃文件与前台异常终止标记，并判定是否连续闪退需进入安全模式
+        let previousCrash = ingestPreviousSessionCrashIfNeeded()
+        let prevHealth: LaunchHealthState? = (try? Data(contentsOf: launchHealthFileURL))
+            .flatMap { try? JSONDecoder().decode(LaunchHealthState.self, from: $0) }
+        let evaluated = Self.evaluateLaunchHealth(
+            previous: prevHealth,
+            didDetectPreviousCrash: previousCrash.detected,
+            previousSummary: previousCrash.summary
+        )
+        lock.lock()
+        activeLaunchHealth = evaluated.next
+        safeModeTriggered = evaluated.shouldEnterSafeMode
+        lock.unlock()
+        persistLaunchHealth(evaluated.next, synchronous: true)
+        if evaluated.shouldEnterSafeMode {
+            PureReadDiagnostics.shared.record(
+                .warning,
+                category: "crash",
+                message: "连续启动异常退出 \(evaluated.next.consecutiveEarlyCrashCount) 次，已自动进入安全模式自救页",
+                alwaysRecord: true
+            )
+        } else {
+            scheduleLaunchStabilization()
+        }
 
         // 4. 写入本次会话初始标记并监听前后台生命周期
         let marker = SessionMarker(
@@ -315,6 +399,69 @@ final class PureReadCrashReporter: NSObject, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return breadcrumbString
+    }
+
+    /// 退出安全模式并重置连续闪退计数，开始新一轮稳定期计时。
+    func exitSafeModeAndResetHealth() {
+        let next = LaunchHealthState(
+            consecutiveEarlyCrashCount: 0,
+            lastLaunchAt: Date(),
+            lastLaunchStabilized: false,
+            lastCrashSummary: nil
+        )
+        lock.lock()
+        safeModeTriggered = false
+        activeLaunchHealth = next
+        lock.unlock()
+        persistLaunchHealth(next, synchronous: true)
+        scheduleLaunchStabilization()
+        PureReadDiagnostics.shared.record(
+            .info,
+            category: "lifecycle",
+            message: "用户已退出安全模式，尝试正常启动主界面",
+            alwaysRecord: true
+        )
+    }
+
+    private func scheduleLaunchStabilization() {
+        lock.lock()
+        stabilizationWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.markLaunchStabilized()
+        }
+        stabilizationWorkItem = work
+        lock.unlock()
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.launchStabilizeDelaySeconds, execute: work)
+    }
+
+    private func markLaunchStabilized() {
+        var snapshot: LaunchHealthState?
+        lock.lock()
+        if !safeModeTriggered, var health = activeLaunchHealth {
+            health.lastLaunchStabilized = true
+            health.consecutiveEarlyCrashCount = 0
+            activeLaunchHealth = health
+            snapshot = health
+        }
+        stabilizationWorkItem = nil
+        lock.unlock()
+        if let snapshot {
+            persistLaunchHealth(snapshot, synchronous: false)
+        }
+    }
+
+    private func persistLaunchHealth(_ state: LaunchHealthState, synchronous: Bool) {
+        let url = launchHealthFileURL
+        let work: @Sendable () -> Void = {
+            if let data = try? JSONEncoder().encode(state) {
+                try? data.write(to: url, options: .atomic)
+            }
+        }
+        if synchronous {
+            markerWriteQueue.sync(execute: work)
+        } else {
+            markerWriteQueue.async(execute: work)
+        }
     }
 
     /// 生成可直接通过系统分享面板导出的 `.log` 诊断文件（含设备/系统头与已脱敏事件）。
@@ -379,14 +526,17 @@ final class PureReadCrashReporter: NSObject, @unchecked Sendable {
         lock.unlock()
     }
 
-    private func ingestPreviousSessionCrashIfNeeded() {
+    private func ingestPreviousSessionCrashIfNeeded() -> (detected: Bool, summary: String?) {
         var didIngestExplicitCrash = false
+        var detectedSummary: String? = nil
 
         if FileManager.default.fileExists(atPath: crashFileURL.path) {
             if let data = try? Data(contentsOf: crashFileURL),
                let raw = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
                !raw.isEmpty {
                 didIngestExplicitCrash = true
+                let summaryLines = raw.components(separatedBy: .newlines).prefix(5).joined(separator: " · ")
+                detectedSummary = String(summaryLines.prefix(220))
                 PureReadDiagnostics.shared.record(
                     .error,
                     category: "crash",
@@ -406,6 +556,7 @@ final class PureReadCrashReporter: NSObject, @unchecked Sendable {
                 df.locale = Locale(identifier: "en_US_POSIX")
                 df.dateFormat = "yyyy-MM-dd HH:mm:ss"
                 let atText = df.string(from: prev.updatedAt)
+                detectedSummary = "上次停留在「\(prev.lastBreadcrumb)」（\(atText)）"
                 PureReadDiagnostics.shared.record(
                     .error,
                     category: "crash",
@@ -414,7 +565,9 @@ final class PureReadCrashReporter: NSObject, @unchecked Sendable {
                     alwaysRecord: true
                 )
             }
+            return (true, detectedSummary)
         }
+        return (didIngestExplicitCrash, detectedSummary)
     }
 
     private func installLifecycleObservers() {
