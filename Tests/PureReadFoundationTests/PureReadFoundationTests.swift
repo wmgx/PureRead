@@ -173,4 +173,89 @@ final class PureReadFoundationTests: XCTestCase {
         XCTAssertEqual(events.first?.category, "crash")
         XCTAssertEqual(events.first?.message, "fatal crash captured")
     }
+
+    func testThemeScheduleHandlesOvernightAndSameDayWindows() {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        func makeDate(hour: Int, minute: Int, second: Int = 0) -> Date {
+            cal.date(from: DateComponents(year: 2026, month: 6, day: 15, hour: hour, minute: minute, second: second))!
+        }
+
+        // 跨午夜时段：22:00 进入深色，07:00 恢复浅色
+        XCTAssertTrue(PureReadThemeSchedule.isDark(at: makeDate(hour: 22, minute: 0), darkStartMinutes: 22 * 60, lightStartMinutes: 7 * 60, calendar: cal))
+        XCTAssertTrue(PureReadThemeSchedule.isDark(at: makeDate(hour: 2, minute: 30), darkStartMinutes: 22 * 60, lightStartMinutes: 7 * 60, calendar: cal))
+        XCTAssertFalse(PureReadThemeSchedule.isDark(at: makeDate(hour: 7, minute: 0), darkStartMinutes: 22 * 60, lightStartMinutes: 7 * 60, calendar: cal))
+        XCTAssertFalse(PureReadThemeSchedule.isDark(at: makeDate(hour: 15, minute: 0), darkStartMinutes: 22 * 60, lightStartMinutes: 7 * 60, calendar: cal))
+
+        // 同日时段：01:00 进入深色，06:00 恢复浅色
+        XCTAssertTrue(PureReadThemeSchedule.isDark(at: makeDate(hour: 3, minute: 0), darkStartMinutes: 60, lightStartMinutes: 360, calendar: cal))
+        XCTAssertFalse(PureReadThemeSchedule.isDark(at: makeDate(hour: 23, minute: 0), darkStartMinutes: 60, lightStartMinutes: 360, calendar: cal))
+
+        // 下次切换倒计时：21:59:30 -> 距离 22:00:00 应为 30 秒
+        let wait = PureReadThemeSchedule.secondsUntilNextTransition(
+            from: makeDate(hour: 21, minute: 59, second: 30),
+            darkStartMinutes: 22 * 60,
+            lightStartMinutes: 7 * 60,
+            calendar: cal
+        )
+        XCTAssertEqual(wait, 30, accuracy: 0.1)
+        XCTAssertEqual(PureReadThemeSchedule.formatMinutes(7 * 60 + 5), "07:05")
+    }
+
+    func testCodeHighlighterFindsFencedBlocksAndTokenizesLanguages() {
+        let doc = """
+        前置段落说明。
+
+        ```swift
+        @MainActor
+        func greet(_ name: String) -> Int {
+            // 欢迎语
+            let msg = "Hello"
+            return 42
+        }
+        ```
+
+        未闭合围栏不应污染后续正文：
+        ```python
+        # unclosed
+        """
+
+        let blocks = PureReadCodeHighlighter.findFencedCodeBlocks(in: doc)
+        XCTAssertEqual(blocks.count, 1)
+        let block = blocks[0]
+        XCTAssertEqual(block.language, "swift")
+
+        let ns = doc as NSString
+        let body = ns.substring(with: block.bodyRange)
+        let tokens = PureReadCodeHighlighter.tokenize(body, language: block.language)
+        let bodyNS = body as NSString
+        let byKind = Dictionary(grouping: tokens, by: \.kind).mapValues { group in
+            group.map { bodyNS.substring(with: $0.range) }
+        }
+        XCTAssertTrue(byKind[.attribute]?.contains("@MainActor") == true)
+        XCTAssertTrue(byKind[.keyword]?.contains("func") == true)
+        XCTAssertTrue(byKind[.keyword]?.contains("let") == true)
+        XCTAssertTrue(byKind[.keyword]?.contains("return") == true)
+        XCTAssertTrue(byKind[.type]?.contains("String") == true)
+        XCTAssertTrue(byKind[.type]?.contains("Int") == true)
+        XCTAssertTrue(byKind[.comment]?.contains("// 欢迎语") == true)
+        XCTAssertTrue(byKind[.string]?.contains("\"Hello\"") == true)
+        XCTAssertTrue(byKind[.number]?.contains("42") == true)
+
+        // Python & JSON tokenization
+        let pyCode = "# py note\ndef run():\n    return True"
+        let pyTokens = PureReadCodeHighlighter.tokenize(pyCode, language: "python")
+        let pyNS = pyCode as NSString
+        XCTAssertTrue(pyTokens.contains { $0.kind == .comment && pyNS.substring(with: $0.range) == "# py note" })
+        XCTAssertTrue(pyTokens.contains { $0.kind == .keyword && pyNS.substring(with: $0.range) == "def" })
+        XCTAssertTrue(pyTokens.contains { $0.kind == .keyword && pyNS.substring(with: $0.range) == "True" })
+
+        let jsonCode = #"{"mode": "pure", "enabled": true, "count": 7}"#
+        let jsonTokens = PureReadCodeHighlighter.tokenize(jsonCode, language: "json")
+        let jsonNS = jsonCode as NSString
+        XCTAssertTrue(jsonTokens.contains { $0.kind == .attribute && jsonNS.substring(with: $0.range) == "\"mode\"" })
+        XCTAssertTrue(jsonTokens.contains { $0.kind == .string && jsonNS.substring(with: $0.range) == "\"pure\"" })
+        XCTAssertTrue(jsonTokens.contains { $0.kind == .keyword && jsonNS.substring(with: $0.range) == "true" })
+        XCTAssertTrue(jsonTokens.contains { $0.kind == .number && jsonNS.substring(with: $0.range) == "7" })
+    }
 }

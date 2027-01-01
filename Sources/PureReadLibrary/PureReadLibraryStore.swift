@@ -148,6 +148,19 @@ public final class PureReadLibraryStore: Sendable {
                     CAST(strftime('%s', 'now') AS REAL)
                 FROM pr_book_sources;
                 """)
+        },
+        PureReadSQLiteMigration(version: 5, name: "create_pr_deleted_books") { conn in
+            try conn.execute("""
+                CREATE TABLE IF NOT EXISTS pr_deleted_books(
+                    book_url TEXT PRIMARY KEY NOT NULL,
+                    deleted_at REAL NOT NULL,
+                    book_payload BLOB NOT NULL,
+                    chapters_payload BLOB NOT NULL,
+                    bookmarks_payload BLOB NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_pr_deleted_books_time
+                    ON pr_deleted_books(deleted_at DESC);
+                """)
         }
     ]
 
@@ -238,6 +251,29 @@ public final class PureReadLibraryStore: Sendable {
         }
     }
 
+    public func clearGroupMaskBit(_ bit: Int64) async throws {
+        guard bit != 0 else { return }
+        try await pool.writeTransaction { conn in
+            let decoder = JSONDecoder()
+            let encoder = JSONEncoder()
+            let affected: [PureReadBook] = try conn.query(
+                "SELECT payload FROM pr_books WHERE (group_mask & ?) != 0",
+                bindings: [.int64(bit)]
+            ) { try decoder.decode(PureReadBook.self, from: $0.data(at: 0)) }
+            guard !affected.isEmpty else { return }
+            let rows: [[PureReadSQLiteValue]] = try affected.map { book in
+                var updated = book
+                updated.groupMask &= ~bit
+                let data = try encoder.encode(updated)
+                return [.int64(updated.groupMask), .blob(data), .text(updated.bookUrl)]
+            }
+            try conn.runBatch(
+                "UPDATE pr_books SET group_mask = ?, payload = ? WHERE book_url = ?",
+                rows: rows
+            )
+        }
+    }
+
     public func updateReadingProgress(
         bookUrl: String,
         chapterIndex: Int,
@@ -290,6 +326,239 @@ public final class PureReadLibraryStore: Sendable {
             try conn.run("DELETE FROM pr_books WHERE book_url = ?", bindings: [.text(bookUrl)])
         }
         try await fts.removeIndexes(forBookUrl: bookUrl)
+    }
+
+    /// 软删除书籍：将书籍元数据、目录与书签原子打包移入 `pr_deleted_books` 回收站，
+    /// 从书架移出但保留本地文件、缓存与笔记，30 天内可无损恢复。
+    @discardableResult
+    public func softDeleteBook(bookUrl: String, deletedAt: Date = Date()) async throws -> Bool {
+        let moved: Bool = try await pool.writeTransaction { conn in
+            let decoder = JSONDecoder()
+            guard let bookData = try conn.queryOne(
+                "SELECT payload FROM pr_books WHERE book_url = ?",
+                bindings: [.text(bookUrl)],
+                map: { $0.data(at: 0) }
+            ) else {
+                return false
+            }
+            let chapters: [PureReadChapter] = try conn.query(
+                "SELECT payload FROM pr_chapters WHERE book_url = ? ORDER BY chapter_index ASC",
+                bindings: [.text(bookUrl)]
+            ) { try decoder.decode(PureReadChapter.self, from: $0.data(at: 0)) }
+            let bookmarks: [PureReadBookmark] = try conn.query(
+                "SELECT payload FROM pr_bookmarks WHERE book_url = ? ORDER BY chapter_index ASC, created_at DESC",
+                bindings: [.text(bookUrl)]
+            ) { try decoder.decode(PureReadBookmark.self, from: $0.data(at: 0)) }
+
+            let encoder = JSONEncoder()
+            let chaptersPayload = try encoder.encode(chapters)
+            let bookmarksPayload = try encoder.encode(bookmarks)
+            try conn.run(
+                """
+                INSERT INTO pr_deleted_books(
+                    book_url, deleted_at, book_payload, chapters_payload, bookmarks_payload
+                ) VALUES(?, ?, ?, ?, ?)
+                ON CONFLICT(book_url) DO UPDATE SET
+                    deleted_at = excluded.deleted_at,
+                    book_payload = excluded.book_payload,
+                    chapters_payload = excluded.chapters_payload,
+                    bookmarks_payload = excluded.bookmarks_payload
+                """,
+                bindings: [
+                    .text(bookUrl),
+                    .double(deletedAt.timeIntervalSince1970),
+                    .blob(bookData),
+                    .blob(chaptersPayload),
+                    .blob(bookmarksPayload)
+                ]
+            )
+            try conn.run("DELETE FROM pr_chapters WHERE book_url = ?", bindings: [.text(bookUrl)])
+            try conn.run("DELETE FROM pr_bookmarks WHERE book_url = ?", bindings: [.text(bookUrl)])
+            try conn.run("DELETE FROM pr_books WHERE book_url = ?", bindings: [.text(bookUrl)])
+            return true
+        }
+        return moved
+    }
+
+    public func loadDeletedBooks() async throws -> [PureReadDeletedBookRecord] {
+        try await pool.read { conn in
+            let decoder = JSONDecoder()
+            return try conn.query(
+                """
+                SELECT deleted_at, book_payload, chapters_payload, bookmarks_payload
+                FROM pr_deleted_books
+                ORDER BY deleted_at DESC
+                """
+            ) { row in
+                let deletedAt = Date(timeIntervalSince1970: row.double(at: 0))
+                let book = try decoder.decode(PureReadBook.self, from: row.data(at: 1))
+                let chapters = (try? decoder.decode([PureReadChapter].self, from: row.data(at: 2))) ?? []
+                let bookmarks = (try? decoder.decode([PureReadBookmark].self, from: row.data(at: 3))) ?? []
+                return PureReadDeletedBookRecord(
+                    book: book,
+                    deletedAt: deletedAt,
+                    chapterCount: chapters.count,
+                    bookmarkCount: bookmarks.count
+                )
+            }
+        }
+    }
+
+    /// 从「最近删除」无损恢复书籍、目录与书签回原书架（含私密状态与阅读进度）。
+    @discardableResult
+    public func restoreDeletedBook(bookUrl: String) async throws -> PureReadBook? {
+        try await pool.writeTransaction { conn in
+            let decoder = JSONDecoder()
+            let encoder = JSONEncoder()
+            guard let row: (book: PureReadBook, chapters: [PureReadChapter], bookmarks: [PureReadBookmark]) = try conn.queryOne(
+                """
+                SELECT book_payload, chapters_payload, bookmarks_payload
+                FROM pr_deleted_books
+                WHERE book_url = ?
+                """,
+                bindings: [.text(bookUrl)],
+                map: { row in
+                    let book = try decoder.decode(PureReadBook.self, from: row.data(at: 0))
+                    let chapters = (try? decoder.decode([PureReadChapter].self, from: row.data(at: 1))) ?? []
+                    let bookmarks = (try? decoder.decode([PureReadBookmark].self, from: row.data(at: 2))) ?? []
+                    return (book, chapters, bookmarks)
+                }
+            ) else {
+                return nil
+            }
+
+            let book = row.book
+            let bookData = try encoder.encode(book)
+            try conn.run(
+                """
+                INSERT INTO pr_books(
+                    book_url, origin, name, author, kind, group_mask, sort_order,
+                    is_pinned, is_private, current_chapter_index, current_chapter_position,
+                    current_chapter_title, last_read_at, payload
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(book_url) DO UPDATE SET
+                    origin = excluded.origin,
+                    name = excluded.name,
+                    author = excluded.author,
+                    kind = excluded.kind,
+                    group_mask = excluded.group_mask,
+                    sort_order = excluded.sort_order,
+                    is_pinned = excluded.is_pinned,
+                    is_private = excluded.is_private,
+                    current_chapter_index = excluded.current_chapter_index,
+                    current_chapter_position = excluded.current_chapter_position,
+                    current_chapter_title = excluded.current_chapter_title,
+                    last_read_at = excluded.last_read_at,
+                    payload = excluded.payload
+                """,
+                bindings: [
+                    .text(book.bookUrl),
+                    .text(book.origin),
+                    .text(book.name),
+                    .text(book.author),
+                    .text(book.kind.rawValue),
+                    .int64(book.groupMask),
+                    .int(book.sortOrder),
+                    .bool(book.isPinned),
+                    .bool(book.isPrivate),
+                    .int(book.currentChapterIndex),
+                    .int(book.currentChapterPosition),
+                    .optionalText(book.currentChapterTitle),
+                    .optionalDouble(book.lastReadAt?.timeIntervalSince1970),
+                    .blob(bookData)
+                ]
+            )
+
+            if !row.chapters.isEmpty {
+                try conn.run("DELETE FROM pr_chapters WHERE book_url = ?", bindings: [.text(bookUrl)])
+                let chapterRows: [[PureReadSQLiteValue]] = try row.chapters.enumerated().map { idx, original in
+                    var chapter = original
+                    chapter.bookUrl = bookUrl
+                    chapter.index = idx
+                    let data = try encoder.encode(chapter)
+                    return [
+                        .text(bookUrl),
+                        .int(idx),
+                        .text(chapter.url),
+                        .text(chapter.title),
+                        .bool(chapter.isVolume),
+                        .bool(chapter.isRead),
+                        .bool(chapter.isDownloaded),
+                        .blob(data)
+                    ]
+                }
+                try conn.runBatch(
+                    """
+                    INSERT INTO pr_chapters(
+                        book_url, chapter_index, chapter_url, title, is_volume, is_read, is_downloaded, payload
+                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    rows: chapterRows
+                )
+            }
+
+            for bookmark in row.bookmarks {
+                let data = try encoder.encode(bookmark)
+                try conn.run(
+                    """
+                    INSERT INTO pr_bookmarks(id, book_url, chapter_index, created_at, payload)
+                    VALUES(?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        chapter_index = excluded.chapter_index,
+                        payload = excluded.payload
+                    """,
+                    bindings: [
+                        .text(bookmark.id.uuidString),
+                        .text(bookmark.bookUrl),
+                        .int(bookmark.chapterIndex),
+                        .double(bookmark.createdAt.timeIntervalSince1970),
+                        .blob(data)
+                    ]
+                )
+            }
+
+            try conn.run("DELETE FROM pr_deleted_books WHERE book_url = ?", bindings: [.text(bookUrl)])
+            return book
+        }
+    }
+
+    /// 从回收站彻底移除单本书籍，返回其元数据供调用方清理磁盘文件与缓存。
+    @discardableResult
+    public func permanentlyDeleteFromTrash(bookUrl: String) async throws -> PureReadBook? {
+        let removed: PureReadBook? = try await pool.writeTransaction { conn in
+            let decoder = JSONDecoder()
+            let book = try conn.queryOne(
+                "SELECT book_payload FROM pr_deleted_books WHERE book_url = ?",
+                bindings: [.text(bookUrl)],
+                map: { try decoder.decode(PureReadBook.self, from: $0.data(at: 0)) }
+            )
+            try conn.run("DELETE FROM pr_deleted_books WHERE book_url = ?", bindings: [.text(bookUrl)])
+            return book
+        }
+        try await fts.removeIndexes(forBookUrl: bookUrl)
+        return removed
+    }
+
+    /// 清理超过保留期限的回收站记录，返回被清理的书籍列表。
+    public func purgeExpiredDeletedBooks(olderThan cutoff: Date) async throws -> [PureReadBook] {
+        let expired: [PureReadBook] = try await pool.writeTransaction { conn in
+            let decoder = JSONDecoder()
+            let rows: [PureReadBook] = try conn.query(
+                "SELECT book_payload FROM pr_deleted_books WHERE deleted_at < ?",
+                bindings: [.double(cutoff.timeIntervalSince1970)]
+            ) { try decoder.decode(PureReadBook.self, from: $0.data(at: 0)) }
+            if !rows.isEmpty {
+                try conn.run(
+                    "DELETE FROM pr_deleted_books WHERE deleted_at < ?",
+                    bindings: [.double(cutoff.timeIntervalSince1970)]
+                )
+            }
+            return rows
+        }
+        for book in expired {
+            try? await fts.removeIndexes(forBookUrl: book.bookUrl)
+        }
+        return expired
     }
 
     public func loadChapters(bookUrl: String) async throws -> [PureReadChapter] {
@@ -416,6 +685,7 @@ public final class PureReadLibraryStore: Sendable {
                 INSERT INTO pr_bookmarks(id, book_url, chapter_index, created_at, payload)
                 VALUES(?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
+                    book_url = excluded.book_url,
                     chapter_index = excluded.chapter_index,
                     payload = excluded.payload
                 """,

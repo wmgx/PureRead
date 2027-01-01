@@ -87,7 +87,7 @@ public enum PureReadLocalBookError: Error, LocalizedError, Sendable {
 /// 支持 `TXT / MD / EPUB / DOCX / CBZ(漫画) / MOBI(AZW3) / PDF`。
 public enum PureReadMultiFormatParser {
     public static let supportedExtensions: Set<String> = [
-        "txt", "md", "markdown", "epub", "docx", "cbz", "zip", "mobi", "azw3", "prc", "pdf"
+        "txt", "md", "markdown", "html", "htm", "epub", "docx", "cbz", "zip", "mobi", "azw3", "prc", "pdf"
     ]
 
     public static func parse(fileURL: URL) throws -> PureReadParsedLocalBook {
@@ -100,8 +100,12 @@ public enum PureReadMultiFormatParser {
     public static func parse(data: Data, fileName: String, fileExtension: String) throws -> PureReadParsedLocalBook {
         let ext = fileExtension.lowercased()
         switch ext {
-        case "txt", "md", "markdown":
+        case "txt":
             return try parsePlainText(data: data, fallbackTitle: fileName, ext: ext)
+        case "md", "markdown":
+            return try parseMarkdown(data: data, fallbackTitle: fileName, ext: ext)
+        case "html", "htm":
+            return try parseHTML(data: data, fallbackTitle: fileName, ext: ext)
         case "epub":
             return try parseEPUB(data: data, fallbackTitle: fileName)
         case "docx":
@@ -262,7 +266,11 @@ public enum PureReadMultiFormatParser {
         let normalized = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
         guard let regex = headingRegex else { return [(fallbackTitle, normalized)] }
         let nsRange = NSRange(normalized.startIndex..., in: normalized)
-        let matches = regex.matches(in: normalized, range: nsRange)
+        let rawMatches = regex.matches(in: normalized, range: nsRange)
+        let fencedRanges = PureReadCodeHighlighter.findFencedCodeBlocks(in: normalized).map(\.fullRange)
+        let matches = fencedRanges.isEmpty ? rawMatches : rawMatches.filter { match in
+            !fencedRanges.contains { NSLocationInRange(match.range.location, $0) }
+        }
         guard !matches.isEmpty else { return [(fallbackTitle, normalized)] }
 
         var sections: [(String, String)] = []
@@ -319,6 +327,233 @@ public enum PureReadMultiFormatParser {
             chapterBodies: split.map(\.body),
             sourceFileExtension: ext
         )
+    }
+
+    // MARK: - 1.5 Markdown (`.md` / `.markdown` 标题分章、引文、代码块、列表、表格与插图标记)
+
+    private static func parseMarkdown(data: Data, fallbackTitle: String, ext: String) throws -> PureReadParsedLocalBook {
+        let rawText = PureReadTextDecoder.decode(data: data)
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        guard !rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw PureReadLocalBookError.emptyContent
+        }
+
+        let lines = rawText.components(separatedBy: "\n")
+        var h1Count = 0
+        var h2Count = 0
+        var inCodeFence = false
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("```") {
+                inCodeFence.toggle()
+                continue
+            }
+            guard !inCodeFence else { continue }
+            if trimmed.hasPrefix("# ") && !trimmed.hasPrefix("## ") {
+                h1Count += 1
+            } else if trimmed.hasPrefix("## ") && !trimmed.hasPrefix("### ") {
+                h2Count += 1
+            }
+        }
+
+        let splitLevel: Int = (h1Count >= 2) ? 1 : ((h2Count >= 2) ? 2 : (h1Count == 1 ? 1 : 0))
+        var rawSections: [(title: String, lines: [String])] = []
+        if splitLevel > 0 {
+            let headingPrefix = String(repeating: "#", count: splitLevel) + " "
+            let deeperPrefix = String(repeating: "#", count: splitLevel + 1)
+            var currentTitle = fallbackTitle
+            var currentLines: [String] = []
+            inCodeFence = false
+
+            for line in lines {
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                if trimmed.hasPrefix("```") {
+                    inCodeFence.toggle()
+                    currentLines.append(line)
+                    continue
+                }
+                if !inCodeFence && trimmed.hasPrefix(headingPrefix) && !trimmed.hasPrefix(deeperPrefix) {
+                    let nextTitle = cleanMarkdownInline(String(trimmed.dropFirst(headingPrefix.count)))
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    let bodyJoined = currentLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !bodyJoined.isEmpty {
+                        rawSections.append((currentTitle, currentLines))
+                    }
+                    currentTitle = nextTitle.isEmpty ? fallbackTitle : nextTitle
+                    currentLines = []
+                } else if !inCodeFence && splitLevel == 2 && trimmed.hasPrefix("# ") && !trimmed.hasPrefix("## ") && rawSections.isEmpty && currentLines.allSatisfy({ $0.trimmingCharacters(in: .whitespaces).isEmpty }) {
+                    // 跳过顶层文档总标题行，避免首章重复
+                    continue
+                } else {
+                    currentLines.append(line)
+                }
+            }
+            let tailJoined = currentLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !tailJoined.isEmpty {
+                rawSections.append((currentTitle, currentLines))
+            }
+        }
+
+        let renderedSections: [(title: String, body: String)]
+        if !rawSections.isEmpty {
+            renderedSections = rawSections.compactMap { sec in
+                let formatted = formatMarkdownBody(lines: sec.lines)
+                return formatted.isEmpty ? nil : (sec.title, formatted)
+            }
+        } else {
+            let formattedWhole = formatMarkdownBody(lines: lines)
+            renderedSections = splitTextChapters(from: formattedWhole.isEmpty ? rawText : formattedWhole, fallbackTitle: fallbackTitle)
+        }
+
+        guard !renderedSections.isEmpty else {
+            throw PureReadLocalBookError.emptyContent
+        }
+
+        let bookUrl = "pureread-local://md/\(UUID().uuidString)"
+        let chapters = renderedSections.enumerated().map { idx, item in
+            PureReadChapter(
+                bookUrl: bookUrl,
+                url: "\(bookUrl)#\(idx)",
+                title: item.title,
+                index: idx,
+                wordCount: "\(item.body.count) 字",
+                isDownloaded: true
+            )
+        }
+        let totalWords = renderedSections.reduce(0) { $0 + $1.body.count }
+        let introSample = renderedSections.first?.body.prefix(160) ?? ""
+        let book = PureReadBook(
+            bookUrl: bookUrl,
+            tocUrl: bookUrl,
+            origin: "local",
+            originName: "本地 Markdown",
+            kind: .localTXT,
+            name: fallbackTitle,
+            author: "Markdown 文档",
+            intro: String(introSample).trimmingCharacters(in: .whitespacesAndNewlines),
+            wordCount: "\(totalWords) 字",
+            latestChapterTitle: chapters.last?.title,
+            totalChapters: chapters.count
+        )
+        return PureReadParsedLocalBook(
+            book: book,
+            chapters: chapters,
+            chapterBodies: renderedSections.map(\.body),
+            sourceFileExtension: ext
+        )
+    }
+
+    private static let markdownImageRegex = try? NSRegularExpression(pattern: #"!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)"#)
+    private static let markdownLinkRegex = try? NSRegularExpression(pattern: #"\[([^\]]+)\]\(([^)]+)\)"#)
+    private static let markdownTableSepRegex = try? NSRegularExpression(pattern: #"^\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?$"#)
+
+    private static func formatMarkdownBody(lines: [String]) -> String {
+        var out: [String] = []
+        var inCodeFence = false
+
+        for rawLine in lines {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("```") {
+                inCodeFence.toggle()
+                out.append(trimmed)
+                continue
+            }
+            if inCodeFence {
+                out.append(rawLine)
+                continue
+            }
+            if trimmed.isEmpty {
+                out.append("")
+                continue
+            }
+            // 分割线
+            if (trimmed.count >= 3 && (trimmed.allSatisfy({ $0 == "-" || $0 == " " })
+                || trimmed.allSatisfy({ $0 == "*" || $0 == " " })
+                || trimmed.allSatisfy({ $0 == "_" || $0 == " " })))
+                && trimmed.filter({ !$0.isWhitespace }).count >= 3 {
+                out.append("────────────")
+                continue
+            }
+            // 表格对齐分隔行跳过，数据行格式化为清晰列分隔
+            if trimmed.contains("|"), let sepRegex = markdownTableSepRegex {
+                let ns = trimmed as NSString
+                if sepRegex.firstMatch(in: trimmed, range: NSRange(location: 0, length: ns.length)) != nil {
+                    continue
+                }
+                if trimmed.hasPrefix("|") && trimmed.hasSuffix("|") {
+                    let cells = trimmed
+                        .trimmingCharacters(in: CharacterSet(charactersIn: "|"))
+                        .split(separator: "|", omittingEmptySubsequences: false)
+                        .map { cleanMarkdownInline(String($0)).trimmingCharacters(in: .whitespaces) }
+                    out.append(cells.joined(separator: "  │  "))
+                    continue
+                }
+            }
+            // 子标题 (#..######)
+            if trimmed.hasPrefix("#") {
+                let hashes = trimmed.prefix(while: { $0 == "#" })
+                let rest = trimmed.dropFirst(hashes.count)
+                if rest.first == " " {
+                    let headingText = cleanMarkdownInline(String(rest.dropFirst())).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !headingText.isEmpty {
+                        out.append("§ \(headingText)")
+                    }
+                    continue
+                }
+            }
+            // 引用块
+            if trimmed.hasPrefix(">") {
+                let quoteBody = cleanMarkdownInline(String(trimmed.drop(while: { $0 == ">" || $0 == " " })))
+                out.append(quoteBody.isEmpty ? "▎" : "▎ \(quoteBody)")
+                continue
+            }
+            // 无序列表
+            if (trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("+ ")) && trimmed.count > 2 {
+                let itemText = cleanMarkdownInline(String(trimmed.dropFirst(2)))
+                out.append("• \(itemText)")
+                continue
+            }
+            out.append(cleanMarkdownInline(trimmed))
+        }
+
+        return out.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func cleanMarkdownInline(_ text: String) -> String {
+        var s = text
+        if s.contains("!["), let imgRegex = markdownImageRegex {
+            let ns = s as NSString
+            let matches = imgRegex.matches(in: s, range: NSRange(location: 0, length: ns.length))
+            for m in matches.reversed() {
+                let alt = m.range(at: 1).location != NSNotFound ? ns.substring(with: m.range(at: 1)) : ""
+                let url = m.range(at: 2).location != NSNotFound ? ns.substring(with: m.range(at: 2)) : ""
+                if !url.isEmpty {
+                    let token = "[[IMG:\(url)|\(alt)]]"
+                    s = (s as NSString).replacingCharacters(in: m.range, with: token)
+                }
+            }
+        }
+        if s.contains("]("), let linkRegex = markdownLinkRegex {
+            let ns = s as NSString
+            let matches = linkRegex.matches(in: s, range: NSRange(location: 0, length: ns.length))
+            for m in matches.reversed() {
+                let label = m.range(at: 1).location != NSNotFound ? ns.substring(with: m.range(at: 1)) : ""
+                let url = m.range(at: 2).location != NSNotFound ? ns.substring(with: m.range(at: 2)) : ""
+                let replacement: String
+                if (url.lowercased().hasPrefix("http://") || url.lowercased().hasPrefix("https://")) && label != url {
+                    replacement = "\(label)（\(url)）"
+                } else {
+                    replacement = label
+                }
+                s = (s as NSString).replacingCharacters(in: m.range, with: replacement)
+            }
+        }
+        s = s.replacingOccurrences(of: #"\*\*([^*]+)\*\*"#, with: "$1", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"__([^_]+)__"#, with: "$1", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"(?<![*`])\*([^*\n]+)\*(?![*`])"#, with: "$1", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"~~([^~]+)~~"#, with: "$1", options: .regularExpression)
+        return s
     }
 
     // MARK: - 2. EPUB (ZIP + container.xml + OPF + Spine + TOC + Rich XHTML)
@@ -1129,11 +1364,87 @@ public enum PureReadMultiFormatParser {
             return false
         }
 
+        func extractCodeLanguage(from element: Element) -> String {
+            var candidates: [String] = []
+            if let cls = try? element.attr("class"), !cls.isEmpty {
+                candidates.append(cls)
+            }
+            if let codeEl = try? element.select("code").first(),
+               let cls = try? codeEl.attr("class"), !cls.isEmpty {
+                candidates.append(cls)
+            }
+            for raw in candidates {
+                for token in raw.split(whereSeparator: { $0.isWhitespace || $0 == ";" }) {
+                    let lower = token.lowercased()
+                    for prefix in ["language-", "lang-", "highlight-", "brush:"] {
+                        if lower.hasPrefix(prefix) {
+                            let val = String(lower.dropFirst(prefix.count))
+                                .trimmingCharacters(in: CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "+#_.-")).inverted)
+                            if !val.isEmpty { return val }
+                        }
+                    }
+                }
+            }
+            return ""
+        }
+
+        func extractPreformattedText(from element: Element) -> String {
+            var out = ""
+            func collect(_ node: Node) {
+                if let textNode = node as? TextNode {
+                    out.append(textNode.getWholeText())
+                } else if let el = node as? Element {
+                    let t = localTagName(el)
+                    if ignoredTags.contains(t) { return }
+                    if t == "br" {
+                        out.append("\n")
+                        return
+                    }
+                    for child in el.getChildNodes() {
+                        collect(child)
+                    }
+                    if (t == "div" || t == "p" || t == "li"), !out.hasSuffix("\n") {
+                        out.append("\n")
+                    }
+                }
+            }
+            collect(element)
+            let normalized = out
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: "\r", with: "\n")
+                .replacingOccurrences(of: "\t", with: "  ")
+            var lines = normalized.components(separatedBy: "\n")
+            while let first = lines.first, first.trimmingCharacters(in: .whitespaces).isEmpty {
+                lines.removeFirst()
+            }
+            while let last = lines.last, last.trimmingCharacters(in: .whitespaces).isEmpty {
+                lines.removeLast()
+            }
+            // Trim shared common leading indentation so deeply indented HTML <pre> blocks stay readable on mobile.
+            let minIndent = lines
+                .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+                .map { $0.prefix(while: { $0 == " " }).count }
+                .min() ?? 0
+            if minIndent > 0 {
+                lines = lines.map { line in
+                    line.count >= minIndent ? String(line.dropFirst(minIndent)) : line
+                }
+            }
+            return lines.joined(separator: "\n")
+        }
+
         var paragraphs: [String] = []
 
         func walk(_ element: Element, inBlockquote: Bool) {
             let tag = localTagName(element)
             if ignoredTags.contains(tag) { return }
+            if tag == "pre" {
+                let codeBody = extractPreformattedText(from: element)
+                guard !codeBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+                let lang = extractCodeLanguage(from: element)
+                paragraphs.append("```\(lang)\n\(codeBody)\n```")
+                return
+            }
             let nowInBlockquote = inBlockquote || (tag == "blockquote")
 
             let nestedBlock = hasDescendantBlock(element)
@@ -1216,18 +1527,176 @@ public enum PureReadMultiFormatParser {
         let xml = String(decoding: docData, as: UTF8.self)
         let doc = try SwiftSoup.parse(xml, "", Parser.xmlParser())
 
-        var paragraphs: [String] = []
-        for p in try doc.select("w|p, p") {
-            let runs = try p.select("w|t, t").compactMap { try? $0.text() }
-            let line = runs.joined().trimmingCharacters(in: .whitespacesAndNewlines)
-            if !line.isEmpty { paragraphs.append(line) }
+        // 1. 解析 `word/_rels/document.xml.rels` 提取内嵌图片映射 (`rId` -> `word/media/...`)
+        var relTargetByID: [String: String] = [:]
+        if let relData = try? archive.data(forPath: "word/_rels/document.xml.rels"),
+           let relDoc = try? SwiftSoup.parse(String(decoding: relData, as: UTF8.self), "", Parser.xmlParser()),
+           let relEls = try? relDoc.select("Relationship") {
+            for rel in relEls {
+                let id = (try? rel.attr("Id")) ?? ""
+                let target = (try? rel.attr("Target")) ?? ""
+                if !id.isEmpty && !target.isEmpty {
+                    relTargetByID[id] = target
+                }
+            }
         }
-        let fullText = paragraphs.joined(separator: "\n\n")
-        guard !fullText.isEmpty else { throw PureReadLocalBookError.emptyContent }
+
+        var extractedImages: [String: Data] = [:]
+        var totalImageBytes = 0
+        func extractMediaIfNeeded(rId: String) -> String? {
+            guard let rawTarget = relTargetByID[rId], !rawTarget.isEmpty else { return nil }
+            let cleanTarget = rawTarget.hasPrefix("/")
+                ? String(rawTarget.dropFirst())
+                : (rawTarget.hasPrefix("word/") ? rawTarget : "word/\(rawTarget.replacingOccurrences(of: "../", with: ""))")
+            let baseName = (cleanTarget as NSString).lastPathComponent
+            let ext = (baseName as NSString).pathExtension.lowercased()
+            guard ["png", "jpg", "jpeg", "gif", "webp", "bmp", "heic"].contains(ext) else { return nil }
+            if extractedImages[baseName] != nil { return baseName }
+            guard let imgData = try? archive.data(forPath: cleanTarget),
+                  !imgData.isEmpty,
+                  imgData.count <= maxSingleEPUBImageBytes,
+                  totalImageBytes + imgData.count <= maxTotalEPUBImagesBytes else {
+                return nil
+            }
+            extractedImages[baseName] = imgData
+            totalImageBytes += imgData.count
+            return baseName
+        }
+
+        // 2. 解析 `word/footnotes.xml`（若存在）转换为与 EPUB 统一的内联 `[注N]` 气泡脚注
+        var docxFootnotesByID: [String: String] = [:]
+        if let fnData = try? archive.data(forPath: "word/footnotes.xml"),
+           let fnDoc = try? SwiftSoup.parse(String(decoding: fnData, as: UTF8.self), "", Parser.xmlParser()),
+           let fnNodes = try? fnDoc.select("w|footnote, footnote") {
+            for fn in fnNodes {
+                let fnID = ((try? fn.attr("w:id"))?.isEmpty == false ? (try? fn.attr("w:id")) : (try? fn.attr("id"))) ?? ""
+                let fnType = ((try? fn.attr("w:type")) ?? (try? fn.attr("type")) ?? "").lowercased()
+                guard !fnID.isEmpty, fnID != "0", fnID != "-1", !fnType.contains("separator") else { continue }
+                let text = ((try? fn.select("w|t, t").compactMap { try? $0.text() }.joined()) ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty {
+                    docxFootnotesByID[fnID] = text
+                }
+            }
+        }
+
+        struct DOCXBlock {
+            let headingLevel: Int? // 1 or 2 triggers chapter split
+            let text: String
+            let footnotes: [PureReadEPUBFootnote]
+        }
+
+        var blocks: [DOCXBlock] = []
+        var noteSeq = 0
+        for p in try doc.select("w|p, p") {
+            var headingLevel: Int? = nil
+            if let styleEl = try? p.select("w|pStyle, pStyle").first() {
+                let rawVal = ((try? styleEl.attr("w:val"))?.isEmpty == false ? (try? styleEl.attr("w:val")) : (try? styleEl.attr("val"))) ?? ""
+                let lower = rawVal.lowercased()
+                if lower == "heading1" || lower == "1" || lower == "标题1" || lower == "heading 1" {
+                    headingLevel = 1
+                } else if lower == "heading2" || lower == "2" || lower == "标题2" || lower == "heading 2" {
+                    headingLevel = 2
+                } else if lower.hasPrefix("heading") || lower.hasPrefix("标题") {
+                    headingLevel = 3
+                }
+            }
+            if headingLevel == nil, let outEl = try? p.select("w|outlineLvl, outlineLvl").first() {
+                let lvlStr = ((try? outEl.attr("w:val"))?.isEmpty == false ? (try? outEl.attr("w:val")) : (try? outEl.attr("val"))) ?? ""
+                if let lvl = Int(lvlStr) {
+                    headingLevel = min(3, max(1, lvl + 1))
+                }
+            }
+
+            var blockNotes: [PureReadEPUBFootnote] = []
+            var parts: [String] = []
+            for node in try p.select("w|t, t, w|footnoteReference, footnoteReference, a|blip, blip, v|imagedata, imagedata") {
+                let tag = node.tagName().lowercased()
+                if tag.hasSuffix("footnotereference") {
+                    let refID = ((try? node.attr("w:id"))?.isEmpty == false ? (try? node.attr("w:id")) : (try? node.attr("id"))) ?? ""
+                    if let fnContent = docxFootnotesByID[refID] {
+                        noteSeq += 1
+                        let label = "注\(noteSeq)"
+                        parts.append("[\(label)]")
+                        blockNotes.append(PureReadEPUBFootnote(id: "docx-fn-\(noteSeq)", label: label, text: fnContent))
+                    }
+                } else if tag.hasSuffix("blip") || tag.hasSuffix("imagedata") {
+                    let rId = ((try? node.attr("r:embed"))?.isEmpty == false ? (try? node.attr("r:embed")) : nil)
+                        ?? ((try? node.attr("r:id"))?.isEmpty == false ? (try? node.attr("r:id")) : nil)
+                        ?? ((try? node.attr("embed")) ?? "")
+                    if !rId.isEmpty, let mediaName = extractMediaIfNeeded(rId: rId) {
+                        parts.append("\n[[IMG:\(mediaName)|]]\n")
+                    }
+                } else {
+                    if let t = try? node.text(), !t.isEmpty {
+                        parts.append(t)
+                    }
+                }
+            }
+            let joined = parts.joined().trimmingCharacters(in: .whitespacesAndNewlines)
+            if !joined.isEmpty {
+                let formatted = (headingLevel == 3) ? "§ \(joined)" : joined
+                blocks.append(DOCXBlock(headingLevel: headingLevel, text: formatted, footnotes: blockNotes))
+            }
+        }
+
+        guard !blocks.isEmpty else { throw PureReadLocalBookError.emptyContent }
+
+        let h1Blocks = blocks.filter { $0.headingLevel == 1 && !$0.text.hasPrefix("[[IMG:") }.count
+        let h2Blocks = blocks.filter { $0.headingLevel == 2 && !$0.text.hasPrefix("[[IMG:") }.count
+        let splitHeadingLevel: Int = h1Blocks >= 2 ? 1 : (h2Blocks >= 2 ? 2 : (h1Blocks == 1 ? 1 : 0))
 
         let bookUrl = "pureread-local://docx/\(UUID().uuidString)"
-        let split = splitTextChapters(from: fullText, fallbackTitle: fallbackTitle)
-        let chapters = split.enumerated().map { idx, item in
+        var splitChapters: [(title: String, body: String)] = []
+        var chapterExtras: [Int: PureReadEPUBChapterExtras] = [:]
+
+        if splitHeadingLevel > 0 {
+            var curTitle = fallbackTitle
+            var curParas: [String] = []
+            var curNotes: [PureReadEPUBFootnote] = []
+            for blk in blocks {
+                if let lvl = blk.headingLevel, lvl <= splitHeadingLevel, !blk.text.contains("[[IMG:") {
+                    if !curParas.isEmpty {
+                        let chIdx = splitChapters.count
+                        splitChapters.append((curTitle, curParas.joined(separator: "\n\n")))
+                        if !curNotes.isEmpty {
+                            chapterExtras[chIdx] = PureReadEPUBChapterExtras(footnotes: curNotes)
+                        }
+                    }
+                    curTitle = blk.text
+                    curParas = []
+                    curNotes = blk.footnotes
+                } else {
+                    curParas.append(blk.text)
+                    curNotes.append(contentsOf: blk.footnotes)
+                }
+            }
+            if !curParas.isEmpty {
+                let chIdx = splitChapters.count
+                splitChapters.append((curTitle, curParas.joined(separator: "\n\n")))
+                if !curNotes.isEmpty {
+                    chapterExtras[chIdx] = PureReadEPUBChapterExtras(footnotes: curNotes)
+                }
+            }
+        }
+
+        if splitChapters.isEmpty {
+            let fullText = blocks.map(\.text).joined(separator: "\n\n")
+            splitChapters = splitTextChapters(from: fullText, fallbackTitle: fallbackTitle)
+            let allNotes = blocks.flatMap(\.footnotes)
+            if !allNotes.isEmpty {
+                for idx in splitChapters.indices {
+                    let body = splitChapters[idx].body
+                    let matched = allNotes.filter { body.contains("[\($0.label)]") }
+                    if !matched.isEmpty {
+                        chapterExtras[idx] = PureReadEPUBChapterExtras(footnotes: matched)
+                    }
+                }
+            }
+        }
+
+        let totalWords = splitChapters.reduce(0) { $0 + $1.body.count }
+        let chapters = splitChapters.enumerated().map { idx, item in
             PureReadChapter(
                 bookUrl: bookUrl,
                 url: "\(bookUrl)#\(idx)",
@@ -1245,16 +1714,19 @@ public enum PureReadMultiFormatParser {
             kind: .localDOCX,
             name: fallbackTitle,
             author: "Word 文档",
-            intro: String(fullText.prefix(160)),
-            wordCount: "\(fullText.count) 字",
+            intro: String((splitChapters.first?.body ?? "").prefix(160)),
+            wordCount: "\(totalWords) 字",
             latestChapterTitle: chapters.last?.title,
             totalChapters: chapters.count
         )
         return PureReadParsedLocalBook(
             book: book,
             chapters: chapters,
-            chapterBodies: split.map(\.body),
-            sourceFileExtension: "docx"
+            chapterBodies: splitChapters.map(\.body),
+            sourceFileData: data,
+            sourceFileExtension: "docx",
+            chapterExtras: chapterExtras,
+            extractedImages: extractedImages
         )
     }
 
@@ -1314,6 +1786,115 @@ public enum PureReadMultiFormatParser {
         )
     }
 
+    private static func parseHTML(data: Data, fallbackTitle: String, ext: String) throws -> PureReadParsedLocalBook {
+        let rawHTML = PureReadTextDecoder.decode(data: data)
+        var resolvedTitle = fallbackTitle
+        let plainText: String
+        if let doc = try? SwiftSoup.parse(rawHTML) {
+            if let docTitle = try? doc.title().trimmingCharacters(in: .whitespacesAndNewlines),
+               !docTitle.isEmpty {
+                resolvedTitle = docTitle
+            }
+            let extracted = extractBlockPreservingHTMLText(from: doc)
+            plainText = extracted.isEmpty ? naiveStripHTMLTags(rawHTML) : extracted
+        } else {
+            plainText = naiveStripHTMLTags(rawHTML)
+        }
+        guard !plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw PureReadLocalBookError.emptyContent
+        }
+        let bookUrl = "pureread-local://html/\(UUID().uuidString)"
+        let split = splitTextChapters(from: plainText, fallbackTitle: resolvedTitle)
+        let chapters = split.enumerated().map { idx, item in
+            PureReadChapter(
+                bookUrl: bookUrl,
+                url: "\(bookUrl)#\(idx)",
+                title: item.title,
+                index: idx,
+                wordCount: "\(item.body.count) 字",
+                isDownloaded: true
+            )
+        }
+        let book = PureReadBook(
+            bookUrl: bookUrl,
+            tocUrl: bookUrl,
+            origin: "local",
+            originName: "本地 HTML",
+            kind: .localTXT,
+            name: resolvedTitle,
+            author: "本地书籍",
+            intro: String(plainText.prefix(160)).trimmingCharacters(in: .whitespacesAndNewlines),
+            wordCount: "\(plainText.count) 字",
+            latestChapterTitle: chapters.last?.title,
+            totalChapters: chapters.count
+        )
+        return PureReadParsedLocalBook(
+            book: book,
+            chapters: chapters,
+            chapterBodies: split.map(\.body),
+            sourceFileExtension: ext
+        )
+    }
+
+    /// 保留块级元素与显式换行标记（`<p>`, `<div>`, `<br>`, `<h1>`-`<h6>`, `<li>`, `<blockquote>`, `<mbp:pagebreak>`）的 HTML 纯文本提取器。
+    private static func extractBlockPreservingHTMLText(from document: Document) -> String {
+        let root: Element = document.body() ?? document
+        let blockTags: Set<String> = [
+            "h1", "h2", "h3", "h4", "h5", "h6",
+            "p", "div", "li", "blockquote", "pre",
+            "tr", "section", "article", "header", "footer", "figcaption", "dt", "dd"
+        ]
+        let breakTags: Set<String> = ["br", "hr", "pagebreak"]
+        let ignoredTags: Set<String> = ["script", "style", "noscript", "head", "title"]
+
+        var paragraphs: [String] = []
+        var inlineBuffer = ""
+
+        func flushInlineBuffer() {
+            let normalized = inlineBuffer
+                .replacingOccurrences(of: #"[ \t\r\n]+"#, with: " ", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            inlineBuffer = ""
+            if !normalized.isEmpty {
+                paragraphs.append(normalized)
+            }
+        }
+
+        func walk(_ node: Node) {
+            if let textNode = node as? TextNode {
+                let text = textNode.getWholeText()
+                if !text.isEmpty {
+                    inlineBuffer.append(text)
+                }
+                return
+            }
+            guard let el = node as? Element else { return }
+            let tag = localTagName(el)
+            if ignoredTags.contains(tag) { return }
+            if breakTags.contains(tag) {
+                flushInlineBuffer()
+                return
+            }
+            if blockTags.contains(tag) {
+                flushInlineBuffer()
+                for child in el.getChildNodes() {
+                    walk(child)
+                }
+                flushInlineBuffer()
+                return
+            }
+            for child in el.getChildNodes() {
+                walk(child)
+            }
+        }
+
+        for child in root.getChildNodes() {
+            walk(child)
+        }
+        flushInlineBuffer()
+        return paragraphs.joined(separator: "\n\n")
+    }
+
     // MARK: - 5. MOBI / AZW3 (PalmDB + PalmDOC LZ77)
 
     private static func parseMOBI(data: Data, fallbackTitle: String, ext: String) throws -> PureReadParsedLocalBook {
@@ -1338,6 +1919,17 @@ public enum PureReadMultiFormatParser {
         }
 
         let compression = readBE16(data, at: rec0Start)
+        let encryptionType = readBE16(data, at: rec0Start + 12)
+        guard encryptionType == 0 else {
+            throw PureReadLocalBookError.invalidStructure("该 MOBI / AZW3 文件受 DRM 加密保护，无法直接导入")
+        }
+        guard compression == 1 || compression == 2 else {
+            if compression == 17480 {
+                throw PureReadLocalBookError.invalidStructure("暂不支持 HUFF/CDIC 压缩格式的 MOBI / AZW3 文件，请先转换为 EPUB 或 TXT")
+            }
+            throw PureReadLocalBookError.invalidStructure("不支持的 MOBI 压缩格式（代码 \(compression)）")
+        }
+
         let textRecordCount = min(Int(readBE16(data, at: rec0Start + 8)), recordCount - 1)
         var title = fallbackTitle
         if rec0End - rec0Start >= 92 {
@@ -1358,17 +1950,17 @@ public enum PureReadMultiFormatParser {
             let slice = data.subdata(in: start..<end)
             if compression == 1 {
                 rawHTMLData.append(slice)
-            } else if compression == 2 {
-                rawHTMLData.append(decompressPalmDOC(slice))
             } else {
-                rawHTMLData.append(slice)
+                rawHTMLData.append(decompressPalmDOC(slice))
             }
         }
 
         let decodedHTML = PureReadTextDecoder.decode(data: rawHTMLData)
         let plainText: String
-        if let doc = try? SwiftSoup.parse(decodedHTML), let text = try? doc.body()?.text(), !text.isEmpty {
-            plainText = text
+        let looksLikeHTML = decodedHTML.range(of: #"<[a-zA-Z!/][^>]*>"#, options: .regularExpression) != nil
+        if looksLikeHTML, let doc = try? SwiftSoup.parse(decodedHTML) {
+            let extracted = extractBlockPreservingHTMLText(from: doc)
+            plainText = extracted.isEmpty ? naiveStripHTMLTags(decodedHTML) : extracted
         } else {
             plainText = decodedHTML
         }

@@ -511,4 +511,80 @@ final class PureReadEPUBRichAndExportTests: XCTestCase {
         XCTAssertTrue(txt.contains("无说明配图：[插图]"))
         XCTAssertTrue(txt.contains("▎ [插图：引文配图]"))
     }
+
+    func testEPUBPreCodePreservesNewlinesAndMarkdownSplitterIgnoresCodeComments() throws {
+        let containerXML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+          <rootfiles>
+            <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+          </rootfiles>
+        </container>
+        """
+
+        let opfXML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="uid">
+          <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+            <dc:title>Swift 并发实践</dc:title>
+            <dc:creator>技术作者</dc:creator>
+          </metadata>
+          <manifest>
+            <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+          </manifest>
+          <spine>
+            <itemref idref="ch1"/>
+          </spine>
+        </package>
+        """
+
+        let ch1XHTML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <html xmlns="http://www.w3.org/1999/xhtml">
+        <body>
+          <h1>第一章 并发基础</h1>
+          <p>下面是示例代码：</p>
+          <pre><code class="language-swift">
+            func sum(_ a: Int, _ b: Int) -> Int {
+                return a + b
+            }
+          </code></pre>
+          <p>代码结束说明。</p>
+        </body>
+        </html>
+        """
+
+        let epubData = try PureReadZipArchive.createArchive(files: [
+            ("mimetype", Data("application/epub+zip".utf8), false),
+            ("META-INF/container.xml", Data(containerXML.utf8), true),
+            ("OEBPS/content.opf", Data(opfXML.utf8), true),
+            ("OEBPS/ch1.xhtml", Data(ch1XHTML.utf8), true)
+        ])
+
+        let parsed = try PureReadMultiFormatParser.parseEPUB(data: epubData, fallbackTitle: "tech")
+        XCTAssertEqual(parsed.chapterBodies.count, 1)
+        let body = parsed.chapterBodies[0]
+        XCTAssertTrue(body.contains("```swift\nfunc sum(_ a: Int, _ b: Int) -> Int {\n    return a + b\n}\n```"), "EPUB <pre><code> 应保留换行与相对缩进并输出围栏代码块，实际为：\n\(body)")
+        XCTAssertTrue(body.contains("代码结束说明。"))
+
+        // Markdown 分章器不得将围栏代码块内部的 Python/Shell `# 注释` 误判为新章节标题
+        let md = """
+        # 第一章 入门
+        前置介绍。
+
+        ```python
+        # 这是一条 Python 注释，不是章节标题
+        def hello():
+            return "world"
+        ```
+
+        # 第二章 进阶
+        这里是进阶章节的正文内容。
+        """
+        let split = PureReadMultiFormatParser.splitTextChapters(from: md, fallbackTitle: "guide")
+        XCTAssertEqual(split.count, 2)
+        XCTAssertEqual(split[0].title, "# 第一章 入门")
+        XCTAssertTrue(split[0].body.contains("# 这是一条 Python 注释，不是章节标题"))
+        XCTAssertEqual(split[1].title, "# 第二章 进阶")
+    }
 }

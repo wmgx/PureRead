@@ -1,4 +1,5 @@
 import Foundation
+import PureReadModels
 import PureReadStorage
 
 /// 单次真实阅读 / 听书会话记录。
@@ -184,6 +185,7 @@ public actor PureReadReadingStatsStore {
         var bookMap: [String: (title: String, seconds: Int, words: Int, count: Int)] = [:]
         var totalSeconds = 0
         var totalListeningSeconds = 0
+        var readingSecondsForWPM = 0
         var totalWords = 0
 
         for s in sessions {
@@ -194,6 +196,9 @@ public actor PureReadReadingStatsStore {
             if s.isListening {
                 totalListeningSeconds += s.durationSeconds
                 dailyListeningSeconds[key, default: 0] += s.durationSeconds
+            }
+            if !(s.isListening && s.wordsRead == 0) {
+                readingSecondsForWPM += s.durationSeconds
             }
 
             var entry = bookMap[s.bookUrl] ?? (s.bookTitle, 0, 0, 0)
@@ -262,7 +267,9 @@ public actor PureReadReadingStatsStore {
             prevDate = d
         }
 
-        let wpm = totalSeconds >= 30 ? Int((Double(totalWords) / (Double(totalSeconds) / 60.0)).rounded()) : 0
+        let wpm = readingSecondsForWPM >= 30
+            ? Int((Double(totalWords) / (Double(readingSecondsForWPM) / 60.0)).rounded())
+            : 0
         let topBooks = bookMap.map { url, val in
             PureReadBookStatEntry(
                 bookUrl: url,
@@ -286,5 +293,203 @@ public actor PureReadReadingStatsStore {
             recent14Days: Array(heatmap.suffix(14)),
             topBooks: topBooks
         )
+    }
+}
+
+/// 纯端侧阅读里程碑成就勋章。
+public struct PureReadReadingAchievement: Identifiable, Hashable, Sendable {
+    public let id: String
+    public let title: String
+    public let subtitle: String
+    public let systemImage: String
+    public let unlocked: Bool
+    public let progressFraction: Double
+    public let progressLabel: String
+
+    public init(
+        id: String,
+        title: String,
+        subtitle: String,
+        systemImage: String,
+        unlocked: Bool,
+        progressFraction: Double,
+        progressLabel: String
+    ) {
+        self.id = id
+        self.title = title
+        self.subtitle = subtitle
+        self.systemImage = systemImage
+        self.unlocked = unlocked
+        self.progressFraction = min(1, max(0, progressFraction))
+        self.progressLabel = progressLabel
+    }
+
+    public static func evaluate(
+        snapshot: PureReadReadingStatsSnapshot,
+        sessions: [PureReadReadingSession],
+        books: [PureReadBook],
+        highlightCount: Int,
+        calendar: Calendar = .current
+    ) -> [PureReadReadingAchievement] {
+        let formatter = DateFormatter()
+        formatter.calendar = calendar
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd"
+
+        var dailySeconds: [String: Int] = [:]
+        var lateNightSessions = 0
+        for s in sessions {
+            let key = formatter.string(from: s.startedAt)
+            dailySeconds[key, default: 0] += s.durationSeconds
+            let hour = calendar.component(.hour, from: s.startedAt)
+            if hour >= 23 || hour < 4 {
+                lateNightSessions += 1
+            }
+        }
+        let maxDailyMinutes = (dailySeconds.values.max() ?? 0) / 60
+        let finishedCount = books.filter { $0.status == .finished }.count
+        let distinctFormats = Set(books.map(\.kind)).count
+        let listeningHours = Double(snapshot.totalListeningSeconds) / 3600.0
+        let totalWordsWan = Double(snapshot.totalWords) / 10_000.0
+
+        func make(
+            id: String,
+            title: String,
+            subtitle: String,
+            icon: String,
+            current: Double,
+            target: Double,
+            label: String
+        ) -> PureReadReadingAchievement {
+            PureReadReadingAchievement(
+                id: id,
+                title: title,
+                subtitle: subtitle,
+                systemImage: icon,
+                unlocked: current >= target,
+                progressFraction: target > 0 ? min(1, current / target) : 0,
+                progressLabel: label
+            )
+        }
+
+        return [
+            make(
+                id: "first_read",
+                title: "初卷开篇",
+                subtitle: "开启第一段完整阅读时光",
+                icon: "book.pages",
+                current: Double(snapshot.totalSeconds),
+                target: 60,
+                label: snapshot.totalSeconds >= 60 ? "已达成" : "\(snapshot.totalSeconds)/60 秒"
+            ),
+            make(
+                id: "streak_7",
+                title: "七日连签",
+                subtitle: "连续 7 天保持阅读习惯",
+                icon: "flame",
+                current: Double(snapshot.longestStreakDays),
+                target: 7,
+                label: "\(min(snapshot.longestStreakDays, 7))/7 天"
+            ),
+            make(
+                id: "streak_30",
+                title: "月度坚守",
+                subtitle: "连续 30 天与书相伴",
+                icon: "flame.fill",
+                current: Double(snapshot.longestStreakDays),
+                target: 30,
+                label: "\(min(snapshot.longestStreakDays, 30))/30 天"
+            ),
+            make(
+                id: "streak_100",
+                title: "百日成习",
+                subtitle: "连续 100 天不断更阅读",
+                icon: "crown",
+                current: Double(snapshot.longestStreakDays),
+                target: 100,
+                label: "\(min(snapshot.longestStreakDays, 100))/100 天"
+            ),
+            make(
+                id: "finish_1",
+                title: "初尝全卷",
+                subtitle: "完整读完第 1 本书",
+                icon: "checkmark.seal",
+                current: Double(finishedCount),
+                target: 1,
+                label: "\(min(finishedCount, 1))/1 本"
+            ),
+            make(
+                id: "finish_10",
+                title: "博览群书",
+                subtitle: "累计读完 10 本书",
+                icon: "books.vertical",
+                current: Double(finishedCount),
+                target: 10,
+                label: "\(min(finishedCount, 10))/10 本"
+            ),
+            make(
+                id: "finish_50",
+                title: "汗牛充栋",
+                subtitle: "累计读完 50 本书",
+                icon: "building.columns",
+                current: Double(finishedCount),
+                target: 50,
+                label: "\(min(finishedCount, 50))/50 本"
+            ),
+            make(
+                id: "words_1m",
+                title: "百万字阅历",
+                subtitle: "累计阅读达到 100 万字",
+                icon: "text.book.closed",
+                current: totalWordsWan,
+                target: 100,
+                label: String(format: "%.1f/100 万字", min(totalWordsWan, 100))
+            ),
+            make(
+                id: "deep_2h",
+                title: "深度沉浸",
+                subtitle: "单日累计阅读达到 2 小时",
+                icon: "hourglass",
+                current: Double(maxDailyMinutes),
+                target: 120,
+                label: "\(min(maxDailyMinutes, 120))/120 分钟"
+            ),
+            make(
+                id: "night_owl",
+                title: "深夜书虫",
+                subtitle: "23:00–04:00 深夜阅读满 5 次",
+                icon: "moon.stars",
+                current: Double(lateNightSessions),
+                target: 5,
+                label: "\(min(lateNightSessions, 5))/5 次"
+            ),
+            make(
+                id: "audio_5h",
+                title: "听书达人",
+                subtitle: "累计听书时长达到 5 小时",
+                icon: "headphones",
+                current: listeningHours,
+                target: 5,
+                label: String(format: "%.1f/5.0 小时", min(listeningHours, 5))
+            ),
+            make(
+                id: "notes_20",
+                title: "笔耕不辍",
+                subtitle: "沉淀划线或想法笔记 20 条",
+                icon: "highlighter",
+                current: Double(highlightCount),
+                target: 20,
+                label: "\(min(highlightCount, 20))/20 条"
+            ),
+            make(
+                id: "multi_format",
+                title: "多格式通吃",
+                subtitle: "书架收藏至少 3 种书籍格式",
+                icon: "square.stack.3d.up",
+                current: Double(distinctFormats),
+                target: 3,
+                label: "\(min(distinctFormats, 3))/3 种"
+            )
+        ]
     }
 }

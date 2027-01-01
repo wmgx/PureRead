@@ -184,4 +184,155 @@ final class PureReadLocalBookTests: XCTestCase {
         let books = try PureReadMultiFormatParser.parseArchiveBundle(data: archive, fallbackTitle: "fallback")
         XCTAssertEqual(books.first?.book.name, "中文小说")
     }
+
+    func testMOBIPreservesBlockNewlinesAndRejectsEncryptedOrHUFF() throws {
+        func buildMinimalMOBI(
+            compression: UInt16,
+            encryptionType: UInt16,
+            title: String,
+            bodyPayload: Data
+        ) -> Data {
+            var rec0 = Data(repeating: 0, count: 96)
+            func writeBE16(_ buf: inout Data, at offset: Int, _ val: UInt16) {
+                buf[offset] = UInt8((val >> 8) & 0xFF)
+                buf[offset + 1] = UInt8(val & 0xFF)
+            }
+            func writeBE32(_ buf: inout Data, at offset: Int, _ val: UInt32) {
+                buf[offset] = UInt8((val >> 24) & 0xFF)
+                buf[offset + 1] = UInt8((val >> 16) & 0xFF)
+                buf[offset + 2] = UInt8((val >> 8) & 0xFF)
+                buf[offset + 3] = UInt8(val & 0xFF)
+            }
+            writeBE16(&rec0, at: 0, compression)
+            writeBE32(&rec0, at: 4, UInt32(bodyPayload.count))
+            writeBE16(&rec0, at: 8, 1)
+            writeBE16(&rec0, at: 10, 4096)
+            writeBE16(&rec0, at: 12, encryptionType)
+
+            let titleBytes = Data(title.utf8)
+            let fullNameOffset = UInt32(rec0.count)
+            writeBE32(&rec0, at: 84, fullNameOffset)
+            writeBE32(&rec0, at: 88, UInt32(titleBytes.count))
+            rec0.append(titleBytes)
+
+            var mobi = Data(repeating: 0, count: 78)
+            // recordCount = 2 at offset 76
+            mobi[76] = 0
+            mobi[77] = 2
+            let rec0Offset = UInt32(78 + 2 * 8)
+            let rec1Offset = rec0Offset + UInt32(rec0.count)
+            func appendBE32(_ val: UInt32) {
+                var be = val.bigEndian
+                withUnsafeBytes(of: &be) { mobi.append(contentsOf: $0) }
+            }
+            appendBE32(rec0Offset); mobi.append(Data(repeating: 0, count: 4))
+            appendBE32(rec1Offset); mobi.append(Data(repeating: 0, count: 4))
+            mobi.append(rec0)
+            mobi.append(bodyPayload)
+            return mobi
+        }
+
+        // 1. 合法未压缩 HTML MOBI：必须保留 <p>/<div>/<br>/<h1> 换行并正确切分章节
+        let html = """
+        <html><body>
+          <h1>第一章 启程</h1>
+          <p>晨光初照青石巷。</p>
+          <div>微风掠过檐角。<br/>远山轮廓渐明。</div>
+          <h2>第二章 夜行</h2>
+          <blockquote>孤舟蓑笠翁。</blockquote>
+          <li>火光在渡口摇曳。</li>
+        </body></html>
+        """
+        let validMOBI = buildMinimalMOBI(
+            compression: 1,
+            encryptionType: 0,
+            title: "江南行记",
+            bodyPayload: Data(html.utf8)
+        )
+        let parsed = try PureReadMultiFormatParser.parse(data: validMOBI, fileName: "fallback", fileExtension: "mobi")
+        XCTAssertEqual(parsed.book.kind, .localMOBI)
+        XCTAssertEqual(parsed.book.name, "江南行记")
+        XCTAssertEqual(parsed.chapters.count, 2)
+        XCTAssertEqual(parsed.chapters[0].title, "第一章 启程")
+        XCTAssertEqual(parsed.chapters[1].title, "第二章 夜行")
+        XCTAssertTrue(parsed.chapterBodies[0].contains("晨光初照青石巷。\n\n微风掠过檐角。\n\n远山轮廓渐明。"))
+        XCTAssertTrue(parsed.chapterBodies[1].contains("孤舟蓑笠翁。\n\n火光在渡口摇曳。"))
+
+        // 2. HUFF/CDIC 压缩（17480）必须明确拒绝
+        let huffMOBI = buildMinimalMOBI(
+            compression: 17480,
+            encryptionType: 0,
+            title: "HUFF",
+            bodyPayload: Data([0xDE, 0xAD, 0xBE, 0xEF])
+        )
+        XCTAssertThrowsError(try PureReadMultiFormatParser.parse(data: huffMOBI, fileName: "huff", fileExtension: "azw3")) { error in
+            XCTAssertTrue(error.localizedDescription.contains("HUFF/CDIC"))
+        }
+
+        // 3. DRM 加密（encryptionType != 0）必须明确拒绝
+        let drmMOBI = buildMinimalMOBI(
+            compression: 1,
+            encryptionType: 2,
+            title: "DRM",
+            bodyPayload: Data([0x01, 0x02, 0x03, 0x04])
+        )
+        XCTAssertThrowsError(try PureReadMultiFormatParser.parse(data: drmMOBI, fileName: "drm", fileExtension: "mobi")) { error in
+            XCTAssertTrue(error.localizedDescription.contains("DRM"))
+        }
+
+        // 4. HTML 本地书同样保留换行与分章
+        let parsedHTML = try PureReadMultiFormatParser.parse(data: Data(html.utf8), fileName: "网页小说", fileExtension: "html")
+        XCTAssertEqual(parsedHTML.chapters.count, 2)
+        XCTAssertEqual(parsedHTML.chapters[0].title, "第一章 启程")
+        XCTAssertEqual(parsedHTML.chapters[1].title, "第二章 夜行")
+    }
+
+    func testMarkdownRichChapterSplittingImagesQuotesAndTables() throws {
+        let md = """
+        # 卷一 初入江湖
+
+        > 江湖夜雨十年灯。
+
+        这是**重点**与*斜体*描写，详见[藏书阁](https://example.com/lib)。
+
+        ![山门插图](https://example.com/gate.png)
+
+        - 佩剑一柄
+        - 酒葫芦一只
+
+        # 卷二 剑试天下
+
+        ### 演武场对决
+
+        | 招式 | 威力 |
+        | --- | --- |
+        | 破云剑 | 极高 |
+
+        ```swift
+        let sword = "破云"
+        ```
+        """
+
+        let parsed = try PureReadMultiFormatParser.parse(
+            data: Data(md.utf8),
+            fileName: "江湖笔记",
+            fileExtension: "md"
+        )
+        XCTAssertEqual(parsed.book.originName, "本地 Markdown")
+        XCTAssertEqual(parsed.chapters.count, 2)
+        XCTAssertEqual(parsed.chapters[0].title, "卷一 初入江湖")
+        XCTAssertEqual(parsed.chapters[1].title, "卷二 剑试天下")
+
+        let ch0 = parsed.chapterBodies[0]
+        XCTAssertTrue(ch0.contains("▎ 江湖夜雨十年灯。"))
+        XCTAssertTrue(ch0.contains("这是重点与斜体描写"))
+        XCTAssertTrue(ch0.contains("[[IMG:https://example.com/gate.png|山门插图]]"))
+        XCTAssertTrue(ch0.contains("• 佩剑一柄"))
+
+        let ch1 = parsed.chapterBodies[1]
+        XCTAssertTrue(ch1.contains("§ 演武场对决"))
+        XCTAssertTrue(ch1.contains("招式  │  威力"))
+        XCTAssertTrue(ch1.contains("破云剑  │  极高"))
+        XCTAssertTrue(ch1.contains("```swift"))
+    }
 }

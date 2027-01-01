@@ -64,6 +64,80 @@ public struct PureReadParaCommentRule: Codable, Hashable, Sendable {
     }
 }
 
+/// 兼容社区 Legado 3.x 书源 JSON 的 `ruleReview` 段评/章评规则模型。
+public struct PureReadLegadoReviewRule: Codable, Hashable, Sendable {
+    /// 整章段评数量汇总或章评请求模板。
+    public var reviewUrl: String?
+    /// 单段/单条评论详情或列表请求模板。
+    public var reviewQuoteUrl: String?
+    /// 列表项提取规则（缺省时自动探测 JSON 数组 `items`/`data`/`list`/`reviews` 或 HTML 列表）。
+    public var listRule: String?
+    /// 评论者头像规则。
+    public var avatarRule: String?
+    /// 评论者昵称规则。
+    public var authorRule: String?
+    /// 评论正文规则。
+    public var contentRule: String?
+    /// 发布时间规则。
+    public var postTimeRule: String?
+    /// 点赞数规则。
+    public var likeCountRule: String?
+    /// 回复数规则。
+    public var replyCountRule: String?
+    /// 汇总项段落索引提取规则。
+    public var paragraphIndexRule: String?
+    /// 汇总项评论数量提取规则。
+    public var countRule: String?
+    /// 其余写操作字段保留无损编解码。
+    public var voteUpUrl: String?
+    public var voteDownUrl: String?
+    public var postReviewUrl: String?
+    public var postQuoteUrl: String?
+    public var deleteUrl: String?
+
+    public init(
+        reviewUrl: String? = nil,
+        reviewQuoteUrl: String? = nil,
+        listRule: String? = nil,
+        avatarRule: String? = nil,
+        authorRule: String? = nil,
+        contentRule: String? = nil,
+        postTimeRule: String? = nil,
+        likeCountRule: String? = nil,
+        replyCountRule: String? = nil,
+        paragraphIndexRule: String? = nil,
+        countRule: String? = nil,
+        voteUpUrl: String? = nil,
+        voteDownUrl: String? = nil,
+        postReviewUrl: String? = nil,
+        postQuoteUrl: String? = nil,
+        deleteUrl: String? = nil
+    ) {
+        self.reviewUrl = reviewUrl
+        self.reviewQuoteUrl = reviewQuoteUrl
+        self.listRule = listRule
+        self.avatarRule = avatarRule
+        self.authorRule = authorRule
+        self.contentRule = contentRule
+        self.postTimeRule = postTimeRule
+        self.likeCountRule = likeCountRule
+        self.replyCountRule = replyCountRule
+        self.paragraphIndexRule = paragraphIndexRule
+        self.countRule = countRule
+        self.voteUpUrl = voteUpUrl
+        self.voteDownUrl = voteDownUrl
+        self.postReviewUrl = postReviewUrl
+        self.postQuoteUrl = postQuoteUrl
+        self.deleteUrl = deleteUrl
+    }
+
+    public var isConfigured: Bool {
+        let r = reviewUrl?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let q = reviewQuoteUrl?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return !r.isEmpty || !q.isEmpty
+    }
+}
+
 /// 单个段落的段评角标汇总信息（通用结构）。
 public struct PureReadParagraphCommentBadge: Identifiable, Codable, Hashable, Sendable {
     public var id: String { "\(paragraphIndex)|\(paragraphKey)" }

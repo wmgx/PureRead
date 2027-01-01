@@ -138,3 +138,32 @@ public struct PureReadBook: PureReadBookIdentity, Identifiable, Codable, Hashabl
         return nil
     }
 }
+
+/// 书架「最近删除」回收站记录（默认保留 30 天，支持无损恢复书籍、目录、阅读进度、书签与本地文件）。
+public struct PureReadDeletedBookRecord: Identifiable, Codable, Hashable, Sendable {
+    public static let retentionDays: Int = 30
+
+    public var id: String { book.bookUrl }
+    public var book: PureReadBook
+    public var deletedAt: Date
+    public var chapterCount: Int
+    public var bookmarkCount: Int
+
+    public init(
+        book: PureReadBook,
+        deletedAt: Date = Date(),
+        chapterCount: Int = 0,
+        bookmarkCount: Int = 0
+    ) {
+        self.book = book
+        self.deletedAt = deletedAt
+        self.chapterCount = max(0, chapterCount)
+        self.bookmarkCount = max(0, bookmarkCount)
+    }
+
+    public func remainingDays(referenceDate: Date = Date()) -> Int {
+        let elapsedSeconds = max(0, referenceDate.timeIntervalSince(deletedAt))
+        let elapsedDays = Int(elapsedSeconds / 86_400)
+        return max(0, Self.retentionDays - elapsedDays)
+    }
+}

@@ -167,6 +167,62 @@ public struct PureReadRetryMiddleware: PureReadHTTPMiddleware, Sendable {
     }
 }
 
+/// 常见 WAF / Cloudflare / JS-Cookie 挑战页识别器。
+public enum PureReadWAFDetector {
+    private static let challengeMarkers: [String] = [
+        "cf-browser-verification",
+        "just a moment",
+        "challenge-platform",
+        "_cf_chl_",
+        "attention required! | cloudflare",
+        "ddos-guard",
+        "checking your browser",
+        "正在检查您的浏览器",
+        "安全检查中",
+        "__jsl_clearance",
+        "acw_sc__v2",
+        "cdn-cgi/challenge-platform"
+    ]
+
+    public static func isChallengeHTML(_ html: String) -> Bool {
+        let preview = String(html.prefix(6_000)).lowercased()
+        if challengeMarkers.contains(where: { preview.contains($0) }) {
+            return true
+        }
+        // 典型小型 JS Cookie 跳转挑战页（体积小、含 script 设置 document.cookie 并刷新/跳转）
+        if html.utf8.count < 8_192,
+           preview.contains("<script"),
+           preview.contains("document.cookie"),
+           (preview.contains("location.reload") || preview.contains("location.href") || preview.contains("window.location")) {
+            return true
+        }
+        return false
+    }
+
+    public static func isChallengeResponse(_ response: PureReadHTTPResponse) -> Bool {
+        let contentType = response.headerValue(named: "Content-Type")?.lowercased() ?? ""
+        if contentType.contains("application/json") || contentType.contains("image/") {
+            return false
+        }
+        let code = response.statusCode
+        let text = response.decodedText
+        if code == 521 || code == 202 {
+            let preview = String(text.prefix(4_000)).lowercased()
+            if preview.contains("web server is down") {
+                return false
+            }
+            return isChallengeHTML(text) || preview.contains("<script")
+        }
+        if code == 403 || code == 429 || code == 503 {
+            return isChallengeHTML(text)
+        }
+        if code == 200 {
+            return isChallengeHTML(text)
+        }
+        return false
+    }
+}
+
 /// 可插拔 WAF / 反爬挑战拦截中间件（将过盾能力解耦为标准网络层插件）。
 public struct PureReadWAFMiddleware: PureReadHTTPMiddleware, Sendable {
     public typealias Detector = @Sendable (PureReadHTTPResponse) -> Bool
@@ -181,6 +237,52 @@ public struct PureReadWAFMiddleware: PureReadHTTPMiddleware, Sendable {
     ) {
         self.isChallenge = isChallenge
         self.resolveChallenge = resolveChallenge
+    }
+
+    /// 标准无头 WebView 自动过盾工厂：识别到挑战页后静默拉起 `renderer` 执行 JS 校验并回写 Cookie，随后返回解锁后的响应。
+    public static func webViewOverShield(
+        renderer: any PureReadWebViewRenderer,
+        cookieJar: (any PureReadCookieJar)? = nil
+    ) -> PureReadWAFMiddleware {
+        PureReadWAFMiddleware(
+            isChallenge: { response in
+                PureReadWAFDetector.isChallengeResponse(response)
+            },
+            resolveChallenge: { request, response in
+                guard let url = request.urlRequest.url else { return nil }
+                let method = (request.urlRequest.httpMethod ?? "GET").uppercased()
+                let headers = request.urlRequest.allHTTPHeaderFields ?? [:]
+                let renderReq = PureReadWebViewRenderRequest(
+                    url: url,
+                    headers: headers,
+                    timeoutSeconds: min(max(request.timeoutOverride ?? 15, 8), 20),
+                    scopeID: request.scopeID,
+                    waitForChallengeClearance: true
+                )
+                guard let rendered = try? await renderer.render(renderReq) else {
+                    return nil
+                }
+                if let jar = cookieJar ?? PureReadNetworkRegistry.shared.cookieJar,
+                   let cookieHeader = rendered.cookieHeader,
+                   !cookieHeader.isEmpty {
+                    await jar.setManualCookieHeader(cookieHeader, for: rendered.finalURL, scopeID: request.scopeID)
+                }
+                // 若原请求是 GET 且渲染结果已摆脱挑战页，直接返回解锁后的 DOM；否则交回调用方重试或保留原响应
+                if method == "GET", !rendered.html.isEmpty, !PureReadWAFDetector.isChallengeHTML(rendered.html) {
+                    var respHeaders = response.headers
+                    respHeaders["Content-Type"] = "text/html; charset=utf-8"
+                    return PureReadHTTPResponse(
+                        data: Data(rendered.html.utf8),
+                        statusCode: 200,
+                        headers: respHeaders,
+                        finalURL: rendered.finalURL,
+                        requestedCharset: "utf-8",
+                        requestVariables: request.variables
+                    )
+                }
+                return nil
+            }
+        )
     }
 
     public func intercept(

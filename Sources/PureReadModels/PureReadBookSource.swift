@@ -123,6 +123,7 @@ public struct PureReadContentRule: Codable, Hashable, Sendable {
     public var replaceRegex: String?
     public var imageStyle: String?
     public var sourceRegex: String?
+    public var webJs: String?
 
     public init(
         content: String? = nil,
@@ -130,7 +131,8 @@ public struct PureReadContentRule: Codable, Hashable, Sendable {
         nextContentUrl: String? = nil,
         replaceRegex: String? = nil,
         imageStyle: String? = nil,
-        sourceRegex: String? = nil
+        sourceRegex: String? = nil,
+        webJs: String? = nil
     ) {
         self.content = content
         self.title = title
@@ -138,6 +140,7 @@ public struct PureReadContentRule: Codable, Hashable, Sendable {
         self.replaceRegex = replaceRegex
         self.imageStyle = imageStyle
         self.sourceRegex = sourceRegex
+        self.webJs = webJs
     }
 }
 
@@ -170,6 +173,7 @@ public struct PureReadBookSource: PureReadSourceIdentity, Identifiable, Codable,
     public var ruleToc: PureReadTocRule?
     public var ruleContent: PureReadContentRule?
     public var ruleParaComments: PureReadParaCommentRule?
+    public var ruleReview: PureReadLegadoReviewRule?
     public var extraFields: [String: PureJSONValue]
 
     public init(
@@ -196,6 +200,7 @@ public struct PureReadBookSource: PureReadSourceIdentity, Identifiable, Codable,
         ruleToc: PureReadTocRule? = nil,
         ruleContent: PureReadContentRule? = nil,
         ruleParaComments: PureReadParaCommentRule? = nil,
+        ruleReview: PureReadLegadoReviewRule? = nil,
         extraFields: [String: PureJSONValue] = [:]
     ) {
         self.bookSourceUrl = bookSourceUrl
@@ -221,6 +226,7 @@ public struct PureReadBookSource: PureReadSourceIdentity, Identifiable, Codable,
         self.ruleToc = ruleToc
         self.ruleContent = ruleContent
         self.ruleParaComments = ruleParaComments
+        self.ruleReview = ruleReview
         self.extraFields = extraFields
     }
 
@@ -250,7 +256,7 @@ public struct PureReadBookSource: PureReadSourceIdentity, Identifiable, Codable,
         case enabled, enabledExplore, customOrder, weight
         case header, concurrentRate, jsLib, loginUrl, loginCheckJs
         case searchUrl, exploreUrl, bookUrlPattern
-        case ruleSearch, ruleExplore, ruleBookInfo, ruleToc, ruleContent, ruleParaComments
+        case ruleSearch, ruleExplore, ruleBookInfo, ruleToc, ruleContent, ruleParaComments, ruleReview
     }
 
     public init(from decoder: Decoder) throws {
@@ -279,6 +285,7 @@ public struct PureReadBookSource: PureReadSourceIdentity, Identifiable, Codable,
         ruleToc = try? c.decodeIfPresent(PureReadTocRule.self, forKey: .ruleToc)
         ruleContent = try? c.decodeIfPresent(PureReadContentRule.self, forKey: .ruleContent)
         ruleParaComments = try? c.decodeIfPresent(PureReadParaCommentRule.self, forKey: .ruleParaComments)
+        ruleReview = try? c.decodeIfPresent(PureReadLegadoReviewRule.self, forKey: .ruleReview)
 
         let known = Set(CodingKeys.allCases.map(\.rawValue))
         if case .object(let dict) = try? PureJSONValue(from: decoder) {
@@ -362,6 +369,7 @@ public struct PureReadBookSource: PureReadSourceIdentity, Identifiable, Codable,
         try c.encodeIfPresent(ruleToc, forKey: .ruleToc)
         try c.encodeIfPresent(ruleContent, forKey: .ruleContent)
         try c.encodeIfPresent(ruleParaComments, forKey: .ruleParaComments)
+        try c.encodeIfPresent(ruleReview, forKey: .ruleReview)
     }
 
     private struct RuleOnlyCanonicalPayload: Encodable {
@@ -381,6 +389,7 @@ public struct PureReadBookSource: PureReadSourceIdentity, Identifiable, Codable,
         let ruleToc: PureReadTocRule?
         let ruleContent: PureReadContentRule?
         let ruleParaComments: PureReadParaCommentRule?
+        let ruleReview: PureReadLegadoReviewRule?
         let extraFields: [String: PureJSONValue]
     }
 
@@ -411,6 +420,7 @@ public struct PureReadBookSource: PureReadSourceIdentity, Identifiable, Codable,
             ruleToc: ruleToc,
             ruleContent: ruleContent,
             ruleParaComments: ruleParaComments,
+            ruleReview: ruleReview,
             extraFields: extraFields
         )
         return Self.sha256Hex(of: payload)

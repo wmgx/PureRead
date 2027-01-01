@@ -118,6 +118,7 @@ let package = Package(
                 "PureReadFoundation",
                 "PureReadStorage",
                 "PureReadLibrary",
+                "PureReadLocalBook",
                 "PureReadAI",
                 "PureReadSync"
             ]
@@ -128,6 +129,7 @@ let package = Package(
                 "PureReadFoundation",
                 "PureReadStorage",
                 "PureReadModels",
+                "PureReadNetwork",
                 "PureReadLibrary",
                 "PureReadLocalBook",
                 "PureReadAI"

@@ -353,3 +353,384 @@ public enum PureReadCJKFolder {
         return String(scalars)
     }
 }
+
+// MARK: - Lightweight Code Block Detection & Syntax Highlighter
+
+public enum PureReadCodeTokenKind: String, Hashable, Sendable {
+    case keyword
+    case type
+    case string
+    case comment
+    case number
+    case attribute
+}
+
+public struct PureReadCodeToken: Hashable, Sendable {
+    public let kind: PureReadCodeTokenKind
+    /// UTF-16 range relative to the code body string passed to `tokenize`.
+    public let range: NSRange
+
+    public init(kind: PureReadCodeTokenKind, range: NSRange) {
+        self.kind = kind
+        self.range = range
+    }
+}
+
+public struct PureReadFencedCodeBlock: Hashable, Sendable {
+    public let fullRange: NSRange
+    public let openingFenceRange: NSRange
+    public let bodyRange: NSRange
+    public let closingFenceRange: NSRange
+    public let language: String
+
+    public init(
+        fullRange: NSRange,
+        openingFenceRange: NSRange,
+        bodyRange: NSRange,
+        closingFenceRange: NSRange,
+        language: String
+    ) {
+        self.fullRange = fullRange
+        self.openingFenceRange = openingFenceRange
+        self.bodyRange = bodyRange
+        self.closingFenceRange = closingFenceRange
+        self.language = language
+    }
+}
+
+/// 零依赖轻量代码块识别与语法高亮分词器（严格基于 UTF-16 偏移，单趟线性扫描，适用于 Swift / Python / JS / TS / Go / Rust / C / Java / SQL / Shell / JSON）。
+public enum PureReadCodeHighlighter {
+    private static let baseKeywords: Set<String> = [
+        // Swift / C-family / Java / Kotlin / Dart
+        "func", "let", "var", "struct", "class", "enum", "protocol", "extension", "import",
+        "return", "if", "else", "guard", "switch", "case", "default", "for", "while", "repeat",
+        "in", "where", "async", "await", "throws", "throw", "try", "catch", "do", "defer",
+        "init", "deinit", "self", "super", "true", "false", "nil", "null", "undefined",
+        "public", "private", "fileprivate", "internal", "open", "protected", "static", "final",
+        "override", "mutating", "weak", "unowned", "actor", "some", "any", "typealias",
+        "associatedtype", "as", "is", "break", "continue", "fallthrough", "inout", "abstract",
+        "virtual", "const", "extern", "typedef", "sizeof", "template", "typename", "namespace",
+        "using", "new", "delete", "nullptr", "void", "boolean", "implements", "extends",
+        "package", "interface", "instanceof", "synchronized",
+        // Python
+        "def", "from", "elif", "not", "and", "or", "with", "except", "finally", "raise",
+        "pass", "lambda", "yield", "True", "False", "None", "global", "nonlocal", "assert", "del",
+        // JS / TS
+        "function", "export", "this", "typeof", "readonly", "keyof",
+        // Go
+        "type", "map", "chan", "go", "select", "range",
+        // Rust
+        "fn", "mut", "pub", "trait", "impl", "mod", "use", "crate", "match", "loop", "move",
+        "ref", "unsafe",
+        // Shell
+        "then", "fi", "done", "esac", "local", "echo", "exit"
+    ]
+
+    private static let sqlKeywords: Set<String> = [
+        "select", "from", "where", "insert", "into", "values", "update", "set", "delete",
+        "create", "table", "index", "drop", "alter", "join", "left", "right", "inner", "outer",
+        "on", "group", "by", "order", "having", "limit", "offset", "as", "and", "or", "not",
+        "in", "is", "null", "distinct", "count", "sum", "avg", "min", "max", "case", "when",
+        "then", "else", "end", "union", "all", "primary", "key", "foreign", "references",
+        "asc", "desc", "like", "between", "exists", "begin", "commit", "rollback"
+    ]
+
+    private static let primitiveTypes: Set<String> = [
+        "int", "long", "short", "char", "float", "double", "bool", "byte", "unsigned", "signed",
+        "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize",
+        "f32", "f64", "str", "string", "number", "object", "never", "unknown",
+        "int8_t", "int16_t", "int32_t", "int64_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t", "size_t"
+    ]
+
+    private static let hashCommentLanguages: Set<String> = [
+        "py", "python", "sh", "bash", "zsh", "shell", "rb", "ruby", "yml", "yaml", "toml",
+        "r", "perl", "pl", "dockerfile", "makefile", "make", "ini", "conf", "cfg"
+    ]
+
+    private static let dashCommentLanguages: Set<String> = [
+        "sql", "sqlite", "postgres", "postgresql", "mysql", "lua", "haskell", "hs"
+    ]
+
+    /// 扫描文本中的围栏代码块（```` ```lang\n...\n``` ````），返回严格 UTF-16 坐标集合；未闭合围栏自动忽略。
+    public static func findFencedCodeBlocks(in text: String) -> [PureReadFencedCodeBlock] {
+        guard text.contains("```") else { return [] }
+        let ns = text as NSString
+        let totalLength = ns.length
+        guard totalLength >= 6 else { return [] }
+
+        var blocks: [PureReadFencedCodeBlock] = []
+        var openStart: Int? = nil
+        var openFenceRange = NSRange(location: 0, length: 0)
+        var openBodyStart = 0
+        var openLang = ""
+
+        var cursor = 0
+        while cursor <= totalLength {
+            let lineStart = cursor
+            var lineEnd = lineStart
+            while lineEnd < totalLength {
+                let u = ns.character(at: lineEnd)
+                if u == 0x0A || u == 0x0D { break }
+                lineEnd += 1
+            }
+            let lineRange = NSRange(location: lineStart, length: lineEnd - lineStart)
+            var nextCursor = lineEnd
+            if nextCursor < totalLength {
+                if ns.character(at: nextCursor) == 0x0D, nextCursor + 1 < totalLength, ns.character(at: nextCursor + 1) == 0x0A {
+                    nextCursor += 2
+                } else {
+                    nextCursor += 1
+                }
+            } else {
+                nextCursor = totalLength + 1
+            }
+
+            if lineRange.length >= 3 {
+                let lineText = ns.substring(with: lineRange)
+                let trimmed = lineText.trimmingCharacters(in: CharacterSet(charactersIn: " \t\u{3000}"))
+                if trimmed.hasPrefix("```") {
+                    let afterFence = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+                    if let start = openStart {
+                        if afterFence.isEmpty || afterFence.allSatisfy({ $0 == "`" }) {
+                            let bodyEnd = max(openBodyStart, lineStart)
+                            let bodyRange = NSRange(location: openBodyStart, length: bodyEnd - openBodyStart)
+                            let fullRange = NSRange(location: start, length: NSMaxRange(lineRange) - start)
+                            blocks.append(
+                                PureReadFencedCodeBlock(
+                                    fullRange: fullRange,
+                                    openingFenceRange: openFenceRange,
+                                    bodyRange: bodyRange,
+                                    closingFenceRange: lineRange,
+                                    language: openLang
+                                )
+                            )
+                            openStart = nil
+                        }
+                    } else {
+                        let langToken = afterFence.split(whereSeparator: { $0.isWhitespace || $0 == "{" }).first.map(String.init) ?? ""
+                        openStart = lineStart
+                        openFenceRange = lineRange
+                        openBodyStart = min(totalLength, nextCursor)
+                        openLang = langToken.lowercased()
+                    }
+                }
+            }
+
+            if nextCursor > totalLength { break }
+            cursor = nextCursor
+        }
+        return blocks
+    }
+
+    /// 对代码正文执行单趟 UTF-16 词法着色扫描。
+    public static func tokenize(_ code: String, language: String = "") -> [PureReadCodeToken] {
+        let units = Array(code.utf16)
+        let n = units.count
+        guard n > 0 else { return [] }
+
+        let lang = language.lowercased()
+        let isSQL = lang == "sql" || lang == "sqlite" || lang == "mysql" || lang == "postgres" || lang == "postgresql"
+        let isJSON = lang == "json" || lang == "jsonc" || lang == "json5"
+        let allowHashComment = hashCommentLanguages.contains(lang)
+        let allowDashComment = dashCommentLanguages.contains(lang)
+
+        var tokens: [PureReadCodeToken] = []
+        tokens.reserveCapacity(min(256, n / 6))
+
+        @inline(__always)
+        func isIdentStart(_ u: UInt16) -> Bool {
+            (u >= 0x41 && u <= 0x5A) || (u >= 0x61 && u <= 0x7A) || u == 0x5F // A-Z a-z _
+        }
+
+        @inline(__always)
+        func isIdentPart(_ u: UInt16) -> Bool {
+            isIdentStart(u) || (u >= 0x30 && u <= 0x39) // + 0-9
+        }
+
+        @inline(__always)
+        func isDigit(_ u: UInt16) -> Bool {
+            u >= 0x30 && u <= 0x39
+        }
+
+        @inline(__always)
+        func isHexDigit(_ u: UInt16) -> Bool {
+            isDigit(u) || (u >= 0x41 && u <= 0x46) || (u >= 0x61 && u <= 0x66)
+        }
+
+        var i = 0
+        while i < n {
+            let u = units[i]
+
+            // 1. Line comment: //
+            if u == 0x2F, i + 1 < n, units[i + 1] == 0x2F {
+                let start = i
+                i += 2
+                while i < n && units[i] != 0x0A { i += 1 }
+                tokens.append(PureReadCodeToken(kind: .comment, range: NSRange(location: start, length: i - start)))
+                continue
+            }
+
+            // 2. Block comment: /* ... */
+            if u == 0x2F, i + 1 < n, units[i + 1] == 0x2A {
+                let start = i
+                i += 2
+                while i + 1 < n && !(units[i] == 0x2A && units[i + 1] == 0x2F) { i += 1 }
+                i = (i + 1 < n) ? (i + 2) : n
+                tokens.append(PureReadCodeToken(kind: .comment, range: NSRange(location: start, length: i - start)))
+                continue
+            }
+
+            // 3. Hash comment (# ...) or preprocessor (#if / #include / #define)
+            if u == 0x23 {
+                let start = i
+                if allowHashComment || (lang.isEmpty && (i + 1 >= n || units[i + 1] == 0x20 || units[i + 1] == 0x21)) {
+                    i += 1
+                    while i < n && units[i] != 0x0A { i += 1 }
+                    tokens.append(PureReadCodeToken(kind: .comment, range: NSRange(location: start, length: i - start)))
+                    continue
+                } else if i + 1 < n && isIdentStart(units[i + 1]) {
+                    i += 2
+                    while i < n && isIdentPart(units[i]) { i += 1 }
+                    tokens.append(PureReadCodeToken(kind: .attribute, range: NSRange(location: start, length: i - start)))
+                    continue
+                }
+            }
+
+            // 4. SQL / Lua line comment: --
+            if allowDashComment, u == 0x2D, i + 1 < n, units[i + 1] == 0x2D {
+                let start = i
+                i += 2
+                while i < n && units[i] != 0x0A { i += 1 }
+                tokens.append(PureReadCodeToken(kind: .comment, range: NSRange(location: start, length: i - start)))
+                continue
+            }
+
+            // 5. String literals: "...", """...""", '...', `...`
+            if u == 0x22 {
+                let start = i
+                if i + 2 < n && units[i + 1] == 0x22 && units[i + 2] == 0x22 {
+                    i += 3
+                    while i + 2 < n && !(units[i] == 0x22 && units[i + 1] == 0x22 && units[i + 2] == 0x22) {
+                        if units[i] == 0x5C { i += 1 }
+                        i += 1
+                    }
+                    i = (i + 2 < n) ? (i + 3) : n
+                } else {
+                    i += 1
+                    while i < n && units[i] != 0x22 && units[i] != 0x0A {
+                        if units[i] == 0x5C && i + 1 < n { i += 2 } else { i += 1 }
+                    }
+                    if i < n && units[i] == 0x22 { i += 1 }
+                }
+                var kind: PureReadCodeTokenKind = .string
+                if isJSON {
+                    var look = i
+                    while look < n && (units[look] == 0x20 || units[look] == 0x09) { look += 1 }
+                    if look < n && units[look] == 0x3A {
+                        kind = .attribute
+                    }
+                }
+                tokens.append(PureReadCodeToken(kind: kind, range: NSRange(location: start, length: i - start)))
+                continue
+            }
+
+            if u == 0x27 {
+                // Single-quoted string (must close on same line so Rust lifetimes like 'a aren't swallowed)
+                let start = i
+                var j = i + 1
+                var closed = false
+                while j < n && units[j] != 0x0A {
+                    if units[j] == 0x5C && j + 1 < n {
+                        j += 2
+                        continue
+                    }
+                    if units[j] == 0x27 {
+                        j += 1
+                        closed = true
+                        break
+                    }
+                    j += 1
+                }
+                if closed {
+                    tokens.append(PureReadCodeToken(kind: .string, range: NSRange(location: start, length: j - start)))
+                    i = j
+                    continue
+                }
+            }
+
+            if u == 0x60 {
+                let start = i
+                i += 1
+                while i < n && units[i] != 0x60 {
+                    if units[i] == 0x5C && i + 1 < n { i += 2 } else { i += 1 }
+                }
+                if i < n && units[i] == 0x60 { i += 1 }
+                tokens.append(PureReadCodeToken(kind: .string, range: NSRange(location: start, length: i - start)))
+                continue
+            }
+
+            // 6. Attributes / decorators: @MainActor, @property
+            if u == 0x40, i + 1 < n, isIdentStart(units[i + 1]) {
+                let start = i
+                i += 2
+                while i < n && isIdentPart(units[i]) { i += 1 }
+                tokens.append(PureReadCodeToken(kind: .attribute, range: NSRange(location: start, length: i - start)))
+                continue
+            }
+
+            // 7. Numbers
+            if isDigit(u) && (i == 0 || !isIdentPart(units[i - 1])) {
+                let start = i
+                if u == 0x30, i + 1 < n, (units[i + 1] == 0x78 || units[i + 1] == 0x58) {
+                    i += 2
+                    while i < n && (isHexDigit(units[i]) || units[i] == 0x5F) { i += 1 }
+                } else {
+                    i += 1
+                    while i < n && (isDigit(units[i]) || units[i] == 0x5F || units[i] == 0x2E) {
+                        if units[i] == 0x2E && (i + 1 >= n || !isDigit(units[i + 1])) { break }
+                        i += 1
+                    }
+                    if i < n && (units[i] == 0x65 || units[i] == 0x45) {
+                        var expIdx = i + 1
+                        if expIdx < n && (units[expIdx] == 0x2B || units[expIdx] == 0x2D) { expIdx += 1 }
+                        if expIdx < n && isDigit(units[expIdx]) {
+                            i = expIdx + 1
+                            while i < n && isDigit(units[i]) { i += 1 }
+                        }
+                    }
+                }
+                tokens.append(PureReadCodeToken(kind: .number, range: NSRange(location: start, length: i - start)))
+                continue
+            }
+
+            // 8. Identifiers -> keyword / type
+            if isIdentStart(u) {
+                let start = i
+                i += 1
+                while i < n && isIdentPart(units[i]) { i += 1 }
+                let len = i - start
+                let word = String(decoding: units[start..<i], as: UTF16.self)
+                if isJSON {
+                    if word == "true" || word == "false" || word == "null" {
+                        tokens.append(PureReadCodeToken(kind: .keyword, range: NSRange(location: start, length: len)))
+                    }
+                } else if isSQL && sqlKeywords.contains(word.lowercased()) {
+                    tokens.append(PureReadCodeToken(kind: .keyword, range: NSRange(location: start, length: len)))
+                } else if baseKeywords.contains(word) {
+                    tokens.append(PureReadCodeToken(kind: .keyword, range: NSRange(location: start, length: len)))
+                } else if primitiveTypes.contains(word) {
+                    tokens.append(PureReadCodeToken(kind: .type, range: NSRange(location: start, length: len)))
+                } else if len >= 2, units[start] >= 0x41 && units[start] <= 0x5A,
+                          units[(start + 1)..<i].contains(where: { $0 >= 0x61 && $0 <= 0x7A }) {
+                    // PascalCase type identifier (e.g. String, UIView, NSRange)
+                    tokens.append(PureReadCodeToken(kind: .type, range: NSRange(location: start, length: len)))
+                }
+                continue
+            }
+
+            i += 1
+        }
+
+        return tokens
+    }
+}

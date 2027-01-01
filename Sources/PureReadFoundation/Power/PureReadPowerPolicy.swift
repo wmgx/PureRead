@@ -68,13 +68,100 @@ public enum PureReadPowerPolicy {
     }
 }
 
+/// 日夜间定时切换纯函数工具：支持跨午夜（如 22:00 → 07:00）与同日时段（如 01:00 → 06:00）。
+public enum PureReadThemeSchedule {
+    public static let defaultDarkStartMinutes = 22 * 60
+    public static let defaultLightStartMinutes = 7 * 60
+
+    public static func clampedMinutes(_ value: Int) -> Int {
+        ((value % 1440) + 1440) % 1440
+    }
+
+    public static func isDark(
+        at date: Date = Date(),
+        darkStartMinutes: Int,
+        lightStartMinutes: Int,
+        calendar: Calendar = .current
+    ) -> Bool {
+        let dark = clampedMinutes(darkStartMinutes)
+        let light = clampedMinutes(lightStartMinutes)
+        guard dark != light else { return false }
+        let comps = calendar.dateComponents([.hour, .minute], from: date)
+        let nowMinutes = (comps.hour ?? 0) * 60 + (comps.minute ?? 0)
+        if dark > light {
+            return nowMinutes >= dark || nowMinutes < light
+        } else {
+            return nowMinutes >= dark && nowMinutes < light
+        }
+    }
+
+    /// 计算距离下一次日/夜间边界切换的秒数（至少 1 秒），用于低功耗精确休眠唤醒。
+    public static func secondsUntilNextTransition(
+        from date: Date = Date(),
+        darkStartMinutes: Int,
+        lightStartMinutes: Int,
+        calendar: Calendar = .current
+    ) -> TimeInterval {
+        let dark = clampedMinutes(darkStartMinutes)
+        let light = clampedMinutes(lightStartMinutes)
+        guard dark != light else { return 3600 }
+        let comps = calendar.dateComponents([.hour, .minute, .second], from: date)
+        let nowSec = ((comps.hour ?? 0) * 3600) + ((comps.minute ?? 0) * 60) + (comps.second ?? 0)
+        let candidates = [dark * 60, light * 60].map { target -> Int in
+            let diff = target - nowSec
+            return diff > 0 ? diff : (diff + 86_400)
+        }
+        return TimeInterval(max(1, candidates.min() ?? 60))
+    }
+
+    public static func formatMinutes(_ minutes: Int) -> String {
+        let m = clampedMinutes(minutes)
+        return String(format: "%02d:%02d", m / 60, m % 60)
+    }
+}
+
 #if canImport(UIKit) && os(iOS)
-/// 全局防熄屏（`isIdleTimerDisabled`）租约协调器：避免阅读器与听书等模块互相覆盖或泄漏到后台/书架。
+/// 阅读器多档熄屏时长配置（`0` 为跟随系统，`-1` 为常亮，正数为指定分钟数后自动熄屏）。
+public enum PureReadScreenLockDuration: Int, CaseIterable, Identifiable, Sendable {
+    case system = 0
+    case minutes3 = 3
+    case minutes5 = 5
+    case minutes10 = 10
+    case minutes15 = 15
+    case minutes30 = 30
+    case never = -1
+
+    public var id: Int { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .system: return "跟随系统"
+        case .minutes3: return "3 分钟"
+        case .minutes5: return "5 分钟"
+        case .minutes10: return "10 分钟"
+        case .minutes15: return "15 分钟"
+        case .minutes30: return "30 分钟"
+        case .never: return "常亮"
+        }
+    }
+
+    public var holdsIdleLease: Bool { self != .system }
+
+    /// 有限防熄屏时长（秒）；`.system` 与 `.never` 均返回 `nil`。
+    public var timeoutSeconds: TimeInterval? {
+        rawValue > 0 ? TimeInterval(rawValue * 60) : nil
+    }
+}
+
+/// 全局防熄屏（`isIdleTimerDisabled`）租约协调器：避免阅读器与听书等模块互相覆盖或泄漏到后台/书架，
+/// 并支持按交互刷新有限防熄屏倒计时（到期自动释放让系统熄屏）。
 @MainActor
 public final class PureReadIdleTimerCoordinator {
     public static let shared = PureReadIdleTimerCoordinator()
 
     private var activeLeases: Set<String> = []
+    private var leaseDurations: [String: TimeInterval] = [:]
+    private var leaseTimers: [String: Task<Void, Never>] = [:]
     private var isAppActive: Bool = UIApplication.shared.applicationState == .active
     private var observers: [NSObjectProtocol] = []
 
@@ -87,6 +174,7 @@ public final class PureReadIdleTimerCoordinator {
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.isAppActive = false
+                self?.cancelAllTimers()
                 self?.apply()
             }
         })
@@ -97,23 +185,75 @@ public final class PureReadIdleTimerCoordinator {
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.isAppActive = true
+                self?.restartActiveTimers()
                 self?.apply()
             }
         })
     }
 
-    public func setLease(_ key: String, active: Bool) {
+    public func setLease(_ key: String, active: Bool, timeoutSeconds: TimeInterval? = nil) {
+        leaseTimers[key]?.cancel()
+        leaseTimers[key] = nil
         if active {
             activeLeases.insert(key)
+            if let timeout = timeoutSeconds, timeout > 0 {
+                leaseDurations[key] = timeout
+                if isAppActive {
+                    scheduleTimer(for: key, seconds: timeout)
+                }
+            } else {
+                leaseDurations.removeValue(forKey: key)
+            }
         } else {
             activeLeases.remove(key)
+            leaseDurations.removeValue(forKey: key)
+        }
+        apply()
+    }
+
+    /// 收到阅读器翻页或点击交互时刷新有限防熄屏倒计时（若此前已超时释放且仍在阅读会话内则重新续约）。
+    public func refreshLeaseTimeout(_ key: String) {
+        guard let duration = leaseDurations[key], duration > 0 else { return }
+        activeLeases.insert(key)
+        leaseTimers[key]?.cancel()
+        if isAppActive {
+            scheduleTimer(for: key, seconds: duration)
         }
         apply()
     }
 
     public func clearAll() {
+        cancelAllTimers()
+        leaseDurations.removeAll()
         activeLeases.removeAll()
         apply()
+    }
+
+    private func scheduleTimer(for key: String, seconds: TimeInterval) {
+        let nanos = UInt64(max(1, seconds) * 1_000_000_000)
+        leaseTimers[key] = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: nanos)
+            guard !Task.isCancelled, let self else { return }
+            self.leaseTimers[key] = nil
+            self.activeLeases.remove(key)
+            self.apply()
+        }
+    }
+
+    private func cancelAllTimers() {
+        for task in leaseTimers.values {
+            task.cancel()
+        }
+        leaseTimers.removeAll()
+    }
+
+    private func restartActiveTimers() {
+        for (key, duration) in leaseDurations where duration > 0 {
+            if activeLeases.contains(key) {
+                leaseTimers[key]?.cancel()
+                scheduleTimer(for: key, seconds: duration)
+            }
+        }
     }
 
     private func apply() {

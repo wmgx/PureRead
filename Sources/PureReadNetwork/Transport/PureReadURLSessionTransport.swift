@@ -9,6 +9,9 @@ import PureReadFoundation
 /// - 完整实现 `PureReadStreamingHTTPTransport`（同步单次请求 + 异步流式响应）。
 public final class PureReadURLSessionTransport: NSObject, PureReadStreamingHTTPTransport, @unchecked Sendable {
     public struct Options: Equatable, Sendable {
+        public static let defaultMobileBrowserUserAgent =
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
+
         public var timeoutSeconds: TimeInterval
         public var maxRedirects: Int
         public var allowInsecureTLS: Bool
@@ -281,11 +284,12 @@ public final class PureReadSyncHTTPBridge: PureReadSyncHTTPExecutor, Sendable {
     }
 }
 
-/// PureRead 标准网络栈装配器：一键组装 隔离 CookieJar + Per-Host 流控熔断 + 退避重试 + 诊断日志。
+/// PureRead 标准网络栈装配器：一键组装 隔离 CookieJar + Per-Host 流控熔断 + 退避重试 + 可选无头 WebView 自动过盾 + 诊断日志。
 public final class PureReadNetworkStack: Sendable {
     public let cookieJar: PureReadScopedCookieJar
     public let flowController: PureReadHostFlowController
     public let baseTransport: PureReadURLSessionTransport
+    public let webViewRenderer: (any PureReadWebViewRenderer)?
     public let pipeline: PureReadNetworkPipeline
     public let syncExecutor: PureReadSyncHTTPBridge
 
@@ -293,23 +297,46 @@ public final class PureReadNetworkStack: Sendable {
         cookieStore: (any PureReadKeyValueStore)? = nil,
         flowConfiguration: PureReadHostFlowController.Configuration = .init(),
         transportOptions: PureReadURLSessionTransport.Options = .init(),
+        webViewRenderer: (any PureReadWebViewRenderer)? = nil,
+        enableWebViewOverShield: Bool = false,
         extraMiddlewares: [any PureReadHTTPMiddleware] = []
     ) {
         let cookieJar = PureReadScopedCookieJar(backingStore: cookieStore)
         let flowController = PureReadHostFlowController(configuration: flowConfiguration)
         let baseTransport = PureReadURLSessionTransport(options: transportOptions)
+
+        let resolvedRenderer: (any PureReadWebViewRenderer)?
+        if let webViewRenderer {
+            resolvedRenderer = webViewRenderer
+        } else if enableWebViewOverShield {
+            #if canImport(WebKit)
+            resolvedRenderer = PureReadWKWebViewRenderer(
+                cookieJar: cookieJar,
+                defaultUserAgent: transportOptions.defaultUserAgent ?? PureReadURLSessionTransport.Options.defaultMobileBrowserUserAgent
+            )
+            #else
+            resolvedRenderer = nil
+            #endif
+        } else {
+            resolvedRenderer = nil
+        }
+
         var middlewares: [any PureReadHTTPMiddleware] = [
             PureReadDiagnosticsMiddleware(),
             PureReadRetryMiddleware(),
             PureReadRateLimitMiddleware(flowController: flowController),
             PureReadCookieMiddleware(cookieJar: cookieJar)
         ]
+        if let resolvedRenderer, enableWebViewOverShield {
+            middlewares.append(PureReadWAFMiddleware.webViewOverShield(renderer: resolvedRenderer, cookieJar: cookieJar))
+        }
         middlewares.append(contentsOf: extraMiddlewares)
         let pipeline = PureReadNetworkPipeline(baseTransport: baseTransport, middlewares: middlewares)
 
         self.cookieJar = cookieJar
         self.flowController = flowController
         self.baseTransport = baseTransport
+        self.webViewRenderer = resolvedRenderer
         self.pipeline = pipeline
         self.syncExecutor = PureReadSyncHTTPBridge(transport: pipeline)
     }
@@ -320,7 +347,8 @@ public final class PureReadNetworkStack: Sendable {
             streamingTransport: baseTransport,
             syncExecutor: syncExecutor,
             cookieJar: cookieJar,
-            rateLimiter: flowController
+            rateLimiter: flowController,
+            webViewRenderer: webViewRenderer
         )
     }
 }

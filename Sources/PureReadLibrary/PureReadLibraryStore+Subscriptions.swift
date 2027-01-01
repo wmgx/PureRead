@@ -519,7 +519,11 @@ extension PureReadLibraryStore {
     }
 
     /// 一次性导入本地独立书源（保留已有书源的本地敏感 Cookie 与启用偏好，并标记为独立本地源）。
-    public func importStandaloneSources(_ sources: [PureReadBookSource]) async throws {
+    /// 当 `respectLocalModifications` 为 `true` 时，自动跳过已在本地手动修改过的书源，避免覆盖用户规则。
+    public func importStandaloneSources(
+        _ sources: [PureReadBookSource],
+        respectLocalModifications: Bool = true
+    ) async throws {
         guard !sources.isEmpty else { return }
         let encoder = JSONEncoder()
         let decoder = JSONDecoder()
@@ -535,6 +539,13 @@ extension PureReadLibraryStore {
                     bindings: [.text(incoming.bookSourceUrl)]
                 ) { try? decoder.decode(PureReadBookSource.self, from: $0.data(at: 0)) } ?? nil
 
+                let existingState = try Self.loadLocalState(sourceURL: incoming.bookSourceUrl, in: conn)
+                if respectLocalModifications,
+                   existing != nil,
+                   existingState?.isRuleLocallyModified == true {
+                    continue
+                }
+
                 var finalSource = incoming
                 if let existing {
                     finalSource.header = PureReadSourceHeaderSanitizer.mergingHeaders(
@@ -543,7 +554,7 @@ extension PureReadLibraryStore {
                     )
                 }
 
-                var state = try Self.loadLocalState(sourceURL: incoming.bookSourceUrl, in: conn)
+                var state = existingState
                     ?? PureReadSourceLocalState(
                         sourceURL: incoming.bookSourceUrl,
                         isStandaloneLocal: true,
@@ -560,6 +571,7 @@ extension PureReadLibraryStore {
                 statesToSave.append(state)
             }
 
+            guard !mergedSources.isEmpty else { return }
             let sourceRows = try Self.makeSourceRows(mergedSources, encoder: encoder)
             try Self.upsertSourceRows(sourceRows, in: conn)
             let stateRows = try Self.makeLocalStateRows(statesToSave, encoder: encoder)

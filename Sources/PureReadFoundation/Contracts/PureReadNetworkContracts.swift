@@ -13,7 +13,7 @@ public enum PureReadHTTPMethod: String, Codable, CaseIterable, Sendable {
     case mkcol = "MKCOL"
 }
 
-/// PureRead 统一网络请求描述（携带书源作用域与限流/重定向控制，为 Phase 2.2 隔离 CookieJar 和 Per-Host 流控奠基）。
+/// PureRead 统一网络请求描述（携带书源作用域与限流/重定向/WebView 渲染控制）。
 public struct PureReadHTTPRequest: Sendable {
     public var urlRequest: URLRequest
     public var scopeID: String?
@@ -23,6 +23,10 @@ public struct PureReadHTTPRequest: Sendable {
     public var bypassRateLimit: Bool
     public var variables: [String: String]
     public var timeoutOverride: TimeInterval?
+    public var useWebView: Bool
+    public var webViewDelaySeconds: TimeInterval?
+    public var webJs: String?
+    public var sourceRegex: String?
 
     public init(
         urlRequest: URLRequest,
@@ -32,7 +36,11 @@ public struct PureReadHTTPRequest: Sendable {
         maxRetries: Int = 0,
         bypassRateLimit: Bool = false,
         variables: [String: String] = [:],
-        timeoutOverride: TimeInterval? = nil
+        timeoutOverride: TimeInterval? = nil,
+        useWebView: Bool = false,
+        webViewDelaySeconds: TimeInterval? = nil,
+        webJs: String? = nil,
+        sourceRegex: String? = nil
     ) {
         self.urlRequest = urlRequest
         self.scopeID = scopeID
@@ -42,6 +50,10 @@ public struct PureReadHTTPRequest: Sendable {
         self.bypassRateLimit = bypassRateLimit
         self.variables = variables
         self.timeoutOverride = timeoutOverride
+        self.useWebView = useWebView
+        self.webViewDelaySeconds = webViewDelaySeconds
+        self.webJs = webJs
+        self.sourceRegex = sourceRegex
     }
 }
 
@@ -99,8 +111,25 @@ public enum PureReadTextDecoder {
         if let decoded = String(data: stripped, encoding: resolvedEncoding) {
             return decoded
         }
-        if resolvedEncoding != .utf8, let fallbackUTF8 = String(data: stripped, encoding: .utf8) {
-            return fallbackUTF8
+        // 当响应明确声明或探测为非 UTF-8（如 GBK/GB2312/Big5）且存在个别坏字节时，先用目标编码做容错解码，避免整页退化为 UTF-8 乱码
+        if resolvedEncoding != .utf8 {
+            var converted: NSString?
+            let used = NSString.stringEncoding(
+                for: stripped,
+                encodingOptions: [
+                    .suggestedEncodingsKey: [resolvedEncoding.rawValue],
+                    .useOnlySuggestedEncodingsKey: true,
+                    .allowLossyKey: true
+                ],
+                convertedString: &converted,
+                usedLossyConversion: nil
+            )
+            if used != 0, let text = converted as String?, !text.isEmpty {
+                return text
+            }
+            if let fallbackUTF8 = String(data: stripped, encoding: .utf8) {
+                return fallbackUTF8
+            }
         }
         return String(decoding: data, as: UTF8.self)
     }
@@ -255,7 +284,12 @@ public protocol PureReadHTTPMiddleware: Sendable {
 public protocol PureReadCookieJar: Sendable {
     func cookieHeader(for url: URL, scopeID: String?) async -> String?
     func storeResponseHeaders(_ headers: [String: String], for url: URL, scopeID: String?) async
+    func setManualCookieHeader(_ cookieString: String, for url: URL, scopeID: String?) async
     func clear(scopeID: String?) async
+}
+
+public extension PureReadCookieJar {
+    func setManualCookieHeader(_ cookieString: String, for url: URL, scopeID: String?) async {}
 }
 
 /// Per-Host 并发/速率流控与熔断契约。
@@ -264,7 +298,75 @@ public protocol PureReadHostRateLimiter: Sendable {
     func recordOutcome(for host: String, statusCode: Int?, latencySeconds: TimeInterval, failed: Bool) async
 }
 
-/// 网络服务注册表：支持 Phase 2.2 零侵入热替换默认传输层。
+/// 无头 / 交互式 WebView 渲染与过盾请求描述（承载 Legado `webView: true`、`webJs`、`sourceRegex`、`java.webView` 与 `java.startBrowserAwait`）。
+public struct PureReadWebViewRenderRequest: Sendable {
+    public var url: URL
+    public var html: String?
+    public var headers: [String: String]
+    public var js: String?
+    public var sourceRegex: String?
+    public var delaySeconds: TimeInterval
+    public var timeoutSeconds: TimeInterval
+    public var scopeID: String?
+    public var waitForChallengeClearance: Bool
+    /// 非空时表示需要向用户展示可见交互式 WebView（例如 `java.startBrowserAwait(url, title)` 人机验证或手动登录）。
+    public var interactiveTitle: String?
+
+    public init(
+        url: URL,
+        html: String? = nil,
+        headers: [String: String] = [:],
+        js: String? = nil,
+        sourceRegex: String? = nil,
+        delaySeconds: TimeInterval = 0,
+        timeoutSeconds: TimeInterval = 18,
+        scopeID: String? = nil,
+        waitForChallengeClearance: Bool = true,
+        interactiveTitle: String? = nil
+    ) {
+        self.url = url
+        self.html = html
+        self.headers = headers
+        self.js = js
+        self.sourceRegex = sourceRegex
+        self.delaySeconds = max(0, delaySeconds)
+        let upperTimeout: TimeInterval = (interactiveTitle == nil) ? 45 : 180
+        self.timeoutSeconds = max(3, min(timeoutSeconds, upperTimeout))
+        self.scopeID = scopeID
+        self.waitForChallengeClearance = waitForChallengeClearance
+        self.interactiveTitle = interactiveTitle
+    }
+}
+
+/// 无头 WebView 渲染结果。
+public struct PureReadWebViewRenderResult: Equatable, Sendable {
+    public var html: String
+    public var finalURL: URL
+    public var jsResult: String?
+    public var matchedResourceURL: String?
+    public var cookieHeader: String?
+
+    public init(
+        html: String,
+        finalURL: URL,
+        jsResult: String? = nil,
+        matchedResourceURL: String? = nil,
+        cookieHeader: String? = nil
+    ) {
+        self.html = html
+        self.finalURL = finalURL
+        self.jsResult = jsResult
+        self.matchedResourceURL = matchedResourceURL
+        self.cookieHeader = cookieHeader
+    }
+}
+
+/// 可插拔无头 WebView 渲染器契约：解耦规则/网络层与平台 `WKWebView` 实现，支持单测 Mock 注入。
+public protocol PureReadWebViewRenderer: Sendable {
+    func render(_ request: PureReadWebViewRenderRequest) async throws -> PureReadWebViewRenderResult
+}
+
+/// 网络服务注册表：支持 Phase 2.2 零侵入热替换默认传输层与无头 WebView 渲染器。
 public final class PureReadNetworkRegistry: @unchecked Sendable {
     public static let shared = PureReadNetworkRegistry()
 
@@ -274,6 +376,8 @@ public final class PureReadNetworkRegistry: @unchecked Sendable {
         var syncExecutor: (any PureReadSyncHTTPExecutor)?
         var cookieJar: (any PureReadCookieJar)?
         var rateLimiter: (any PureReadHostRateLimiter)?
+        var webViewRenderer: (any PureReadWebViewRenderer)?
+        var interactiveWebViewHandler: (@Sendable (PureReadWebViewRenderRequest) async throws -> PureReadWebViewRenderResult)?
     }
 
     private let state = LockedBox(State())
@@ -285,7 +389,9 @@ public final class PureReadNetworkRegistry: @unchecked Sendable {
         streamingTransport: (any PureReadStreamingHTTPTransport)? = nil,
         syncExecutor: (any PureReadSyncHTTPExecutor)? = nil,
         cookieJar: (any PureReadCookieJar)? = nil,
-        rateLimiter: (any PureReadHostRateLimiter)? = nil
+        rateLimiter: (any PureReadHostRateLimiter)? = nil,
+        webViewRenderer: (any PureReadWebViewRenderer)? = nil,
+        interactiveWebViewHandler: (@Sendable (PureReadWebViewRenderRequest) async throws -> PureReadWebViewRenderResult)? = nil
     ) {
         state.withLock { box in
             if let transport { box.transport = transport }
@@ -293,6 +399,8 @@ public final class PureReadNetworkRegistry: @unchecked Sendable {
             if let syncExecutor { box.syncExecutor = syncExecutor }
             if let cookieJar { box.cookieJar = cookieJar }
             if let rateLimiter { box.rateLimiter = rateLimiter }
+            if let webViewRenderer { box.webViewRenderer = webViewRenderer }
+            if let interactiveWebViewHandler { box.interactiveWebViewHandler = interactiveWebViewHandler }
         }
     }
 
@@ -301,4 +409,8 @@ public final class PureReadNetworkRegistry: @unchecked Sendable {
     public var syncExecutor: (any PureReadSyncHTTPExecutor)? { state.withLock(\.syncExecutor) }
     public var cookieJar: (any PureReadCookieJar)? { state.withLock(\.cookieJar) }
     public var rateLimiter: (any PureReadHostRateLimiter)? { state.withLock(\.rateLimiter) }
+    public var webViewRenderer: (any PureReadWebViewRenderer)? { state.withLock(\.webViewRenderer) }
+    public var interactiveWebViewHandler: (@Sendable (PureReadWebViewRenderRequest) async throws -> PureReadWebViewRenderResult)? {
+        state.withLock(\.interactiveWebViewHandler)
+    }
 }
