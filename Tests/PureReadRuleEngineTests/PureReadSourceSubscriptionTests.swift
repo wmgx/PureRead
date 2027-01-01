@@ -459,4 +459,72 @@ final class PureReadSourceSubscriptionTests: XCTestCase {
         let unassessed = PureReadSourceSubscriptionService.evaluateHealthSummary(report: nil, telemetry: nil, now: now)
         XCTAssertEqual(unassessed.grade, .unassessed)
     }
+
+    func testHealthSummaryNeverMarksZeroPercentOrLowSuccessRateAsHealthy() {
+        let now = Date()
+
+        // 1. 单次失败（0/1，即使响应极快 120ms）也绝不可标为 .healthy
+        var singleFail = PureReadSourceTelemetry(sourceID: "https://fail1.example")
+        singleFail.record(succeeded: false, latencySeconds: 0.12, resultCount: 0, now: now.addingTimeInterval(-30))
+        let singleFailSummary = PureReadSourceSubscriptionService.evaluateHealthSummary(
+            report: nil,
+            telemetry: singleFail,
+            now: now
+        )
+        XCTAssertNotEqual(singleFailSummary.grade, .healthy)
+        XCTAssertEqual(singleFailSummary.grade, .flaky)
+        XCTAssertEqual(singleFailSummary.successRate, 0.0)
+
+        // 2. 连续 2 次失败且从未成功（0/2）应直接判定为 .unhealthy
+        var twoFails = PureReadSourceTelemetry(sourceID: "https://fail2.example")
+        twoFails.record(succeeded: false, latencySeconds: 0.15, resultCount: 0, now: now.addingTimeInterval(-120))
+        twoFails.record(succeeded: false, latencySeconds: 0.15, resultCount: 0, now: now.addingTimeInterval(-60))
+        let twoFailsSummary = PureReadSourceSubscriptionService.evaluateHealthSummary(
+            report: nil,
+            telemetry: twoFails,
+            now: now
+        )
+        XCTAssertEqual(twoFailsSummary.grade, .unhealthy)
+        XCTAssertEqual(twoFailsSummary.successRate, 0.0)
+
+        // 3. 超过 7 天前的多次 0% 失败记录同样不可回退为 .healthy
+        var oldZeroSuccess = PureReadSourceTelemetry(sourceID: "https://oldzero.example")
+        for i in 0..<3 {
+            oldZeroSuccess.record(
+                succeeded: false,
+                latencySeconds: 0.2,
+                resultCount: 0,
+                now: now.addingTimeInterval(-Double(10 + i) * 86_400)
+            )
+        }
+        let oldZeroSummary = PureReadSourceSubscriptionService.evaluateHealthSummary(
+            report: nil,
+            telemetry: oldZeroSuccess,
+            now: now
+        )
+        XCTAssertEqual(oldZeroSummary.grade, .unhealthy)
+
+        // 4. 少量样本但成功率 < 50%（1/3 = 33%，仅 1 次连续失败）应标为 .flaky 而非 .healthy
+        var lowRate = PureReadSourceTelemetry(sourceID: "https://lowrate.example")
+        lowRate.record(succeeded: false, latencySeconds: 0.2, resultCount: 0, now: now.addingTimeInterval(-180))
+        lowRate.record(succeeded: true, latencySeconds: 0.2, resultCount: 3, now: now.addingTimeInterval(-120))
+        lowRate.record(succeeded: false, latencySeconds: 0.2, resultCount: 0, now: now.addingTimeInterval(-60))
+        let lowRateSummary = PureReadSourceSubscriptionService.evaluateHealthSummary(
+            report: nil,
+            telemetry: lowRate,
+            now: now
+        )
+        XCTAssertEqual(lowRateSummary.grade, .flaky)
+
+        // 5. 真正有成功记录且成功率良好（2/2，快响应）才评为 .healthy
+        var goodTelemetry = PureReadSourceTelemetry(sourceID: "https://good.example")
+        goodTelemetry.record(succeeded: true, latencySeconds: 0.2, resultCount: 5, now: now.addingTimeInterval(-120))
+        goodTelemetry.record(succeeded: true, latencySeconds: 0.25, resultCount: 4, now: now.addingTimeInterval(-60))
+        let goodSummary = PureReadSourceSubscriptionService.evaluateHealthSummary(
+            report: nil,
+            telemetry: goodTelemetry,
+            now: now
+        )
+        XCTAssertEqual(goodSummary.grade, .healthy)
+    }
 }

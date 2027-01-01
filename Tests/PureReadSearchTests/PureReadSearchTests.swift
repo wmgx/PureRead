@@ -157,4 +157,129 @@ final class PureReadSearchTests: XCTestCase {
         XCTAssertEqual(top.latestChapter, "第950章 终局")
         XCTAssertTrue(top.intro?.contains("非常详细") == true)
     }
+
+    func testSearchAggregatorFiltersHomepageNoiseAndOrdersRelevanceTiers() {
+        var aggregator = PureReadSearchAggregator<TestSearchHit>(qualityScores: [
+            "maojiuxs": 95,
+            "spam-2": 90,
+            "src-a": 60,
+            "src-b": 70,
+            "src-c": 50
+        ])
+
+        // 模拟失效/热门回退书源抢先返回大量完全无关的推荐书（即便多源重复或权重更高也不得进入有效结果）
+        aggregator.ingest([
+            TestSearchHit(title: "对不起，我不爱你了", author: "轶千", sourceID: "maojiuxs", intro: "迟来的深情，比草轻贱。"),
+            TestSearchHit(title: "对不起，我不爱你了", author: "轶千", sourceID: "spam-2", intro: "迟来的深情，比草轻贱。"),
+            TestSearchHit(title: "故作情深", author: "山七", sourceID: "maojiuxs", intro: "相恋三年男友的白月光回来了"),
+            TestSearchHit(title: "桃色逢春", author: "月芫靥", sourceID: "maojiuxs", intro: "爱上一个真太监怎么办？"),
+            TestSearchHit(title: "过继风波", author: "长安", sourceID: "maojiuxs", intro: "老公疼侄子超过女儿"),
+            TestSearchHit(title: "朋友之上", author: "棉宝", sourceID: "maojiuxs", intro: "很久以前我很喜欢你"),
+            TestSearchHit(title: "善用网暴", author: "路人", sourceID: "maojiuxs", intro: "都市短篇"),
+            // 仅撞单字「大」，不应被视为关联结果
+            TestSearchHit(title: "大奉打更人", author: "卖报小郎君", sourceID: "src-a", intro: "这个世界，有儒；有道；有佛")
+        ])
+
+        // 再混入不同关联度层级的真实候选书（故意打乱到达顺序，且弱关联热门书故意给更多书源）
+        aggregator.ingest([
+            TestSearchHit(title: "大唐双龙传", author: "黄易", sourceID: "src-a", intro: "隋末双龙"),
+            TestSearchHit(title: "大唐双龙传", author: "黄易", sourceID: "src-b", intro: "隋末双龙"),
+            TestSearchHit(title: "大唐双龙传", author: "黄易", sourceID: "src-c", intro: "隋末双龙"),
+            TestSearchHit(title: "盛世烟火", author: "青衣", sourceID: "src-a", intro: "主角意外穿越，成了大唐贞观逆孙，从此逆转乾坤。"),
+            TestSearchHit(title: "大唐之贞观逆孙", author: "清风", sourceID: "src-a", intro: "历史架空"),
+            TestSearchHit(title: "穿越之大唐贞观逆孙", author: "明月", sourceID: "src-a", intro: "历史架空"),
+            TestSearchHit(title: "大唐贞观逆孙（精校版）", author: "墨客", sourceID: "src-a", intro: "精校全本"),
+            // 标点差异与繁体异形应归一化合并为同一精确命中条目
+            TestSearchHit(title: "大唐：贞观逆孙", author: "墨客", sourceID: "src-a", intro: "短简介"),
+            TestSearchHit(title: "大唐貞觀逆孫", author: "墨客", sourceID: "src-b", intro: "繁体书源版本")
+        ])
+
+        let partition = aggregator.rankedPartition(for: "大唐贞观逆孙")
+        let relevantTitles = partition.relevant.map(\.title)
+        let unrelatedTitles = Set(partition.unrelated.map(\.title))
+
+        // 所有无关推荐书和单字误撞书均被分离到 unrelated
+        XCTAssertEqual(unrelatedTitles, [
+            "对不起，我不爱你了",
+            "故作情深",
+            "桃色逢春",
+            "过继风波",
+            "朋友之上",
+            "善用网暴",
+            "大奉打更人"
+        ])
+
+        // 有效结果严格按 精确 > 前缀 > 包含 > 强模糊(盖过多源弱关联) > 部分词组 > 简介命中 排序
+        XCTAssertEqual(relevantTitles, [
+            "大唐貞觀逆孫", // src-b 权重高于 src-a，与「大唐：贞观逆孙」合并为 2 源
+            "大唐贞观逆孙（精校版）",
+            "穿越之大唐贞观逆孙",
+            "大唐之贞观逆孙",
+            "大唐双龙传",
+            "盛世烟火"
+        ])
+        XCTAssertEqual(partition.relevant.first?.originCount, 2)
+
+        // 默认 rankedResults 不包含无关噪声；显式开启 includeUnrelated 时无关噪声排在有效结果之后
+        XCTAssertEqual(aggregator.rankedResults(for: "大唐贞观逆孙").map(\.title), relevantTitles)
+        let allWithNoise = aggregator.rankedResults(for: "大唐贞观逆孙", includeUnrelated: true)
+        XCTAssertEqual(Array(allWithNoise.prefix(relevantTitles.count)).map(\.title), relevantTitles)
+        XCTAssertEqual(allWithNoise.count, relevantTitles.count + unrelatedTitles.count)
+    }
+
+    func testSearchRelevanceHandlesPreciseMatchMultiTokenTypoShortAndLatinQueries() {
+        // 1. 精准搜索支持繁简与去标点，拒绝模糊部分匹配与简介命中
+        let exactPunct = TestSearchHit(title: "大唐：贞观逆孙", author: "墨客", sourceID: "s1")
+        let exactTrad = TestSearchHit(title: "大唐貞觀逆孫", author: "墨客", sourceID: "s1")
+        let strongPartial = TestSearchHit(title: "大唐之贞观逆孙", author: "墨客", sourceID: "s1")
+        let introOnly = TestSearchHit(title: "盛世烟火", author: "青衣", sourceID: "s1", intro: "大唐贞观逆孙传奇")
+        let noise = TestSearchHit(title: "对不起，我不爱你了", author: "轶千", sourceID: "s1")
+
+        XCTAssertTrue(PureReadSearchAggregator.evaluateRelevance(hit: exactPunct, keyword: "大唐贞观逆孙").isPreciseMatch)
+        XCTAssertTrue(PureReadSearchAggregator.evaluateRelevance(hit: exactTrad, keyword: "大唐贞观逆孙").isPreciseMatch)
+        XCTAssertFalse(PureReadSearchAggregator.evaluateRelevance(hit: strongPartial, keyword: "大唐贞观逆孙").isPreciseMatch)
+        XCTAssertTrue(PureReadSearchAggregator.evaluateRelevance(hit: strongPartial, keyword: "大唐贞观逆孙").isRelevant)
+        XCTAssertFalse(PureReadSearchAggregator.evaluateRelevance(hit: introOnly, keyword: "大唐贞观逆孙").isPreciseMatch)
+        XCTAssertTrue(PureReadSearchAggregator.evaluateRelevance(hit: introOnly, keyword: "大唐贞观逆孙").isRelevant)
+        XCTAssertFalse(PureReadSearchAggregator.evaluateRelevance(hit: noise, keyword: "大唐贞观逆孙").isRelevant)
+
+        // 2. 书名 + 作者多词组合精确优先
+        var comboAgg = PureReadSearchAggregator<TestSearchHit>()
+        comboAgg.ingest([
+            TestSearchHit(title: "庆余年外传", author: "路人甲", sourceID: "s1"),
+            TestSearchHit(title: "庆余年", author: "猫腻", sourceID: "s2"),
+            TestSearchHit(title: "无关作品", author: "陌生人", sourceID: "s3")
+        ])
+        let comboRanked = comboAgg.rankedResults(for: "庆余年 猫腻")
+        XCTAssertEqual(comboRanked.first?.title, "庆余年")
+        XCTAssertEqual(comboRanked.first?.author, "猫腻")
+        XCTAssertFalse(comboRanked.contains(where: { $0.title == "无关作品" }))
+
+        // 3. 单字错别字容错（如「诡密之主」命中「诡秘之主」）
+        let typoRel = PureReadSearchAggregator.evaluateRelevance(
+            hit: TestSearchHit(title: "诡秘之主", author: "爱潜水的乌贼", sourceID: "s1"),
+            keyword: "诡密之主"
+        )
+        XCTAssertEqual(typoRel.tier, .titleStrongPartial)
+
+        // 4. 短词（1~2 字）不把单字误撞或单字简介拉入列表
+        XCTAssertFalse(
+            PureReadSearchAggregator.evaluateRelevance(
+                hit: TestSearchHit(title: "大奉打更人", author: "卖报小郎君", sourceID: "s1"),
+                keyword: "大唐"
+            ).isRelevant
+        )
+        XCTAssertFalse(
+            PureReadSearchAggregator.evaluateRelevance(
+                hit: TestSearchHit(title: "都市情缘", author: "甲", sourceID: "s1", intro: "武汉的夏天"),
+                keyword: "汉"
+            ).isRelevant
+        )
+
+        // 5. 英文多词查询忽略过短虚词（如 "of"），防止无关英文书误命中
+        let stopWordNoise = TestSearchHit(title: "Book of Secrets", author: "Alice", sourceID: "s1")
+        let realEnglish = TestSearchHit(title: "A Game of Thrones", author: "George R. R. Martin", sourceID: "s2")
+        XCTAssertFalse(PureReadSearchAggregator.evaluateRelevance(hit: stopWordNoise, keyword: "Game of Thrones").isRelevant)
+        XCTAssertEqual(PureReadSearchAggregator.evaluateRelevance(hit: realEnglish, keyword: "Game of Thrones").tier, .titleContains)
+    }
 }

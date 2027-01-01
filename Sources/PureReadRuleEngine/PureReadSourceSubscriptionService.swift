@@ -533,6 +533,7 @@ public final class PureReadSourceSubscriptionService: Sendable {
         slowThresholdMs: Int = 3_500
     ) -> PureReadSourceHealthSummary {
         let totalSamples = telemetry?.totalRequests ?? 0
+        let successCount = telemetry?.successCount ?? 0
         let successRate: Double? = totalSamples > 0 ? telemetry?.successRate : nil
         let consecutiveFailures = telemetry?.consecutiveFailures ?? 0
         let telemetryLatencyMs: Int? = {
@@ -577,9 +578,36 @@ public final class PureReadSourceSubscriptionService: Sendable {
             )
         }
 
-        // 3. 近期波动（连续失败 2~4 次或真实成功率偏低）
+        // 2b. 无主动体检报告但已有遥测样本且成功次数为 0（0% 成功率绝不可标为「健康」）
+        if report == nil && totalSamples > 0 && successCount == 0 {
+            if totalSamples >= 2 {
+                return PureReadSourceHealthSummary(
+                    grade: .unhealthy,
+                    shortLabel: consecutiveFailures >= 2 ? "连败 \(consecutiveFailures) 次" : "0% 成功",
+                    latencyMs: displayLatencyMs,
+                    successRate: 0.0,
+                    totalSamples: totalSamples,
+                    consecutiveFailures: consecutiveFailures,
+                    lastCheckedAt: nil,
+                    detailText: "近期搜索 0/\(totalSamples) 成功（无有效命中）"
+                )
+            } else {
+                return PureReadSourceHealthSummary(
+                    grade: .flaky,
+                    shortLabel: "近期失败",
+                    latencyMs: displayLatencyMs,
+                    successRate: 0.0,
+                    totalSamples: totalSamples,
+                    consecutiveFailures: consecutiveFailures,
+                    lastCheckedAt: nil,
+                    detailText: "近期搜索失败（0/1），暂未有成功记录"
+                )
+            }
+        }
+
+        // 3. 近期波动（连续失败 2~4 次，或无体检报告时真实成功率低于 50%）
         if (consecutiveFailures >= 2 && hasRecentFailure && failureIsNewerThanCheck)
-            || (totalSamples >= 4 && (successRate ?? 1.0) < 0.5 && report == nil) {
+            || (report == nil && totalSamples > 0 && (successRate ?? 1.0) < 0.5) {
             return PureReadSourceHealthSummary(
                 grade: .flaky,
                 shortLabel: consecutiveFailures >= 2 ? "波动(\(consecutiveFailures)败)" : "近期波动",
@@ -609,7 +637,7 @@ public final class PureReadSourceSubscriptionService: Sendable {
             )
         }
 
-        // 5. 健康（主动体检通过，或有良好真实搜索样本）
+        // 5. 健康（主动体检通过，或有良好真实搜索成功样本）
         if let report, report.status == .healthy {
             return PureReadSourceHealthSummary(
                 grade: .healthy,
@@ -622,7 +650,7 @@ public final class PureReadSourceSubscriptionService: Sendable {
                 detailText: report.detail
             )
         }
-        if totalSamples > 0 {
+        if totalSamples > 0 && successCount > 0 {
             let ms = telemetryLatencyMs
             let label: String = {
                 if let ms {

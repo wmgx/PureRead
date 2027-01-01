@@ -100,23 +100,46 @@ public struct PureReadRuleBranch: Sendable, Equatable {
     }
 }
 
+/// 编译计划中的有序执行阶段：严格保留 `<js>...</js>`、`@js:` 与规则段之间的先后顺序。
+public enum PureReadRuleStage: Sendable, Equatable {
+    case rule(combinator: PureReadRuleCombinator, branches: [PureReadRuleBranch])
+    case javascript(script: String)
+}
+
 /// 编译完成的可缓存规则执行计划。
 public struct PureReadCompiledRulePlan: Sendable, Equatable {
     public var rawRule: String
     public var combinator: PureReadRuleCombinator
     public var branches: [PureReadRuleBranch]
     public var postScripts: [String]
+    public var stages: [PureReadRuleStage]
+    public var reverseOutput: Bool
 
     public init(
         rawRule: String,
         combinator: PureReadRuleCombinator = .and,
         branches: [PureReadRuleBranch],
-        postScripts: [String] = []
+        postScripts: [String] = [],
+        stages: [PureReadRuleStage]? = nil,
+        reverseOutput: Bool = false
     ) {
         self.rawRule = rawRule
         self.combinator = combinator
         self.branches = branches
         self.postScripts = postScripts
+        self.reverseOutput = reverseOutput
+        if let stages {
+            self.stages = stages
+        } else {
+            var built: [PureReadRuleStage] = []
+            if !branches.isEmpty {
+                built.append(.rule(combinator: combinator, branches: branches))
+            }
+            for script in postScripts {
+                built.append(.javascript(script: script))
+            }
+            self.stages = built
+        }
     }
 }
 
@@ -183,85 +206,284 @@ public final class PureReadRulePlanCache: @unchecked Sendable {
 public enum PureReadRuleCompiler {
     private static let knownAttributes: Set<String> = [
         "text", "textnodes", "owntext", "html", "all",
-        "href", "src", "data-src", "data-original", "title", "content", "value", "alt"
+        "href", "src", "data-src", "data-original", "data-href", "data-url",
+        "data-id", "data-bookid", "data-lazy", "data-echo", "data-original-src",
+        "data-srcset", "data-bg", "data-img",
+        "title", "content", "value", "alt", "attr", "onclick", "action", "rel",
+        "name", "id", "class", "style", "datetime", "itemprop", "aria-label",
+        "placeholder", "target", "type", "srcset"
     ]
+
+    private static let cssPseudoPrefixes: [String] = [
+        ":contains(", ":containsown(", ":matches(", ":matchesown(",
+        ":not(", ":has(", ":is(", ":where(",
+        ":first-child", ":last-child", ":first-of-type", ":last-of-type",
+        ":only-child", ":only-of-type", ":nth-child(", ":nth-last-child(",
+        ":nth-of-type(", ":nth-last-of-type(", ":eq(", ":gt(", ":lt(",
+        ":empty", ":root", ":scope"
+    ]
+
+    public static func isKnownAttribute(_ raw: String) -> Bool {
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return false }
+        return knownAttributes.contains(lower) || lower.hasPrefix("data-")
+    }
 
     public static func compile(_ raw: String) -> PureReadCompiledRulePlan {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
-            return PureReadCompiledRulePlan(rawRule: raw, branches: [])
+            return PureReadCompiledRulePlan(rawRule: raw, branches: [], stages: [])
         }
 
-        var body = trimmed
-        var postScripts: [String] = []
-
-        if body.lowercased().hasPrefix("@js:") {
-            let script = String(body.dropFirst(4)).trimmingCharacters(in: .whitespacesAndNewlines)
-            return PureReadCompiledRulePlan(
-                rawRule: raw,
-                branches: [PureReadRuleBranch(steps: [.javascript(script: script)])]
-            )
-        }
-
-        if let jsRange = body.range(of: "@js:", options: .caseInsensitive) {
-            let script = String(body[jsRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            body = String(body[..<jsRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !script.isEmpty { postScripts.append(script) }
-        }
-
-        while let startRange = body.range(of: "<js>", options: .caseInsensitive),
-              let endRange = body.range(of: "</js>", options: .caseInsensitive, range: startRange.upperBound..<body.endIndex) {
-            let script = String(body[startRange.upperBound..<endRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !script.isEmpty { postScripts.append(script) }
-            body.replaceSubrange(startRange.lowerBound..<endRange.upperBound, with: "")
-            body = body.trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-
-        if body.isEmpty, !postScripts.isEmpty {
-            return PureReadCompiledRulePlan(
-                rawRule: raw,
-                branches: [PureReadRuleBranch(steps: postScripts.map { .javascript(script: $0) })]
-            )
-        }
-
-        // 先按顶层 `##` 剥离全局尾随正则替换，避免正则中的 `|` / `&&` 干扰组合符切分
-        var globalReplace: PureReadRuleStep?
-        if let hashRange = body.range(of: "##") {
-            let suffix = String(body[hashRange.upperBound...])
-            let beforeHash = String(body[..<hashRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-            let parts = suffix.components(separatedBy: "##")
-            if let pattern = parts.first, !pattern.isEmpty {
-                let replacement = parts.count > 1 ? parts[1] : ""
-                let firstOnly = parts.count > 2 && !parts[2].isEmpty
-                globalReplace = .regexReplace(pattern: pattern, replacement: replacement, firstOnly: firstOnly)
-                body = beforeHash
+        // 处理前导 `-` / `+` 紧接 `<js>` 或 `@js:` 的反转列表标记（如 `-<js>...</js>`）
+        var working = trimmed
+        var planReverseOutput = false
+        if working.hasPrefix("-"), !working.hasPrefix("--") {
+            let afterPrefix = String(working.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+            let afterLower = afterPrefix.lowercased()
+            if afterLower.hasPrefix("<js>") || afterLower.hasPrefix("@js:") {
+                planReverseOutput = true
+                working = afterPrefix
+            }
+        } else if working.hasPrefix("+") {
+            let afterPrefix = String(working.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+            let afterLower = afterPrefix.lowercased()
+            if afterLower.hasPrefix("<js>") || afterLower.hasPrefix("@js:") {
+                working = afterPrefix
             }
         }
 
-        if body.isEmpty, let globalReplace {
+        // 按原始出现顺序切分为有序的规则段与 JS 脚本段（修复 `<js>...</js>li a` 被倒序执行的问题）
+        let rawSegments = splitOrderedRuleAndScriptSegments(working)
+        var stages: [PureReadRuleStage] = []
+        var firstRuleCombinator: PureReadRuleCombinator = .and
+        var firstRuleBranches: [PureReadRuleBranch] = []
+        var trailingScripts: [String] = []
+        var seenRuleStage = false
+
+        for segment in rawSegments {
+            switch segment {
+            case .javascript(let script):
+                let cleaned = script.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !cleaned.isEmpty else { continue }
+                stages.append(.javascript(script: cleaned))
+                if seenRuleStage {
+                    trailingScripts.append(cleaned)
+                }
+            case .rule(let text):
+                let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !cleaned.isEmpty else { continue }
+                let (combinator, branches) = compileRuleText(cleaned)
+                guard !branches.isEmpty else { continue }
+                stages.append(.rule(combinator: combinator, branches: branches))
+                if !seenRuleStage {
+                    seenRuleStage = true
+                    firstRuleCombinator = combinator
+                    firstRuleBranches = branches
+                }
+            }
+        }
+
+        if !seenRuleStage, !stages.isEmpty {
+            let jsSteps: [PureReadRuleStep] = stages.compactMap { stage in
+                if case .javascript(let script) = stage { return .javascript(script: script) }
+                return nil
+            }
             return PureReadCompiledRulePlan(
                 rawRule: raw,
                 combinator: .and,
-                branches: [PureReadRuleBranch(steps: [globalReplace])],
-                postScripts: postScripts
+                branches: jsSteps.isEmpty ? [] : [PureReadRuleBranch(steps: jsSteps, reverseOutput: planReverseOutput)],
+                postScripts: [],
+                stages: stages,
+                reverseOutput: planReverseOutput
             )
         }
 
-        let (combinator, rawBranches) = splitCombinator(body)
-        var branches = rawBranches.compactMap { compileBranch($0) }
-        if let globalReplace {
-            branches = branches.map { b in
-                var copy = b
-                copy.steps.append(globalReplace)
-                return copy
-            }
-        }
         return PureReadCompiledRulePlan(
             rawRule: raw,
-            combinator: combinator,
-            branches: branches,
-            postScripts: postScripts
+            combinator: firstRuleCombinator,
+            branches: firstRuleBranches,
+            postScripts: trailingScripts,
+            stages: stages,
+            reverseOutput: planReverseOutput
         )
+    }
+
+    private enum RawRuleSegment {
+        case rule(String)
+        case javascript(String)
+    }
+
+    private static func splitOrderedRuleAndScriptSegments(_ input: String) -> [RawRuleSegment] {
+        var segments: [RawRuleSegment] = []
+        var cursor = input.startIndex
+
+        while cursor < input.endIndex {
+            let jsTagRange = input.range(of: "<js>", options: .caseInsensitive, range: cursor..<input.endIndex)
+            let atJSRange = findTopLevelAtJS(in: input, from: cursor)
+
+            let pickAtJS: Bool
+            if let atJS = atJSRange, let jsTag = jsTagRange {
+                pickAtJS = atJS.lowerBound < jsTag.lowerBound
+            } else {
+                pickAtJS = atJSRange != nil
+            }
+
+            if pickAtJS, let atJS = atJSRange {
+                let before = String(input[cursor..<atJS.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !before.isEmpty {
+                    segments.append(.rule(before))
+                }
+                let rawScript = String(input[atJS.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let (scriptBody, trailingHashRule) = splitTrailingHashRuleOutsideJS(rawScript)
+                if !scriptBody.isEmpty {
+                    segments.append(.javascript(scriptBody))
+                }
+                if let trailingHashRule, !trailingHashRule.isEmpty {
+                    segments.append(.rule(trailingHashRule))
+                }
+                cursor = input.endIndex
+                break
+            }
+
+            if let jsTag = jsTagRange,
+               let closeTag = input.range(of: "</js>", options: .caseInsensitive, range: jsTag.upperBound..<input.endIndex) {
+                let before = String(input[cursor..<jsTag.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !before.isEmpty {
+                    segments.append(.rule(before))
+                }
+                let script = String(input[jsTag.upperBound..<closeTag.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !script.isEmpty {
+                    segments.append(.javascript(script))
+                }
+                cursor = closeTag.upperBound
+                continue
+            }
+
+            let tail = String(input[cursor...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !tail.isEmpty {
+                segments.append(.rule(tail))
+            }
+            break
+        }
+
+        return segments
+    }
+
+    private static func findTopLevelAtJS(in text: String, from start: String.Index) -> Range<String.Index>? {
+        var search = start
+        while let range = text.range(of: "@js:", options: .caseInsensitive, range: search..<text.endIndex) {
+            // 排除位于引号内部的 `@js:`
+            var quote: Character? = nil
+            var escaped = false
+            var idx = start
+            while idx < range.lowerBound {
+                let ch = text[idx]
+                if escaped {
+                    escaped = false
+                } else if ch == "\\" {
+                    escaped = true
+                } else if let q = quote {
+                    if ch == q { quote = nil }
+                } else if ch == "\"" || ch == "'" {
+                    quote = ch
+                }
+                idx = text.index(after: idx)
+            }
+            if quote == nil {
+                return range
+            }
+            search = range.upperBound
+        }
+        return nil
+    }
+
+    /// 分离紧跟在 `@js:` 脚本末尾且位于字符串/正则/注释字面量之外的 Legado `##pattern##replacement` 正则替换规则
+    /// （例如 `result.replace('false', '✿·')##^(正文|VIP章节).*`）。
+    private static func splitTrailingHashRuleOutsideJS(_ script: String) -> (String, String?) {
+        guard script.contains("##") else { return (script, nil) }
+        let chars = Array(script)
+        let n = chars.count
+        var i = 0
+        var quote: Character? = nil
+        var inRegex = false
+        var inRegexClass = false
+        var inLineComment = false
+        var inBlockComment = false
+        var escaped = false
+        var prevNonSpace: Character? = nil
+
+        while i < n {
+            let c = chars[i]
+            if inLineComment {
+                if c == "\n" || c == "\r" { inLineComment = false }
+                i += 1
+                continue
+            }
+            if inBlockComment {
+                if c == "*", i + 1 < n, chars[i + 1] == "/" {
+                    inBlockComment = false
+                    i += 2
+                    continue
+                }
+                i += 1
+                continue
+            }
+            if escaped {
+                escaped = false
+                i += 1
+                continue
+            }
+            if let q = quote {
+                if c == "\\" { escaped = true }
+                else if c == q { quote = nil }
+                i += 1
+                continue
+            }
+            if inRegex {
+                if c == "\\" { escaped = true }
+                else if c == "[" { inRegexClass = true }
+                else if c == "]" { inRegexClass = false }
+                else if c == "/" && !inRegexClass { inRegex = false }
+                i += 1
+                continue
+            }
+
+            if c == "/", i + 1 < n {
+                let next = chars[i + 1]
+                if next == "/" { inLineComment = true; i += 2; continue }
+                if next == "*" { inBlockComment = true; i += 2; continue }
+                // 判断 `/` 是否开启正则字面量（前面为运算符/括号/逗号/冒号/行首）
+                let canStartRegex = prevNonSpace == nil || "=(,[!&|?:;{}\n".contains(prevNonSpace!)
+                if canStartRegex {
+                    inRegex = true
+                    i += 1
+                    continue
+                }
+            }
+            if c == "\"" || c == "'" || c == "`" {
+                quote = c
+                prevNonSpace = c
+                i += 1
+                continue
+            }
+            if c == "#", i + 1 < n, chars[i + 1] == "#" {
+                let before = String(chars[..<i]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let after = String(chars[i...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                return (before, after)
+            }
+            if !c.isWhitespace { prevNonSpace = c }
+            i += 1
+        }
+        return (script, nil)
+    }
+
+    private static func compileRuleText(_ body: String) -> (PureReadRuleCombinator, [PureReadRuleBranch]) {
+        // 先按顶层组合符 `%%` / `||` / `&&` 切分，再由各分支独立剥离 `##pattern##replacement`，
+        // 避免 `a##r1||b` 误将 `||b` 吞进前一个分支的正则中。
+        let (combinator, rawBranches) = splitCombinator(body)
+        let branches = rawBranches.compactMap { compileBranch($0) }
+        return (combinator, branches)
     }
 
     private static func splitCombinator(_ expr: String) -> (PureReadRuleCombinator, [String]) {
@@ -377,9 +599,11 @@ public enum PureReadRuleCompiler {
             steps.append(.xpath(expression: expr))
         } else if expr.lowercased().hasPrefix("@json:") {
             steps.append(.jsonPath(path: String(expr.dropFirst(6)).trimmingCharacters(in: .whitespacesAndNewlines)))
-        } else if expr.hasPrefix("$.") || expr.hasPrefix("$[") {
+        } else if expr.hasPrefix("$.") || expr.hasPrefix("$[") || expr == "$" {
             steps.append(.jsonPath(path: expr))
-        } else if expr.hasPrefix(":") {
+        } else if expr.contains("[?(@") || expr.contains("[*]") {
+            steps.append(.jsonPath(path: "$." + expr))
+        } else if expr.hasPrefix(":"), !isCSSPseudoSelectorPrefix(expr) {
             steps.append(.regexExtract(pattern: String(expr.dropFirst()), groupIndex: 1))
         } else if expr.lowercased().hasPrefix("@css:") {
             let cssBody = String(expr.dropFirst(5)).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -389,6 +613,14 @@ public enum PureReadRuleCompiler {
         } else if expr.hasPrefix("@@") {
             let cssBody = String(expr.dropFirst(2)).trimmingCharacters(in: .whitespacesAndNewlines)
             steps.append(contentsOf: compileCSSChain(cssBody))
+        } else if expr.hasPrefix("@") {
+            // 单前导 `@attr`（如 `@onclick`、`@data-href`）表示直接读取当前根元素的指定属性
+            let attrBody = String(expr.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !attrBody.isEmpty, !attrBody.contains("@") {
+                steps.append(.cssSelector(selector: "", attribute: attrBody, indexFilter: nil))
+            } else if !attrBody.isEmpty {
+                steps.append(contentsOf: compileCSSChain(attrBody))
+            }
         } else if !expr.isEmpty {
             steps.append(contentsOf: compileCSSChain(expr))
         }
@@ -399,14 +631,19 @@ public enum PureReadRuleCompiler {
         return steps.isEmpty ? nil : PureReadRuleBranch(steps: steps, reverseOutput: reverseOutput)
     }
 
+    private static func isCSSPseudoSelectorPrefix(_ expr: String) -> Bool {
+        let lower = expr.lowercased()
+        return cssPseudoPrefixes.contains { lower.hasPrefix($0) }
+    }
+
     private static func compileCSSChain(_ expr: String) -> [PureReadRuleStep] {
         let tokens = expr.split(separator: "@", omittingEmptySubsequences: true)
             .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         guard !tokens.isEmpty else { return [] }
 
-        // 单步裸属性规则（如 "text"、"href"、"src"、"html"）直接作用于当前节点根元素
-        if tokens.count == 1, knownAttributes.contains(tokens[0].lowercased()) {
+        // 单步裸属性规则（如 "text"、"href"、"src"、"data-href"、"html"）直接作用于当前节点根元素
+        if tokens.count == 1, isKnownAttribute(tokens[0]) {
             return [.cssSelector(selector: "", attribute: tokens[0], indexFilter: nil)]
         }
 
@@ -415,7 +652,7 @@ public enum PureReadRuleCompiler {
         while idx < tokens.count {
             let token = tokens[idx]
             let isLast = idx == tokens.count - 1
-            if isLast, knownAttributes.contains(token.lowercased()), !steps.isEmpty {
+            if isLast, isKnownAttribute(token), !steps.isEmpty {
                 if case .cssSelector(let sel, nil, let filter) = steps.removeLast() {
                     steps.append(.cssSelector(selector: sel, attribute: token, indexFilter: filter))
                 } else {
@@ -424,7 +661,7 @@ public enum PureReadRuleCompiler {
                 break
             }
             let (cssSelector, filter) = translateShortSelector(token)
-            let nextIsAttr = (idx + 1 == tokens.count - 1) && knownAttributes.contains(tokens[idx + 1].lowercased())
+            let nextIsAttr = (idx + 1 == tokens.count - 1) && isKnownAttribute(tokens[idx + 1])
             if nextIsAttr {
                 steps.append(.cssSelector(selector: cssSelector, attribute: tokens[idx + 1], indexFilter: filter))
                 break

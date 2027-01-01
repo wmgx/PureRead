@@ -397,4 +397,152 @@ final class PureReadSourceHealthTests: XCTestCase {
         XCTAssertEqual(streamOutcomes.count, 2)
         XCTAssertTrue(streamOutcomes.allSatisfy { $0.succeeded && $0.payload.first?.title == "青山独归" })
     }
+
+    func testIrrelevantHomepageDumpDoesNotPolluteTelemetryOrPassHealthCheck() async {
+        let junkSource = makeSource(url: "https://junk-dump.test", name: "首页乱吐源")
+        let junkHTML = """
+        <div class="row"><a href="/book/101">霸道总裁甜宠妻</a><span class="author">张三</span></div>
+        <div class="row"><a href="/book/102">都市神医下山</a><span class="author">李四</span></div>
+        """
+
+        let transport = MockHealthTransport(routes: [
+            "https://junk-dump.test/search?q=%E9%9D%92%E5%B1%B1&p=1": MockRouteResponse(html: junkHTML),
+            "https://junk-dump.test/search?q=%E6%B1%89&p=1": MockRouteResponse(html: junkHTML)
+        ])
+        let telemetryStore = PureReadTelemetryStore()
+        let scheduler = PureReadAdaptiveSearchScheduler(telemetryStore: telemetryStore)
+        let service = PureReadBookSourceService(transport: transport, scheduler: scheduler)
+
+        // 1. 流式搜索收到无关首页推荐时：仍可返回原始 payload 供 UI 提示过滤数，但遥测必须记为失败（resultCount=0, succeeded=false）
+        var outcomes: [PureReadScheduledOutcome<[PureReadSearchResult]>] = []
+        for await outcome in service.searchStream(keyword: "青山", sources: [junkSource], maxConcurrency: 2, perSourceTimeoutSeconds: 5) {
+            outcomes.append(outcome)
+        }
+        XCTAssertEqual(outcomes.count, 1)
+        XCTAssertEqual(outcomes[0].payload.count, 2)
+        XCTAssertEqual(outcomes[0].resultCount, 0)
+        XCTAssertFalse(outcomes[0].succeeded)
+
+        let telemetryAfterStream = await telemetryStore.telemetry(for: junkSource.bookSourceUrl)
+        XCTAssertEqual(telemetryAfterStream?.successCount, 0)
+        XCTAssertEqual(telemetryAfterStream?.failureCount, 1)
+        XCTAssertEqual(telemetryAfterStream?.consecutiveFailures, 1)
+
+        // 2. searchAll 同样不得给无关推荐源加成功分
+        let aggregated = await service.searchAll(keyword: "青山", sources: [junkSource])
+        XCTAssertTrue(aggregated.isEmpty)
+        let telemetryAfterAll = await telemetryStore.telemetry(for: junkSource.bookSourceUrl)
+        XCTAssertEqual(telemetryAfterAll?.successCount, 0)
+        XCTAssertEqual(telemetryAfterAll?.failureCount, 2)
+
+        // 3. 体检必须将仅返回无关结果的源判定为 .failed 而非 .healthy
+        let quickReport = await service.checkSourceHealth(source: junkSource, mode: .quick)
+        XCTAssertEqual(quickReport.status, .failed)
+        XCTAssertFalse(quickReport.isUsable)
+        XCTAssertEqual(quickReport.hitCount, 0)
+
+        let deepReport = await service.checkSourceHealth(source: junkSource, mode: .deep)
+        XCTAssertEqual(deepReport.status, .failed)
+        XCTAssertFalse(deepReport.isUsable)
+        XCTAssertEqual(deepReport.hitCount, 0)
+    }
+
+    func testCheckSourceHealthPrefersCheckKeyWordAndDeepCheckDoesNotPoisonSearchLatencyEWMA() async {
+        var customKeySource = makeSource(url: "https://custom-key.test", name: "自定义校验词源")
+        customKeySource.ruleSearch?.checkKeyWord = "诡秘"
+
+        let validBody = String(repeating: "雾气在蒸汽路灯下缓缓流动，钟楼传来低沉的报时声。", count: 3)
+        // "诡秘" -> %E8%AF%A1%E7%A7%98, "青山" -> %E9%9D%92%E5%B1%B1
+        let transport = MockHealthTransport(routes: [
+            "https://custom-key.test/search?q=%E8%AF%A1%E7%A7%98&p=1": MockRouteResponse(
+                html: #"<div class="row"><a href="/b/1">诡秘之主</a><span class="author">爱潜水的乌贼</span></div>"#,
+                delayNanoseconds: 10_000_000
+            ),
+            "https://custom-key.test/b/1": MockRouteResponse(
+                html: #"<div class="ch"><a href="/b/1/c1">第一章 绯红</a></div>"#,
+                delayNanoseconds: 180_000_000
+            ),
+            "https://custom-key.test/b/1/c1": MockRouteResponse(
+                html: "<div id=\"body\">\(validBody)</div>",
+                delayNanoseconds: 180_000_000
+            )
+        ])
+
+        let telemetryStore = PureReadTelemetryStore()
+        let scheduler = PureReadAdaptiveSearchScheduler(telemetryStore: telemetryStore)
+        let service = PureReadBookSourceService(transport: transport, scheduler: scheduler)
+
+        // 默认调用（未显式指定 keyword）应优先采用 ruleSearch.checkKeyWord = "诡秘"
+        var reports: [PureReadSourceHealthReport] = []
+        for await report in service.checkSourcesHealthStream(
+            sources: [customKeySource],
+            mode: .deep,
+            maxConcurrency: 2,
+            perSourceTimeoutSeconds: 5,
+            slowThresholdMs: 2_000
+        ) {
+            reports.append(report)
+        }
+        XCTAssertEqual(reports.count, 1)
+        let deepReport = reports[0]
+        XCTAssertEqual(deepReport.status, .healthy)
+        XCTAssertTrue(deepReport.isUsable)
+        XCTAssertGreaterThanOrEqual(deepReport.totalLatencyMs, 320)
+        XCTAssertLessThan(deepReport.searchLatencyMs, 150)
+
+        // 遥测 EWMA 必须仅记录搜索阶段耗时，而非三阶段累计耗时
+        let telemetry = await telemetryStore.telemetry(for: customKeySource.bookSourceUrl)
+        XCTAssertEqual(telemetry?.successCount, 1)
+        XCTAssertLessThan(telemetry?.ewmaLatencySeconds ?? 99, 0.18)
+
+        // 显式传入 keyword 时应覆盖 checkKeyWord（此处 "青山" 无路由返回 404，应失败）
+        let explicitReport = await service.checkSourceHealth(
+            source: customKeySource,
+            mode: .quick,
+            keyword: "青山"
+        )
+        XCTAssertEqual(explicitReport.status, .failed)
+    }
+
+    func testExploreCategoriesAndSupportsExploreRespectEnabledExploreFlag() async {
+        let staticSourceOn = PureReadBookSource(
+            bookSourceUrl: "https://static-on.test",
+            bookSourceName: "静态发现开",
+            enabledExplore: true,
+            exploreUrl: "玄幻::/cat/1\n都市::/cat/2"
+        )
+        var staticSourceOff = staticSourceOn
+        staticSourceOff.enabledExplore = false
+
+        let jsSourceOn = PureReadBookSource(
+            bookSourceUrl: "https://js-on.test",
+            bookSourceName: "动态发现开",
+            enabledExplore: true,
+            exploreUrl: "@js: '玄幻::/cat/1\\n仙侠::/cat/2'"
+        )
+        var jsSourceOff = jsSourceOn
+        jsSourceOff.enabledExplore = false
+
+        let service = PureReadBookSourceService(transport: MockHealthTransport(routes: [:]))
+
+        XCTAssertTrue(PureReadBookSourceService.supportsExplore(for: staticSourceOn))
+        XCTAssertEqual(PureReadBookSourceService.exploreCategories(for: staticSourceOn).count, 2)
+        let staticAsyncOn = await service.exploreCategoriesAsync(for: staticSourceOn)
+        XCTAssertEqual(staticAsyncOn.count, 2)
+
+        XCTAssertFalse(PureReadBookSourceService.supportsExplore(for: staticSourceOff))
+        XCTAssertTrue(PureReadBookSourceService.exploreCategories(for: staticSourceOff).isEmpty)
+        let staticAsyncOff = await service.exploreCategoriesAsync(for: staticSourceOff)
+        XCTAssertTrue(staticAsyncOff.isEmpty)
+
+        XCTAssertTrue(PureReadBookSourceService.supportsExplore(for: jsSourceOn))
+        XCTAssertTrue(PureReadBookSourceService.hasDynamicExploreCategories(for: jsSourceOn))
+        let jsAsyncOn = await service.exploreCategoriesAsync(for: jsSourceOn)
+        XCTAssertEqual(jsAsyncOn.count, 2)
+
+        XCTAssertFalse(PureReadBookSourceService.supportsExplore(for: jsSourceOff))
+        XCTAssertFalse(PureReadBookSourceService.hasDynamicExploreCategories(for: jsSourceOff))
+        let jsAsyncOff = await service.exploreCategoriesAsync(for: jsSourceOff)
+        XCTAssertTrue(jsAsyncOff.isEmpty)
+    }
 }

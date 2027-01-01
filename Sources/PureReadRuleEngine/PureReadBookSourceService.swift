@@ -114,6 +114,8 @@ public final class PureReadBookSourceService: Sendable {
     private let transport: any PureReadHTTPTransport
     private let ruleEngine: PureReadRuleEngine
     private let scheduler: PureReadAdaptiveSearchScheduler
+    private let webViewRenderer: (any PureReadWebViewRenderer)?
+    private let authStore: PureReadSourceAuthStore
     private let chapterPageRequests = ChapterPageRequests()
     private let paraCommentCache = ParaCommentCache()
 
@@ -230,11 +232,104 @@ public final class PureReadBookSourceService: Sendable {
     public init(
         transport: any PureReadHTTPTransport,
         ruleEngine: PureReadRuleEngine = PureReadRuleEngine(),
-        scheduler: PureReadAdaptiveSearchScheduler = PureReadAdaptiveSearchScheduler()
+        scheduler: PureReadAdaptiveSearchScheduler = PureReadAdaptiveSearchScheduler(),
+        webViewRenderer: (any PureReadWebViewRenderer)? = nil,
+        authStore: PureReadSourceAuthStore = .shared
     ) {
         self.transport = transport
         self.ruleEngine = ruleEngine
         self.scheduler = scheduler
+        self.webViewRenderer = webViewRenderer
+        self.authStore = authStore
+    }
+
+    private func sendOrRender(_ request: PureReadHTTPRequest) async throws -> PureReadHTTPResponse {
+        let needsWebView = request.useWebView
+            || !(request.webJs?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            || !(request.sourceRegex?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        if needsWebView,
+           let renderer = self.webViewRenderer ?? PureReadNetworkRegistry.shared.webViewRenderer,
+           let url = request.urlRequest.url {
+            let renderReq = PureReadWebViewRenderRequest(
+                url: url,
+                headers: request.urlRequest.allHTTPHeaderFields ?? [:],
+                js: request.webJs,
+                sourceRegex: request.sourceRegex,
+                delaySeconds: request.webViewDelaySeconds ?? 0,
+                timeoutSeconds: min(max(request.timeoutOverride ?? 18, 8), 30),
+                scopeID: request.scopeID,
+                waitForChallengeClearance: true
+            )
+            let rendered = try await renderer.render(renderReq)
+            let payloadText: String
+            if let regex = request.sourceRegex, !regex.isEmpty, let matched = rendered.matchedResourceURL, !matched.isEmpty {
+                payloadText = matched
+            } else if let webJs = request.webJs, !webJs.isEmpty, let jsRes = rendered.jsResult, !jsRes.isEmpty, rendered.html.isEmpty {
+                payloadText = jsRes
+            } else {
+                payloadText = rendered.html
+            }
+            return PureReadHTTPResponse(
+                data: Data(payloadText.utf8),
+                statusCode: 200,
+                headers: ["Content-Type": "text/html; charset=utf-8"],
+                finalURL: rendered.finalURL,
+                requestedCharset: "utf-8",
+                requestVariables: request.variables
+            )
+        }
+        return try await transport.send(request)
+    }
+
+    private func applyLoginCheckIfNeeded(
+        _ response: PureReadHTTPResponse,
+        source: PureReadBookSource,
+        key: String? = nil,
+        page: Int = 1,
+        book: PureReadBook? = nil,
+        chapter: PureReadChapter? = nil,
+        variables: [String: String] = [:]
+    ) async -> PureReadHTTPResponse {
+        guard let rawCheck = source.loginCheckJs?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawCheck.isEmpty else {
+            return response
+        }
+        let lower = rawCheck.lowercased()
+        let scriptRule: String
+        if lower.hasPrefix("@js:") || (lower.contains("<js>") && lower.contains("</js>")) {
+            scriptRule = rawCheck
+        } else {
+            scriptRule = "@js:\n" + rawCheck
+        }
+        let originalBody = response.decodedText
+        let ctx = PureReadJSContext(
+            baseUrl: response.finalURL.absoluteString,
+            key: key,
+            page: page,
+            source: source,
+            book: book,
+            chapter: chapter,
+            variables: variables,
+            originalContent: originalBody
+        )
+        guard let checked = try? await ruleEngine.evaluateString(
+            rule: scriptRule,
+            input: originalBody,
+            context: ctx
+        ) else {
+            return response
+        }
+        if checked.isEmpty || checked == "[object Object]" || checked == originalBody {
+            return response
+        }
+        return PureReadHTTPResponse(
+            data: Data(checked.utf8),
+            statusCode: response.statusCode,
+            headers: response.headers,
+            finalURL: response.finalURL,
+            requestedCharset: "utf-8",
+            requestVariables: response.requestVariables
+        )
     }
 
     /// 单书源搜索。
@@ -248,46 +343,72 @@ public final class PureReadBookSourceService: Sendable {
               let listRule = rule.bookList, !listRule.isEmpty else {
             return []
         }
-        let resolvedTemplate = try await resolveRequestTemplate(
+        let (resolvedTemplate, templateVars) = try await resolveRequestTemplateWithVariables(
             searchUrl,
             source: source,
             key: keyword,
             page: page
+        )
+        let sourceHeaders = await resolveSourceHeaders(
+            source.header,
+            source: source,
+            baseUrl: source.bookSourceUrl,
+            key: keyword,
+            page: page,
+            variables: templateVars
         )
         var request = try PureReadURLTemplateEngine.buildRequest(
             template: resolvedTemplate,
             baseUrl: source.bookSourceUrl,
             scopeID: source.bookSourceUrl,
             key: keyword,
-            page: page
+            page: page,
+            defaultHeaders: sourceHeaders
         )
-        Self.applySourceHeaders(source.header, to: &request.urlRequest)
         Self.applyRequestTimeout(
             &request,
             defaultSeconds: Self.usesJavaScriptRules(for: source) ? 25 : 10
         )
         request.maxRetries = 0
-        let response = try await transport.send(request)
+        let rawResponse = try await sendOrRender(request)
+        let response = await applyLoginCheckIfNeeded(
+            rawResponse,
+            source: source,
+            key: keyword,
+            page: page,
+            variables: templateVars
+        )
         let baseUrl = response.finalURL.absoluteString
-        let ctx = PureReadJSContext(baseUrl: baseUrl, key: keyword, page: page, source: source)
+        var ctx = PureReadJSContext(baseUrl: baseUrl, key: keyword, page: page, source: source, variables: templateVars)
 
-        let rawItems = try await ruleEngine.evaluateList(rule: listRule, input: response.decodedText, context: ctx)
+        let (rawItems, afterListVars) = try await ruleEngine.evaluateListWithVariables(
+            rule: listRule,
+            input: response.decodedText,
+            context: ctx
+        )
+        ctx.variables = afterListVars
         var results: [PureReadSearchResult] = []
         results.reserveCapacity(rawItems.count)
 
         for itemHTML in rawItems {
-            let title = try await evaluateOptional(rule.name, input: itemHTML, context: ctx) ?? ""
-            let rawBookUrl = try await evaluateOptional(rule.bookUrl, input: itemHTML, context: ctx) ?? ""
+            var itemCtx = ctx
+            let title = try await evaluateOptional(rule.name, input: itemHTML, context: &itemCtx) ?? ""
+            let rawBookUrl = try await evaluateFirstOptional(rule.bookUrl, input: itemHTML, context: &itemCtx) ?? ""
             let resolvedBookUrl = PureReadURLTemplateEngine.resolveURL(rawBookUrl, relativeTo: baseUrl)
             guard !title.isEmpty, !resolvedBookUrl.isEmpty else { continue }
 
-            let author = try await evaluateOptional(rule.author, input: itemHTML, context: ctx) ?? ""
-            let rawCover = try await evaluateOptional(rule.coverUrl, input: itemHTML, context: ctx)
+            let author = try await evaluateOptional(rule.author, input: itemHTML, context: &itemCtx) ?? ""
+            let rawCover = try await evaluateFirstOptional(rule.coverUrl, input: itemHTML, context: &itemCtx)
             let cover = rawCover.map { PureReadURLTemplateEngine.resolveURL($0, relativeTo: baseUrl) }
-            let intro = try await evaluateOptional(rule.intro, input: itemHTML, context: ctx)
-            let latest = try await evaluateOptional(rule.lastChapter, input: itemHTML, context: ctx)
-            let category = try await evaluateOptional(rule.kind, input: itemHTML, context: ctx)
-            let wordCount = try await evaluateOptional(rule.wordCount, input: itemHTML, context: ctx)
+            let intro = try await evaluateOptional(rule.intro, input: itemHTML, context: &itemCtx)
+            let latest = try await evaluateOptional(rule.lastChapter, input: itemHTML, context: &itemCtx)
+            let category = try await evaluateOptional(rule.kind, input: itemHTML, context: &itemCtx)
+            let wordCount = try await evaluateOptional(rule.wordCount, input: itemHTML, context: &itemCtx)
+
+            // 持久化搜索阶段通过 `java.put` / `@put` 写入的书籍上下文变量，供后续详情/目录/正文阶段读取
+            if !itemCtx.variables.isEmpty {
+                PureReadJSCacheStore.shared.mergeBookVariables(itemCtx.variables, for: resolvedBookUrl)
+            }
 
             results.append(PureReadSearchResult(
                 bookUrl: resolvedBookUrl,
@@ -302,7 +423,59 @@ public final class PureReadBookSourceService: Sendable {
                 latestChapter: latest
             ))
         }
+
+        // 精确搜索直接跳转到书籍详情页时的兜底解析（兼容 Legado `bookUrlPattern` 与单书直跳站点）
+        if results.isEmpty,
+           let infoRule = source.ruleBookInfo,
+           let redirectedHit = try await tryParseDirectBookPage(
+               html: response.decodedText,
+               finalURL: baseUrl,
+               originalURL: request.urlRequest.url?.absoluteString,
+               source: source,
+               infoRule: infoRule,
+               context: ctx
+           ) {
+            results.append(redirectedHit)
+        }
         return results
+    }
+
+    private static let defaultHealthCheckKeyword = "汉"
+
+    private static func resolvedHealthCheckKeyword(
+        explicitKeyword: String?,
+        source: PureReadBookSource
+    ) -> String {
+        if let explicit = explicitKeyword?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !explicit.isEmpty {
+            return explicit
+        }
+        if let checkKeyWord = source.ruleSearch?.checkKeyWord?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !checkKeyWord.isEmpty {
+            return checkKeyWord
+        }
+        return defaultHealthCheckKeyword
+    }
+
+    private static func filterRelevantHits(
+        _ hits: [PureReadSearchResult],
+        query: PureReadSearchQuery
+    ) -> [PureReadSearchResult] {
+        guard !query.normalized.isEmpty else { return hits }
+        return hits.filter { hit in
+            PureReadSearchAggregator<PureReadSearchResult>.evaluateRelevance(hit: hit, query: query).isRelevant
+        }
+    }
+
+    private static func countRelevantHits(
+        _ hits: [PureReadSearchResult],
+        query: PureReadSearchQuery
+    ) -> Int {
+        guard !query.normalized.isEmpty else { return hits.count }
+        return hits.reduce(0) { acc, hit in
+            let rel = PureReadSearchAggregator<PureReadSearchResult>.evaluateRelevance(hit: hit, query: query)
+            return acc + (rel.isRelevant ? 1 : 0)
+        }
     }
 
     /// 多书源自适应并发搜索与增量聚合。
@@ -313,6 +486,7 @@ public final class PureReadBookSourceService: Sendable {
         preferredSourceIDs: Set<String> = []
     ) async -> [PureReadSearchResult] {
         let enabled = sources.filter { $0.enabled && !($0.searchUrl ?? "").isEmpty }
+        let preparedQuery = PureReadSearchQuery(keyword: keyword)
         var aggregator = PureReadSearchAggregator<PureReadSearchResult>(
             qualityScores: Dictionary(
                 enabled.map { ($0.bookSourceUrl, $0.weight) },
@@ -334,7 +508,8 @@ public final class PureReadBookSourceService: Sendable {
         ) { source in
             do {
                 let hits = try await self.search(keyword: keyword, page: page, source: source)
-                return (payload: hits, resultCount: hits.count, succeeded: !hits.isEmpty)
+                let relevantCount = Self.countRelevantHits(hits, query: preparedQuery)
+                return (payload: hits, resultCount: relevantCount, succeeded: relevantCount > 0)
             } catch {
                 return (payload: [PureReadSearchResult](), resultCount: 0, succeeded: false)
             }
@@ -354,6 +529,7 @@ public final class PureReadBookSourceService: Sendable {
         preferredSourceIDs: Set<String> = []
     ) async -> [PureReadSearchResult] {
         let enabled = sources.filter { $0.enabled && !($0.searchUrl ?? "").isEmpty }
+        let preparedQuery = PureReadSearchQuery(keyword: keyword)
         let stream = scheduler.runStream(
             items: enabled,
             descriptor: { source in
@@ -368,7 +544,8 @@ public final class PureReadBookSourceService: Sendable {
         ) { source in
             do {
                 let hits = try await self.search(keyword: keyword, page: page, source: source)
-                return (payload: hits, resultCount: hits.count, succeeded: !hits.isEmpty)
+                let relevantCount = Self.countRelevantHits(hits, query: preparedQuery)
+                return (payload: hits, resultCount: relevantCount, succeeded: relevantCount > 0)
             } catch {
                 return (payload: [PureReadSearchResult](), resultCount: 0, succeeded: false)
             }
@@ -390,6 +567,7 @@ public final class PureReadBookSourceService: Sendable {
         perSourceTimeoutSeconds: TimeInterval = 25
     ) -> AsyncStream<PureReadScheduledOutcome<[PureReadSearchResult]>> {
         let enabled = sources.filter { $0.enabled && !($0.searchUrl ?? "").isEmpty }
+        let preparedQuery = PureReadSearchQuery(keyword: keyword)
         let baseConfig = scheduler.configuration
         let resolvedConcurrency = maxConcurrency.map { max(1, $0) } ?? baseConfig.maxConcurrency
         let resolvedTimeout = max(0, perSourceTimeoutSeconds)
@@ -426,7 +604,8 @@ public final class PureReadBookSourceService: Sendable {
         ) { source in
             do {
                 let hits = try await self.search(keyword: keyword, page: page, source: source)
-                return (payload: hits, resultCount: hits.count, succeeded: !hits.isEmpty)
+                let relevantCount = Self.countRelevantHits(hits, query: preparedQuery)
+                return (payload: hits, resultCount: relevantCount, succeeded: relevantCount > 0)
             } catch {
                 return (payload: [PureReadSearchResult](), resultCount: 0, succeeded: false)
             }
@@ -437,14 +616,16 @@ public final class PureReadBookSourceService: Sendable {
     public func checkSourceHealth(
         source: PureReadBookSource,
         mode: PureReadSourceHealthCheckMode,
-        keyword: String = "汉",
+        keyword: String? = nil,
         slowThresholdMs: Int = 3500
     ) async -> PureReadSourceHealthReport {
+        let effectiveKeyword = Self.resolvedHealthCheckKeyword(explicitKeyword: keyword, source: source)
+        let preparedQuery = PureReadSearchQuery(keyword: effectiveKeyword)
         let totalStart = DispatchTime.now().uptimeNanoseconds
         let searchStart = totalStart
         let hits: [PureReadSearchResult]
         do {
-            hits = try await search(keyword: keyword, page: 1, source: source)
+            hits = try await search(keyword: effectiveKeyword, page: 1, source: source)
         } catch let netError as PureReadNetworkError {
             let searchMs = Self.elapsedMilliseconds(since: searchStart)
             if case .circuitOpen = netError {
@@ -469,6 +650,7 @@ public final class PureReadBookSourceService: Sendable {
             )
         } catch {
             let searchMs = Self.elapsedMilliseconds(since: searchStart)
+            let detail = Self.enrichedFailureDetail(error: error, source: source)
             return PureReadSourceHealthReport(
                 sourceID: source.bookSourceUrl,
                 mode: mode,
@@ -476,12 +658,12 @@ public final class PureReadBookSourceService: Sendable {
                 searchLatencyMs: searchMs,
                 totalLatencyMs: searchMs,
                 hitCount: 0,
-                detail: error.localizedDescription
+                detail: detail
             )
         }
 
         let searchMs = Self.elapsedMilliseconds(since: searchStart)
-        guard let firstHit = hits.first else {
+        guard !hits.isEmpty else {
             return PureReadSourceHealthReport(
                 sourceID: source.bookSourceUrl,
                 mode: mode,
@@ -489,9 +671,23 @@ public final class PureReadBookSourceService: Sendable {
                 searchLatencyMs: searchMs,
                 totalLatencyMs: searchMs,
                 hitCount: 0,
-                detail: "搜索「\(keyword)」无命中"
+                detail: "搜索「\(effectiveKeyword)」无命中"
             )
         }
+
+        let relevantHits = Self.filterRelevantHits(hits, query: preparedQuery)
+        guard let firstHit = relevantHits.first else {
+            return PureReadSourceHealthReport(
+                sourceID: source.bookSourceUrl,
+                mode: mode,
+                status: .failed,
+                searchLatencyMs: searchMs,
+                totalLatencyMs: searchMs,
+                hitCount: 0,
+                detail: "搜索「\(effectiveKeyword)」仅返回 \(hits.count) 条无关结果，疑似搜索失效"
+            )
+        }
+        let relevantHitCount = relevantHits.count
 
         if mode == .quick {
             let status: PureReadSourceHealthStatus = searchMs > slowThresholdMs ? .slow : .healthy
@@ -501,8 +697,8 @@ public final class PureReadBookSourceService: Sendable {
                 status: status,
                 searchLatencyMs: searchMs,
                 totalLatencyMs: searchMs,
-                hitCount: hits.count,
-                detail: "搜索命中 \(hits.count) 本（\(searchMs)ms）"
+                hitCount: relevantHitCount,
+                detail: "搜索命中 \(relevantHitCount) 本（\(searchMs)ms）"
             )
         }
 
@@ -532,7 +728,7 @@ public final class PureReadBookSourceService: Sendable {
                     searchLatencyMs: searchMs,
                     tocLatencyMs: tocMs,
                     totalLatencyMs: totalMs,
-                    hitCount: hits.count,
+                    hitCount: relevantHitCount,
                     detail: netError.localizedDescription
                 )
             }
@@ -543,7 +739,7 @@ public final class PureReadBookSourceService: Sendable {
                 searchLatencyMs: searchMs,
                 tocLatencyMs: tocMs,
                 totalLatencyMs: totalMs,
-                hitCount: hits.count,
+                hitCount: relevantHitCount,
                 detail: "目录获取失败：\(netError.localizedDescription)"
             )
         } catch {
@@ -556,7 +752,7 @@ public final class PureReadBookSourceService: Sendable {
                 searchLatencyMs: searchMs,
                 tocLatencyMs: tocMs,
                 totalLatencyMs: totalMs,
-                hitCount: hits.count,
+                hitCount: relevantHitCount,
                 detail: "目录解析失败：\(error.localizedDescription)"
             )
         }
@@ -572,7 +768,7 @@ public final class PureReadBookSourceService: Sendable {
                 searchLatencyMs: searchMs,
                 tocLatencyMs: tocMs,
                 totalLatencyMs: totalMs,
-                hitCount: hits.count,
+                hitCount: relevantHitCount,
                 chapterCount: 0,
                 detail: "搜索命中但目录为空（无可读章节）"
             )
@@ -601,7 +797,7 @@ public final class PureReadBookSourceService: Sendable {
                     tocLatencyMs: tocMs,
                     bodyLatencyMs: bodyMs,
                     totalLatencyMs: totalMs,
-                    hitCount: hits.count,
+                    hitCount: relevantHitCount,
                     chapterCount: readableChapters.count,
                     detail: netError.localizedDescription
                 )
@@ -614,7 +810,7 @@ public final class PureReadBookSourceService: Sendable {
                 tocLatencyMs: tocMs,
                 bodyLatencyMs: bodyMs,
                 totalLatencyMs: totalMs,
-                hitCount: hits.count,
+                hitCount: relevantHitCount,
                 chapterCount: readableChapters.count,
                 detail: "正文获取失败：\(netError.localizedDescription)"
             )
@@ -629,7 +825,7 @@ public final class PureReadBookSourceService: Sendable {
                 tocLatencyMs: tocMs,
                 bodyLatencyMs: bodyMs,
                 totalLatencyMs: totalMs,
-                hitCount: hits.count,
+                hitCount: relevantHitCount,
                 chapterCount: readableChapters.count,
                 detail: "正文解析失败：\(error.localizedDescription)"
             )
@@ -647,7 +843,7 @@ public final class PureReadBookSourceService: Sendable {
                 tocLatencyMs: tocMs,
                 bodyLatencyMs: bodyMs,
                 totalLatencyMs: totalMs,
-                hitCount: hits.count,
+                hitCount: relevantHitCount,
                 chapterCount: readableChapters.count,
                 sampleBodyChars: trimmedChars,
                 detail: "正文过短或为空（仅 \(trimmedChars) 字）"
@@ -663,10 +859,10 @@ public final class PureReadBookSourceService: Sendable {
             tocLatencyMs: tocMs,
             bodyLatencyMs: bodyMs,
             totalLatencyMs: totalMs,
-            hitCount: hits.count,
+            hitCount: relevantHitCount,
             chapterCount: readableChapters.count,
             sampleBodyChars: trimmedChars,
-            detail: "搜索 \(hits.count) 本，目录 \(readableChapters.count) 章，样本正文 \(trimmedChars) 字"
+            detail: "搜索 \(relevantHitCount) 本，目录 \(readableChapters.count) 章，样本正文 \(trimmedChars) 字"
         )
     }
 
@@ -674,7 +870,7 @@ public final class PureReadBookSourceService: Sendable {
     public func checkSourcesHealthStream(
         sources: [PureReadBookSource],
         mode: PureReadSourceHealthCheckMode,
-        keyword: String = "汉",
+        keyword: String? = nil,
         maxConcurrency: Int = 8,
         perSourceTimeoutSeconds: TimeInterval = 12,
         slowThresholdMs: Int = 3500
@@ -682,6 +878,8 @@ public final class PureReadBookSourceService: Sendable {
         let resolvedConcurrency = max(1, maxConcurrency)
         let resolvedSlow = max(1, min(scheduler.configuration.maxSlowSourceConcurrency, resolvedConcurrency))
         let resolvedTimeout = max(0, perSourceTimeoutSeconds)
+        // 不向 healthScheduler 透传 telemetryStore，防止 `.deep` 三阶段总耗时污染搜索延迟 EWMA；
+        // 改为在下方的流转发阶段仅回写搜索阶段耗时（searchLatencyMs）。
         let healthScheduler = PureReadAdaptiveSearchScheduler(
             configuration: .init(
                 maxConcurrency: resolvedConcurrency,
@@ -689,9 +887,10 @@ public final class PureReadBookSourceService: Sendable {
                 interleaveByHost: true,
                 perTaskTimeoutSeconds: resolvedTimeout
             ),
-            telemetryStore: scheduler.telemetryStore,
+            telemetryStore: nil,
             scoringPolicy: scheduler.scoringPolicy
         )
+        let telemetryStore = scheduler.telemetryStore
 
         let outcomeStream = healthScheduler.runStream(
             items: sources,
@@ -728,7 +927,17 @@ public final class PureReadBookSourceService: Sendable {
         return AsyncStream { continuation in
             let forwarder = Task {
                 for await outcome in outcomeStream {
-                    continuation.yield(outcome.payload)
+                    let report = outcome.payload
+                    if let telemetryStore {
+                        let searchLatencySeconds = Double(report.searchLatencyMs) / 1_000.0
+                        await telemetryStore.record(
+                            sourceID: report.sourceID,
+                            succeeded: report.isUsable,
+                            latencySeconds: searchLatencySeconds,
+                            resultCount: report.hitCount
+                        )
+                    }
+                    continuation.yield(report)
                 }
                 continuation.finish()
             }
@@ -857,49 +1066,165 @@ public final class PureReadBookSourceService: Sendable {
         return Int((now - startUptimeNs) / 1_000_000)
     }
 
-    /// 书源发现分类条目。
+    /// 书源发现分类条目（兼容 Legado JSON 布局元数据 `style.layout_flexBasisPercent` / `layout_flexGrow` 及无链接分组标题）。
     public struct ExploreCategory: Identifiable, Hashable, Sendable {
         public let id: String
         public let title: String
         public let url: String
+        public let flexBasisPercent: Double?
+        public let flexGrow: Double?
 
-        public init(title: String, url: String) {
-            self.id = "\(title)|\(url)"
+        public var isGroupHeader: Bool {
+            url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+
+        public init(
+            title: String,
+            url: String,
+            flexBasisPercent: Double? = nil,
+            flexGrow: Double? = nil,
+            ordinal: Int? = nil
+        ) {
+            if let ordinal {
+                self.id = "\(ordinal)|\(title)|\(url)"
+            } else {
+                self.id = "\(title)|\(url)"
+            }
             self.title = title
             self.url = url
+            self.flexBasisPercent = flexBasisPercent
+            self.flexGrow = flexGrow
         }
     }
 
-    /// 解析书源 `exploreUrl`（兼容 JSON 数组与 `标题::链接` 换行/`&&` 格式）。
+    /// 判断书源是否启用了发现功能且配置了有效 `exploreUrl`（含静态分类与 `@js:`/`<js>` 动态发现）。
+    public static func supportsExplore(for source: PureReadBookSource) -> Bool {
+        guard source.enabledExplore,
+              let raw = source.exploreUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return false
+        }
+        if hasDynamicExploreCategories(for: source) {
+            return true
+        }
+        return !parseExploreCategoriesText(raw, includeGroupHeaders: false).isEmpty
+    }
+
+    /// 判断书源的 `exploreUrl` 是否依赖 JS 动态生成发现分类。
+    public static func hasDynamicExploreCategories(for source: PureReadBookSource) -> Bool {
+        guard source.enabledExplore,
+              let raw = source.exploreUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return false
+        }
+        let lower = raw.lowercased()
+        return lower.hasPrefix("@js:") || (lower.contains("<js>") && lower.contains("</js>"))
+    }
+
+    /// 解析书源 `exploreUrl` 可点击分类列表（兼容 JSON 数组与 `标题::链接` 换行/`&&` 格式；若 `enabledExplore == false` 返回空）。
     public static func exploreCategories(for source: PureReadBookSource) -> [ExploreCategory] {
-        guard let raw = source.exploreUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+        guard source.enabledExplore,
+              let raw = source.exploreUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
             return []
         }
+        return parseExploreCategoriesText(raw, includeGroupHeaders: false)
+    }
+
+    /// 解析书源 `exploreUrl` 完整布局项（包含无 URL 的分组标题与 Flexbox 宽度比例）。
+    public static func exploreLayoutItems(for source: PureReadBookSource) -> [ExploreCategory] {
+        guard source.enabledExplore,
+              let raw = source.exploreUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return []
+        }
+        return parseExploreCategoriesText(raw, includeGroupHeaders: true)
+    }
+
+    /// 异步解析书源 `exploreUrl`（额外支持 `@js:` / `<js>` 动态生成发现频道列表；若 `enabledExplore == false` 返回空）。
+    public func exploreCategoriesAsync(for source: PureReadBookSource) async -> [ExploreCategory] {
+        let all = await exploreLayoutItemsAsync(for: source)
+        return all.filter { !$0.isGroupHeader }
+    }
+
+    /// 异步解析书源 `exploreUrl` 完整布局项（含动态 JS 生成、分组标题与 Flexbox 比例）。
+    public func exploreLayoutItemsAsync(for source: PureReadBookSource) async -> [ExploreCategory] {
+        guard source.enabledExplore,
+              let raw = source.exploreUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return []
+        }
+        let lower = raw.lowercased()
+        if lower.hasPrefix("@js:") || (lower.contains("<js>") && lower.contains("</js>")) {
+            let ctx = PureReadJSContext(baseUrl: source.bookSourceUrl, source: source)
+            if let evaluated = try? await ruleEngine.evaluateString(rule: raw, input: "", context: ctx),
+               !evaluated.isEmpty {
+                return Self.parseExploreCategoriesText(evaluated, includeGroupHeaders: true)
+            }
+            return []
+        }
+        return Self.parseExploreCategoriesText(raw, includeGroupHeaders: true)
+    }
+
+    private static func parseExploreCategoriesText(_ raw: String, includeGroupHeaders: Bool) -> [ExploreCategory] {
         if raw.hasPrefix("["),
            let data = raw.data(using: .utf8),
            let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
             var list: [ExploreCategory] = []
-            for item in arr {
+            for (idx, item) in arr.enumerated() {
                 let title = (item["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 let url = (item["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                if !title.isEmpty && !url.isEmpty {
-                    list.append(ExploreCategory(title: title, url: url))
+                guard !title.isEmpty else { continue }
+                let style = item["style"] as? [String: Any]
+                let basis = Self.flexibleDouble(style?["layout_flexBasisPercent"])
+                let grow = Self.flexibleDouble(style?["layout_flexGrow"])
+                if !url.isEmpty {
+                    list.append(ExploreCategory(
+                        title: title,
+                        url: url,
+                        flexBasisPercent: basis,
+                        flexGrow: grow
+                    ))
+                } else if includeGroupHeaders {
+                    list.append(ExploreCategory(
+                        title: title,
+                        url: "",
+                        flexBasisPercent: basis ?? 1.0,
+                        flexGrow: grow,
+                        ordinal: idx
+                    ))
                 }
             }
-            if !list.isEmpty { return list }
+            if list.contains(where: { !$0.isGroupHeader }) {
+                return list
+            }
         }
         let normalized = raw.replacingOccurrences(of: "&&", with: "\n")
         var list: [ExploreCategory] = []
-        for line in normalized.components(separatedBy: .newlines) {
+        for (idx, line) in normalized.components(separatedBy: .newlines).enumerated() {
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty, let range = trimmed.range(of: "::") else { continue }
-            let title = String(trimmed[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-            let url = String(trimmed[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !title.isEmpty && !url.isEmpty {
-                list.append(ExploreCategory(title: title, url: url))
+            guard !trimmed.isEmpty else { continue }
+            if let range = trimmed.range(of: "::") {
+                let title = String(trimmed[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let url = String(trimmed[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !title.isEmpty && !url.isEmpty {
+                    list.append(ExploreCategory(title: title, url: url))
+                } else if !title.isEmpty && url.isEmpty && includeGroupHeaders {
+                    list.append(ExploreCategory(title: title, url: "", flexBasisPercent: 1.0, ordinal: idx))
+                }
+            } else if includeGroupHeaders {
+                list.append(ExploreCategory(title: trimmed, url: "", flexBasisPercent: 1.0, ordinal: idx))
             }
         }
-        return list
+        return list.contains(where: { !$0.isGroupHeader }) ? list : []
+    }
+
+    private static func flexibleDouble(_ raw: Any?) -> Double? {
+        if let d = raw as? Double { return d }
+        if let i = raw as? Int { return Double(i) }
+        if let n = raw as? NSNumber { return n.doubleValue }
+        if let s = raw as? String { return Double(s.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        return nil
     }
 
     /// 拉取单个发现分类频道的书籍列表（支持 `{{page}}` 分页）。
@@ -912,45 +1237,69 @@ public final class PureReadBookSourceService: Sendable {
               let listRule = rule.bookList, !listRule.isEmpty else {
             return []
         }
-        let resolvedCategoryURL = try await resolveRequestTemplate(
+        let (resolvedCategoryURL, templateVars) = try await resolveRequestTemplateWithVariables(
             categoryURL,
             source: source,
             key: "",
             page: page
+        )
+        let sourceHeaders = await resolveSourceHeaders(
+            source.header,
+            source: source,
+            baseUrl: source.bookSourceUrl,
+            key: "",
+            page: page,
+            variables: templateVars
         )
         var request = try PureReadURLTemplateEngine.buildRequest(
             template: resolvedCategoryURL,
             baseUrl: source.bookSourceUrl,
             scopeID: source.bookSourceUrl,
             key: "",
-            page: page
+            page: page,
+            defaultHeaders: sourceHeaders
         )
-        Self.applySourceHeaders(source.header, to: &request.urlRequest)
         Self.applyRequestTimeout(
             &request,
             defaultSeconds: Self.usesJavaScriptRules(for: source) ? 25 : 15
         )
         request.maxRetries = 1
-        let response = try await transport.send(request)
+        let rawExploreResponse = try await sendOrRender(request)
+        let response = await applyLoginCheckIfNeeded(
+            rawExploreResponse,
+            source: source,
+            page: page,
+            variables: templateVars
+        )
         let baseUrl = response.finalURL.absoluteString
-        let ctx = PureReadJSContext(baseUrl: baseUrl, key: "", page: page, source: source)
+        var ctx = PureReadJSContext(baseUrl: baseUrl, key: "", page: page, source: source, variables: templateVars)
 
-        let rawItems = try await ruleEngine.evaluateList(rule: listRule, input: response.decodedText, context: ctx)
+        let (rawItems, afterListVars) = try await ruleEngine.evaluateListWithVariables(
+            rule: listRule,
+            input: response.decodedText,
+            context: ctx
+        )
+        ctx.variables = afterListVars
         var results: [PureReadSearchResult] = []
         results.reserveCapacity(rawItems.count)
         for itemHTML in rawItems {
-            let title = try await evaluateOptional(rule.name, input: itemHTML, context: ctx) ?? ""
-            let rawBookUrl = try await evaluateOptional(rule.bookUrl, input: itemHTML, context: ctx) ?? ""
+            var itemCtx = ctx
+            let title = try await evaluateOptional(rule.name, input: itemHTML, context: &itemCtx) ?? ""
+            let rawBookUrl = try await evaluateFirstOptional(rule.bookUrl, input: itemHTML, context: &itemCtx) ?? ""
             let resolvedBookUrl = PureReadURLTemplateEngine.resolveURL(rawBookUrl, relativeTo: baseUrl)
             guard !title.isEmpty, !resolvedBookUrl.isEmpty else { continue }
 
-            let author = try await evaluateOptional(rule.author, input: itemHTML, context: ctx) ?? ""
-            let rawCover = try await evaluateOptional(rule.coverUrl, input: itemHTML, context: ctx)
+            let author = try await evaluateOptional(rule.author, input: itemHTML, context: &itemCtx) ?? ""
+            let rawCover = try await evaluateFirstOptional(rule.coverUrl, input: itemHTML, context: &itemCtx)
             let cover = rawCover.map { PureReadURLTemplateEngine.resolveURL($0, relativeTo: baseUrl) }
-            let intro = try await evaluateOptional(rule.intro, input: itemHTML, context: ctx)
-            let latest = try await evaluateOptional(rule.lastChapter, input: itemHTML, context: ctx)
-            let category = try await evaluateOptional(rule.kind, input: itemHTML, context: ctx)
-            let wordCount = try await evaluateOptional(rule.wordCount, input: itemHTML, context: ctx)
+            let intro = try await evaluateOptional(rule.intro, input: itemHTML, context: &itemCtx)
+            let latest = try await evaluateOptional(rule.lastChapter, input: itemHTML, context: &itemCtx)
+            let category = try await evaluateOptional(rule.kind, input: itemHTML, context: &itemCtx)
+            let wordCount = try await evaluateOptional(rule.wordCount, input: itemHTML, context: &itemCtx)
+
+            if !itemCtx.variables.isEmpty {
+                PureReadJSCacheStore.shared.mergeBookVariables(itemCtx.variables, for: resolvedBookUrl)
+            }
 
             results.append(PureReadSearchResult(
                 bookUrl: resolvedBookUrl,
@@ -970,50 +1319,90 @@ public final class PureReadBookSourceService: Sendable {
 
     /// 拉取并解析书籍详情。
     public func fetchBookDetail(book: PureReadBook, source: PureReadBookSource) async throws -> PureReadBook {
-        let resolvedBookURL = try await resolveRequestTemplate(
+        let (updated, _) = try await fetchBookDetailWithVariables(book: book, source: source)
+        return updated
+    }
+
+    private func fetchBookDetailWithVariables(
+        book: PureReadBook,
+        source: PureReadBookSource
+    ) async throws -> (PureReadBook, [String: String]) {
+        let persistedBookVars = PureReadJSCacheStore.shared.getBookVariables(bookUrl: book.bookUrl)
+        let (resolvedBookURL, templateVars) = try await resolveRequestTemplateWithVariables(
             book.bookUrl,
             source: source,
-            book: book
+            book: book,
+            extraVariables: persistedBookVars
+        )
+        let sourceHeaders = await resolveSourceHeaders(
+            source.header,
+            source: source,
+            baseUrl: source.bookSourceUrl,
+            book: book,
+            variables: templateVars
         )
         var request = try PureReadURLTemplateEngine.buildRequest(
             template: resolvedBookURL,
             baseUrl: source.bookSourceUrl,
-            scopeID: source.bookSourceUrl
+            scopeID: source.bookSourceUrl,
+            defaultHeaders: sourceHeaders
         )
-        Self.applySourceHeaders(source.header, to: &request.urlRequest)
         Self.applyRequestTimeout(
             &request,
             defaultSeconds: Self.usesJavaScriptRules(for: source) ? 25 : 15
         )
-        let response = try await transport.send(request)
+        let rawDetailResponse = try await sendOrRender(request)
+        let response = await applyLoginCheckIfNeeded(
+            rawDetailResponse,
+            source: source,
+            book: book,
+            variables: templateVars
+        )
         let baseUrl = response.finalURL.absoluteString
-        let ctx = PureReadJSContext(baseUrl: baseUrl, source: source, book: book)
+        var ctx = PureReadJSContext(baseUrl: baseUrl, source: source, book: book, variables: templateVars)
 
         var updated = book
-        guard let rule = source.ruleBookInfo else { return updated }
+        guard let rule = source.ruleBookInfo else { return (updated, ctx.variables) }
         var detailInput = response.decodedText
         if let initRule = rule.initializeRule?.trimmingCharacters(in: .whitespacesAndNewlines), !initRule.isEmpty {
-            if let firstInit = try? await ruleEngine.evaluateList(rule: initRule, input: detailInput, context: ctx).first,
-               !firstInit.isEmpty {
-                detailInput = firstInit
+            if let (initItems, initVars) = try? await ruleEngine.evaluateListWithVariables(rule: initRule, input: detailInput, context: ctx) {
+                ctx.variables = initVars
+                if let firstInit = initItems.first, !firstInit.isEmpty {
+                    detailInput = firstInit
+                }
             }
         }
-        if let name = try await evaluateOptional(rule.name, input: detailInput, context: ctx), !name.isEmpty {
+        if let name = try await evaluateOptional(rule.name, input: detailInput, context: &ctx), !name.isEmpty {
             updated.name = name
         }
-        if let author = try await evaluateOptional(rule.author, input: detailInput, context: ctx), !author.isEmpty {
+        if let author = try await evaluateOptional(rule.author, input: detailInput, context: &ctx), !author.isEmpty {
             updated.author = author
         }
-        if let intro = try await evaluateOptional(rule.intro, input: detailInput, context: ctx), !intro.isEmpty {
+        if let kind = try await evaluateOptional(rule.kind, input: detailInput, context: &ctx), !kind.isEmpty {
+            updated.category = kind
+            ctx.book = updated
+        }
+        if let wordCount = try await evaluateOptional(rule.wordCount, input: detailInput, context: &ctx), !wordCount.isEmpty {
+            updated.wordCount = wordCount
+            ctx.book = updated
+        }
+        if let lastChapter = try await evaluateOptional(rule.lastChapter, input: detailInput, context: &ctx), !lastChapter.isEmpty {
+            updated.latestChapterTitle = lastChapter
+            ctx.book = updated
+        }
+        if let intro = try await evaluateOptional(rule.intro, input: detailInput, context: &ctx), !intro.isEmpty {
             updated.intro = Self.cleanHTMLContentIfNeeded(intro)
         }
-        if let cover = try await evaluateOptional(rule.coverUrl, input: detailInput, context: ctx), !cover.isEmpty {
+        if let cover = try await evaluateFirstOptional(rule.coverUrl, input: detailInput, context: &ctx), !cover.isEmpty {
             updated.coverUrl = PureReadURLTemplateEngine.resolveURL(cover, relativeTo: baseUrl)
         }
-        if let tocUrl = try await evaluateOptional(rule.tocUrl, input: detailInput, context: ctx), !tocUrl.isEmpty {
+        if let tocUrl = try await evaluateFirstOptional(rule.tocUrl, input: detailInput, context: &ctx), !tocUrl.isEmpty {
             updated.tocUrl = PureReadURLTemplateEngine.resolveURL(tocUrl, relativeTo: baseUrl)
         }
-        return updated
+        if !ctx.variables.isEmpty {
+            PureReadJSCacheStore.shared.mergeBookVariables(ctx.variables, for: book.bookUrl)
+        }
+        return (updated, ctx.variables)
     }
 
     /// 拉取并解析目录列表（支持多页目录 `nextTocUrl`、卷标题 `isVolume`、去重与稳定重排索引）。
@@ -1029,10 +1418,12 @@ public final class PureReadBookSourceService: Sendable {
 
         var startURL = book.tocUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedBookURL = book.bookUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        var inheritedVariables: [String: String] = PureReadJSCacheStore.shared.getBookVariables(bookUrl: book.bookUrl)
         if (startURL.isEmpty || startURL == normalizedBookURL),
            let tocRule = source.ruleBookInfo?.tocUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
            !tocRule.isEmpty {
-            if let detailed = try? await fetchBookDetail(book: book, source: source) {
+            if let (detailed, detailVars) = try? await fetchBookDetailWithVariables(book: book, source: source) {
+                for (k, v) in detailVars { inheritedVariables[k] = v }
                 let resolvedToc = detailed.tocUrl.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !resolvedToc.isEmpty {
                     startURL = resolvedToc
@@ -1049,47 +1440,77 @@ public final class PureReadBookSourceService: Sendable {
         var seenChapterURLs: Set<String> = []
         let maxPages = 20
         var pageCount = 0
+        let hasChapterUrlRule = !(rule.chapterUrl?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
 
         while !queue.isEmpty && pageCount < maxPages {
             try Task.checkCancellation()
             let currentURL = queue.removeFirst()
             pageCount += 1
 
-            let resolvedCurrentURL = try await resolveRequestTemplate(
+            let (resolvedCurrentURL, pageVars) = try await resolveRequestTemplateWithVariables(
                 currentURL,
                 source: source,
-                book: book
+                book: book,
+                extraVariables: inheritedVariables
+            )
+            inheritedVariables = pageVars
+            let sourceHeaders = await resolveSourceHeaders(
+                source.header,
+                source: source,
+                baseUrl: source.bookSourceUrl,
+                book: book,
+                variables: inheritedVariables
             )
             var request = try PureReadURLTemplateEngine.buildRequest(
                 template: resolvedCurrentURL,
                 baseUrl: source.bookSourceUrl,
-                scopeID: source.bookSourceUrl
+                scopeID: source.bookSourceUrl,
+                defaultHeaders: sourceHeaders
             )
-            Self.applySourceHeaders(source.header, to: &request.urlRequest)
             Self.applyRequestTimeout(
                 &request,
                 defaultSeconds: Self.usesJavaScriptRules(for: source) ? 25 : 15
             )
-            let response = try await transport.send(request)
+            let rawTocResponse = try await sendOrRender(request)
+            let response = await applyLoginCheckIfNeeded(
+                rawTocResponse,
+                source: source,
+                book: book,
+                variables: inheritedVariables
+            )
             let finalURL = response.finalURL.absoluteString
             guard visited.insert(finalURL).inserted else { continue }
 
-            let ctx = PureReadJSContext(baseUrl: finalURL, source: source, book: book)
-            let rawItems = try await ruleEngine.evaluateList(rule: listRule, input: response.decodedText, context: ctx)
+            var ctx = PureReadJSContext(baseUrl: finalURL, source: source, book: book, variables: inheritedVariables)
+            let (rawItems, afterListVars) = try await ruleEngine.evaluateListWithVariables(
+                rule: listRule,
+                input: response.decodedText,
+                context: ctx
+            )
+            ctx.variables = afterListVars
+            if !afterListVars.isEmpty {
+                PureReadJSCacheStore.shared.mergeBookVariables(afterListVars, for: book.bookUrl)
+            }
 
             for itemHTML in rawItems {
-                let title = try await evaluateOptional(rule.chapterName, input: itemHTML, context: ctx) ?? ""
+                var itemCtx = ctx
+                let title = try await evaluateOptional(rule.chapterName, input: itemHTML, context: &itemCtx) ?? ""
                 guard !title.isEmpty else { continue }
-                let rawUrl = try await evaluateOptional(rule.chapterUrl, input: itemHTML, context: ctx) ?? ""
+                let rawUrl = try await evaluateFirstOptional(rule.chapterUrl, input: itemHTML, context: &itemCtx) ?? ""
                 let isVolumeFlag: Bool
                 if let volRule = rule.isVolume, !volRule.isEmpty,
-                   let volVal = try await evaluateOptional(volRule, input: itemHTML, context: ctx)?.lowercased() {
+                   let volVal = try await evaluateOptional(volRule, input: itemHTML, context: &itemCtx)?.lowercased() {
                     isVolumeFlag = !["", "0", "false", "no", "否"].contains(volVal)
-                } else {
+                } else if hasChapterUrlRule {
                     isVolumeFlag = rawUrl.isEmpty
+                } else {
+                    // 未声明 `chapterUrl` 的单页文章/诗词源，章节即当前页本身，不得误标为不可读卷标题
+                    isVolumeFlag = false
                 }
                 let resolvedUrl: String
-                if rawUrl.isEmpty || rawUrl.lowercased().hasPrefix("javascript:") {
+                if !hasChapterUrlRule {
+                    resolvedUrl = chapters.isEmpty ? finalURL : "\(finalURL)#ch-\(chapters.count)"
+                } else if rawUrl.isEmpty || rawUrl.lowercased().hasPrefix("javascript:") {
                     resolvedUrl = "\(finalURL)#vol-\(chapters.count)"
                 } else {
                     resolvedUrl = PureReadURLTemplateEngine.resolveURL(rawUrl, relativeTo: finalURL)
@@ -1158,23 +1579,53 @@ public final class PureReadBookSourceService: Sendable {
             guard visited.insert(pageURL).inserted else { continue }
             pageCount += 1
 
-            let resolvedPageURL = try await resolveRequestTemplate(
+            let persistedBookVars = PureReadJSCacheStore.shared.getBookVariables(bookUrl: book.bookUrl)
+            let (resolvedPageURL, pageVars) = try await resolveRequestTemplateWithVariables(
                 pageURL,
                 source: source,
                 book: book,
-                chapter: chapter
+                chapter: chapter,
+                extraVariables: persistedBookVars
+            )
+            let sourceHeaders = await resolveSourceHeaders(
+                source.header,
+                source: source,
+                baseUrl: source.bookSourceUrl,
+                book: book,
+                chapter: chapter,
+                variables: pageVars
             )
             var request = try PureReadURLTemplateEngine.buildRequest(
                 template: resolvedPageURL,
                 baseUrl: source.bookSourceUrl,
-                scopeID: source.bookSourceUrl
+                scopeID: source.bookSourceUrl,
+                defaultHeaders: sourceHeaders
             )
-            Self.applySourceHeaders(source.header, to: &request.urlRequest)
+            if let ruleWebJs = rule.webJs?.trimmingCharacters(in: .whitespacesAndNewlines), !ruleWebJs.isEmpty {
+                request.webJs = ruleWebJs
+                request.useWebView = true
+            }
+            if let ruleSourceRegex = rule.sourceRegex?.trimmingCharacters(in: .whitespacesAndNewlines), !ruleSourceRegex.isEmpty {
+                request.sourceRegex = ruleSourceRegex
+                request.useWebView = true
+            }
             Self.applyRequestTimeout(
                 &request,
                 defaultSeconds: Self.usesJavaScriptRules(for: source) ? 35 : 15
             )
-            let response = try await chapterPageRequests.send(request, through: transport)
+            let rawChapterResponse: PureReadHTTPResponse
+            if request.useWebView || request.webJs != nil || request.sourceRegex != nil {
+                rawChapterResponse = try await sendOrRender(request)
+            } else {
+                rawChapterResponse = try await chapterPageRequests.send(request, through: transport)
+            }
+            let response = await applyLoginCheckIfNeeded(
+                rawChapterResponse,
+                source: source,
+                book: book,
+                chapter: chapter,
+                variables: pageVars
+            )
             let finalURL = response.finalURL.absoluteString
             if finalURL != pageURL {
                 if let stopURL, !stopURL.isEmpty, finalURL == stopURL { break }
@@ -1185,10 +1636,11 @@ public final class PureReadBookSourceService: Sendable {
                 baseUrl: finalURL,
                 source: source,
                 book: book,
-                chapter: chapter
+                chapter: chapter,
+                variables: pageVars
             )
             let rawPage = try await ruleEngine.evaluateString(rule: contentRule, input: response.decodedText, context: ctx)
-            let cleanedPage = Self.cleanHTMLContentIfNeeded(rawPage)
+            let cleanedPage = Self.cleanHTMLContentIfNeeded(rawPage, baseURL: finalURL)
             if !cleanedPage.isEmpty {
                 pageTexts.append(cleanedPage)
             }
@@ -1212,7 +1664,17 @@ public final class PureReadBookSourceService: Sendable {
 
         var text = pageTexts.joined(separator: "\n")
         if let regexRule = rule.replaceRegex, !regexRule.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            text = Self.applyContentReplaceRegex(regexRule, to: text)
+            let trimmedReplace = regexRule.trimmingCharacters(in: .whitespacesAndNewlines)
+            let lowerReplace = trimmedReplace.lowercased()
+            if lowerReplace.hasPrefix("@js:") || (lowerReplace.contains("<js>") && lowerReplace.contains("</js>")) {
+                let ctx = PureReadJSContext(baseUrl: chapter.url, source: source, book: book, chapter: chapter)
+                if let replaced = try? await ruleEngine.evaluateString(rule: trimmedReplace, input: text, context: ctx),
+                   !replaced.isEmpty {
+                    text = replaced
+                }
+            } else {
+                text = Self.applyContentReplaceRegex(trimmedReplace, to: text)
+            }
         }
         for replaceRule in replaceRules where replaceRule.isEnabled && replaceRule.scopeContent {
             if replaceRule.matchesScope(bookName: book.name, sourceUrl: source.bookSourceUrl) {
@@ -1236,28 +1698,125 @@ public final class PureReadBookSourceService: Sendable {
         return false
     }
 
+    private func resolveSourceHeaders(
+        _ rawHeader: String?,
+        source: PureReadBookSource,
+        baseUrl: String? = nil,
+        key: String? = nil,
+        page: Int = 1,
+        book: PureReadBook? = nil,
+        chapter: PureReadChapter? = nil,
+        variables: [String: String] = [:]
+    ) async -> [String: String] {
+        var headers: [String: String] = [:]
+        if let rawHeader {
+            var trimmed = rawHeader.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                let lower = trimmed.lowercased()
+                if lower.hasPrefix("@js:") || (lower.contains("<js>") && lower.contains("</js>")) || trimmed.contains("{{") {
+                    let ctx = PureReadJSContext(
+                        baseUrl: baseUrl ?? source.bookSourceUrl,
+                        key: key,
+                        page: page,
+                        source: source,
+                        book: book,
+                        chapter: chapter,
+                        variables: variables
+                    )
+                    if let evaluated = try? await ruleEngine.evaluateString(rule: trimmed, input: "", context: ctx),
+                       !evaluated.isEmpty {
+                        trimmed = evaluated
+                    } else {
+                        trimmed = ""
+                    }
+                }
+                if !trimmed.isEmpty, let dict = PureReadURLTemplateEngine.parseLenientJSONObject(trimmed) {
+                    for (k, v) in dict {
+                        let s = v.stringValue
+                        if !s.isEmpty { headers[k] = s }
+                    }
+                }
+            }
+        }
+        // 自动叠加通过 `source.putLoginHeader(...)` 或登录弹窗持久化的认证头（优先级高于书源静态默认头）
+        let authHeaders = authStore.loginHeaderMap(for: source.bookSourceUrl)
+        for (k, v) in authHeaders where !v.isEmpty {
+            headers[k] = v
+        }
+        return headers
+    }
+
+    private static func enrichedFailureDetail(error: Error, source: PureReadBookSource) -> String {
+        let raw = error.localizedDescription
+        let lower = raw.lowercased()
+        if lower.contains("packages") || lower.contains("javaimporter") || lower.contains("javax") {
+            return "依赖 Android Rhino JVM 扩展，iOS 暂不支持（\(raw)）"
+        }
+        if lower.contains("脚本执行失败") {
+            let compat = PureReadSourceCompatibilityAnalyzer.analyze(source)
+            if compat.usesRhinoJVM {
+                return "\(compat.summaryText)（\(raw)）"
+            }
+        }
+        return raw
+    }
+
     private static func applySourceHeaders(_ rawHeader: String?, to request: inout URLRequest) {
         guard let rawHeader else { return }
         let trimmed = rawHeader.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !trimmed.lowercased().hasPrefix("@js:") else { return }
-        let normalized = trimmed.replacingOccurrences(of: "'", with: "\"")
-        if let data = normalized.data(using: .utf8),
-           let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+        if let dict = PureReadURLTemplateEngine.parseLenientJSONObject(trimmed) {
             for (k, v) in dict {
-                if let str = v as? String, !str.isEmpty {
+                let str = v.stringValue
+                if !str.isEmpty, request.value(forHTTPHeaderField: k) == nil {
                     request.setValue(str, forHTTPHeaderField: k)
                 }
             }
         }
     }
 
-    /// 将 `@html` 提取的正文自动转换为干净的自然段纯文本（保留段落换行，剥离脚本与冗余标签，解码常见 HTML 实体）。
-    public static func cleanHTMLContentIfNeeded(_ raw: String) -> String {
+    private static let htmlImgTagRegex = try? NSRegularExpression(
+        pattern: #"(?is)<img\b[^>]*>"#
+    )
+    private static let htmlImgSrcAttrRegex = try? NSRegularExpression(
+        pattern: #"(?i)\b(?:data-original|data-src|data-lazy-src|src)\s*=\s*["']([^"']+)["']"#
+    )
+    private static let htmlImgAltAttrRegex = try? NSRegularExpression(
+        pattern: #"(?i)\balt\s*=\s*["']([^"']*)["']"#
+    )
+
+    /// 将 `@html` 提取的正文自动转换为干净的自然段纯文本（保留段落换行与可选章节内联插图 `[[IMG:url|alt]]`，剥离脚本与冗余标签，解码常见 HTML 实体）。
+    public static func cleanHTMLContentIfNeeded(_ raw: String, baseURL: String? = nil) -> String {
         guard raw.contains("<") || raw.contains("&") else {
             return raw.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         var s = raw
         s = s.replacingOccurrences(of: #"(?is)<(script|style)[^>]*>.*?</\1>"#, with: "", options: .regularExpression)
+        if let baseURL, !baseURL.isEmpty, s.range(of: "<img", options: .caseInsensitive) != nil,
+           let imgRegex = htmlImgTagRegex, let srcRegex = htmlImgSrcAttrRegex {
+            let ns = s as NSString
+            let matches = imgRegex.matches(in: s, range: NSRange(location: 0, length: ns.length))
+            for m in matches.reversed() {
+                let tag = ns.substring(with: m.range)
+                let tagNS = tag as NSString
+                let fullTagRange = NSRange(location: 0, length: tagNS.length)
+                guard let srcMatch = srcRegex.firstMatch(in: tag, range: fullTagRange),
+                      srcMatch.numberOfRanges > 1 else { continue }
+                let rawSrc = tagNS.substring(with: srcMatch.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !rawSrc.isEmpty, !rawSrc.lowercased().hasPrefix("data:") else { continue }
+                let resolved = PureReadURLTemplateEngine.resolveURL(rawSrc, relativeTo: baseURL)
+                guard resolved.lowercased().hasPrefix("http://") || resolved.lowercased().hasPrefix("https://") else { continue }
+                var alt = ""
+                if let altMatch = htmlImgAltAttrRegex?.firstMatch(in: tag, range: fullTagRange),
+                   altMatch.numberOfRanges > 1 {
+                    alt = tagNS.substring(with: altMatch.range(at: 1))
+                        .replacingOccurrences(of: "]", with: "")
+                        .replacingOccurrences(of: "|", with: " ")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                s = (s as NSString).replacingCharacters(in: m.range, with: "\n[[IMG:\(resolved)|\(alt)]]\n")
+            }
+        }
         s = s.replacingOccurrences(of: #"(?i)<br\s*/?>"#, with: "\n", options: .regularExpression)
         s = s.replacingOccurrences(of: #"(?i)</(p|div|li|h[1-6]|tr)>"#, with: "\n", options: .regularExpression)
         s = s.replacingOccurrences(of: #"(?i)<(p|div)(\s+[^>]*)?>"#, with: "\n", options: .regularExpression)
@@ -1279,91 +1838,125 @@ public final class PureReadBookSourceService: Sendable {
     }
 
     private static func applyContentReplaceRegex(_ rule: String, to text: String) -> String {
-        let trimmed = rule.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.hasPrefix("##") else { return text }
-        let parts = trimmed.dropFirst(2).components(separatedBy: "##")
-        guard let pattern = parts.first, !pattern.isEmpty,
-              let regex = try? NSRegularExpression(pattern: pattern, options: []) else {
-            return text
+        var result = text
+        let lines = rule.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        for line in lines {
+            guard line.hasPrefix("##") else { continue }
+            let parts = line.dropFirst(2).components(separatedBy: "##")
+            guard let pattern = parts.first, !pattern.isEmpty,
+                  let regex = try? NSRegularExpression(pattern: pattern, options: []) else {
+                continue
+            }
+            let replacement = parts.count > 1 ? parts[1] : ""
+            let range = NSRange(result.startIndex..., in: result)
+            result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: replacement)
         }
-        let replacement = parts.count > 1 ? parts[1] : ""
-        let range = NSRange(text.startIndex..., in: text)
-        return regex.stringByReplacingMatches(in: text, range: range, withTemplate: replacement)
+        return result
     }
 
     /// 判断书源是否声明了通用段评能力。
     public static func supportsParagraphComments(source: PureReadBookSource) -> Bool {
-        source.ruleParaComments?.isConfigured == true
+        source.ruleParaComments?.isConfigured == true || source.ruleReview?.isConfigured == true
     }
 
-    /// 拉取整章段评角标汇总（带内存缓存，书源无关）。
+    /// 拉取整章段评角标汇总（带内存缓存，原生支持 `ruleParaComments` 并兼容社区 Legado `ruleReview`）。
     public func fetchParagraphCommentSummary(
         chapter: PureReadChapter,
         book: PureReadBook,
         source: PureReadBookSource,
         forceRefresh: Bool = false
     ) async throws -> PureReadParagraphCommentSummary {
-        guard let rule = source.ruleParaComments,
-              let template = rule.summaryUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !template.isEmpty else {
-            return PureReadParagraphCommentSummary(chapterUrl: chapter.url)
-        }
         let cacheKey = "\(source.bookSourceUrl)|\(chapter.url)"
         if !forceRefresh, let cached = await paraCommentCache.summary(for: cacheKey) {
             return cached
         }
 
-        let expanded = Self.expandParaCommentPlaceholders(
-            template,
-            chapterUrl: chapter.url,
-            bookUrl: book.bookUrl,
-            paragraphKey: nil,
-            sort: nil,
-            cursor: nil,
-            page: 1
-        )
-        let resolvedTemplate = try await resolveRequestTemplate(
-            expanded,
-            source: source,
-            book: book,
-            chapter: chapter
-        )
-        var request = try PureReadURLTemplateEngine.buildRequest(
-            template: resolvedTemplate,
-            baseUrl: source.bookSourceUrl,
-            scopeID: source.bookSourceUrl
-        )
-        Self.applySourceHeaders(source.header, to: &request.urlRequest)
-        Self.applyRequestTimeout(&request, defaultSeconds: 25)
-        let response = try await transport.send(request)
-
-        var jsonText = response.decodedText
-        if let parser = rule.summaryParser?.trimmingCharacters(in: .whitespacesAndNewlines), !parser.isEmpty {
-            let ctx = PureReadJSContext(
-                baseUrl: response.finalURL.absoluteString,
+        if let rule = source.ruleParaComments,
+           let template = rule.summaryUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !template.isEmpty {
+            let expanded = Self.expandParaCommentPlaceholders(
+                template,
+                chapterUrl: chapter.url,
+                bookUrl: book.bookUrl,
+                paragraphKey: nil,
+                sort: nil,
+                cursor: nil,
+                page: 1
+            )
+            let (resolvedTemplate, templateVars) = try await resolveRequestTemplateWithVariables(
+                expanded,
                 source: source,
                 book: book,
                 chapter: chapter
             )
-            jsonText = try await ruleEngine.evaluateString(rule: parser, input: jsonText, context: ctx)
+            let sourceHeaders = await resolveSourceHeaders(
+                source.header,
+                source: source,
+                baseUrl: source.bookSourceUrl,
+                book: book,
+                chapter: chapter,
+                variables: templateVars
+            )
+            var request = try PureReadURLTemplateEngine.buildRequest(
+                template: resolvedTemplate,
+                baseUrl: source.bookSourceUrl,
+                scopeID: source.bookSourceUrl,
+                defaultHeaders: sourceHeaders
+            )
+            Self.applyRequestTimeout(&request, defaultSeconds: 25)
+            let rawResponse = try await sendOrRender(request)
+            let response = await applyLoginCheckIfNeeded(
+                rawResponse,
+                source: source,
+                book: book,
+                chapter: chapter,
+                variables: templateVars
+            )
+
+            var jsonText = response.decodedText
+            if let parser = rule.summaryParser?.trimmingCharacters(in: .whitespacesAndNewlines), !parser.isEmpty {
+                let ctx = PureReadJSContext(
+                    baseUrl: response.finalURL.absoluteString,
+                    source: source,
+                    book: book,
+                    chapter: chapter,
+                    variables: templateVars
+                )
+                jsonText = try await ruleEngine.evaluateString(rule: parser, input: jsonText, context: ctx)
+            }
+
+            let payloadData = try Self.unwrapGenericJSONEnvelope(jsonText)
+            struct WireSummary: Decodable {
+                let items: [PureReadParagraphCommentBadge]?
+                let totalComments: Int?
+            }
+            let decoded = try JSONDecoder().decode(WireSummary.self, from: payloadData)
+            let summary = PureReadParagraphCommentSummary(
+                chapterUrl: chapter.url,
+                items: (decoded.items ?? []).filter { $0.count > 0 },
+                totalComments: decoded.totalComments
+            )
+            await paraCommentCache.storeSummary(summary, for: cacheKey)
+            return summary
         }
 
-        let payloadData = try Self.unwrapGenericJSONEnvelope(jsonText)
-        struct WireSummary: Decodable {
-            let items: [PureReadParagraphCommentBadge]?
-            let totalComments: Int?
+        if let reviewRule = source.ruleReview, reviewRule.isConfigured {
+            let summary = try await fetchLegadoReviewSummary(
+                reviewRule: reviewRule,
+                chapter: chapter,
+                book: book,
+                source: source
+            )
+            await paraCommentCache.storeSummary(summary, for: cacheKey)
+            return summary
         }
-        let decoded = try JSONDecoder().decode(WireSummary.self, from: payloadData)
-        let summary = PureReadParagraphCommentSummary(
-            chapterUrl: chapter.url,
-            items: (decoded.items ?? []).filter { $0.count > 0 },
-            totalComments: decoded.totalComments
-        )
-        await paraCommentCache.storeSummary(summary, for: cacheKey)
-        return summary
+
+        return PureReadParagraphCommentSummary(chapterUrl: chapter.url)
     }
 
-    /// 拉取单个段落的分页段评列表（支持热门/最新切换与游标分页，带内存缓存，书源无关）。
+    /// 拉取单个段落（或 `"__chapter__"` 整章）的分页段评列表（支持热门/最新切换、游标分页及 Legado `ruleReview` 兼容）。
     public func fetchParagraphComments(
         chapter: PureReadChapter,
         book: PureReadBook,
@@ -1374,72 +1967,441 @@ public final class PureReadBookSourceService: Sendable {
         page: Int = 1,
         forceRefresh: Bool = false
     ) async throws -> PureReadParagraphCommentPage {
-        guard let rule = source.ruleParaComments,
-              let template = rule.listUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !template.isEmpty else {
-            return PureReadParagraphCommentPage(paragraphKey: paragraphKey, sort: sort)
-        }
         let normalizedCursor = cursor ?? ""
         let cacheKey = "\(source.bookSourceUrl)|\(chapter.url)|\(paragraphKey)|\(sort.rawValue)|\(normalizedCursor)|\(page)"
         if !forceRefresh, let cached = await paraCommentCache.page(for: cacheKey) {
             return cached
         }
 
-        let expanded = Self.expandParaCommentPlaceholders(
-            template,
-            chapterUrl: chapter.url,
-            bookUrl: book.bookUrl,
-            paragraphKey: paragraphKey,
-            sort: sort.rawValue,
-            cursor: normalizedCursor,
-            page: page
-        )
-        let resolvedTemplate = try await resolveRequestTemplate(
-            expanded,
-            source: source,
-            page: page,
-            book: book,
-            chapter: chapter,
-            extraVariables: [
-                "paragraphKey": paragraphKey,
+        if let rule = source.ruleParaComments,
+           let template = rule.listUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !template.isEmpty {
+            let effectiveParagraphKey = (paragraphKey == "__chapter__") ? "" : paragraphKey
+            let extraVars: [String: String] = [
+                "paragraphKey": effectiveParagraphKey,
                 "sort": sort.rawValue,
                 "cursor": normalizedCursor
             ]
+            let expanded = Self.expandParaCommentPlaceholders(
+                template,
+                chapterUrl: chapter.url,
+                bookUrl: book.bookUrl,
+                paragraphKey: effectiveParagraphKey,
+                sort: sort.rawValue,
+                cursor: normalizedCursor,
+                page: page
+            )
+            let (resolvedTemplate, templateVars) = try await resolveRequestTemplateWithVariables(
+                expanded,
+                source: source,
+                page: page,
+                book: book,
+                chapter: chapter,
+                extraVariables: extraVars
+            )
+            let sourceHeaders = await resolveSourceHeaders(
+                source.header,
+                source: source,
+                baseUrl: source.bookSourceUrl,
+                page: page,
+                book: book,
+                chapter: chapter,
+                variables: templateVars
+            )
+            var request = try PureReadURLTemplateEngine.buildRequest(
+                template: resolvedTemplate,
+                baseUrl: source.bookSourceUrl,
+                scopeID: source.bookSourceUrl,
+                page: page,
+                defaultHeaders: sourceHeaders
+            )
+            Self.applyRequestTimeout(&request, defaultSeconds: 25)
+            let rawResponse = try await sendOrRender(request)
+            let response = await applyLoginCheckIfNeeded(
+                rawResponse,
+                source: source,
+                page: page,
+                book: book,
+                chapter: chapter,
+                variables: templateVars
+            )
+
+            var jsonText = response.decodedText
+            if let parser = rule.listParser?.trimmingCharacters(in: .whitespacesAndNewlines), !parser.isEmpty {
+                let ctx = PureReadJSContext(
+                    baseUrl: response.finalURL.absoluteString,
+                    page: page,
+                    source: source,
+                    book: book,
+                    chapter: chapter,
+                    variables: templateVars
+                )
+                jsonText = try await ruleEngine.evaluateString(rule: parser, input: jsonText, context: ctx)
+            }
+
+            let payloadData = try Self.unwrapGenericJSONEnvelope(jsonText)
+            var decoded = try JSONDecoder().decode(PureReadParagraphCommentPage.self, from: payloadData)
+            if decoded.paragraphKey.isEmpty {
+                decoded.paragraphKey = paragraphKey
+            }
+            await paraCommentCache.storePage(decoded, for: cacheKey)
+            return decoded
+        }
+
+        if let reviewRule = source.ruleReview, reviewRule.isConfigured {
+            let decoded = try await fetchLegadoReviewComments(
+                reviewRule: reviewRule,
+                chapter: chapter,
+                book: book,
+                source: source,
+                paragraphKey: paragraphKey,
+                sort: sort,
+                cursor: normalizedCursor,
+                page: page
+            )
+            await paraCommentCache.storePage(decoded, for: cacheKey)
+            return decoded
+        }
+
+        return PureReadParagraphCommentPage(paragraphKey: paragraphKey, sort: sort)
+    }
+
+    private func fetchLegadoReviewSummary(
+        reviewRule: PureReadLegadoReviewRule,
+        chapter: PureReadChapter,
+        book: PureReadBook,
+        source: PureReadBookSource
+    ) async throws -> PureReadParagraphCommentSummary {
+        guard let rawTemplate = reviewRule.reviewUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawTemplate.isEmpty else {
+            return PureReadParagraphCommentSummary(chapterUrl: chapter.url)
+        }
+        let expanded = Self.expandParaCommentPlaceholders(
+            rawTemplate,
+            chapterUrl: chapter.url,
+            bookUrl: book.bookUrl,
+            paragraphKey: nil,
+            sort: nil,
+            cursor: nil,
+            page: 1
+        )
+        let (resolvedTemplate, templateVars) = try await resolveRequestTemplateWithVariables(
+            expanded,
+            source: source,
+            book: book,
+            chapter: chapter
+        )
+        let sourceHeaders = await resolveSourceHeaders(
+            source.header,
+            source: source,
+            baseUrl: source.bookSourceUrl,
+            book: book,
+            chapter: chapter,
+            variables: templateVars
         )
         var request = try PureReadURLTemplateEngine.buildRequest(
             template: resolvedTemplate,
             baseUrl: source.bookSourceUrl,
             scopeID: source.bookSourceUrl,
+            defaultHeaders: sourceHeaders
+        )
+        Self.applyRequestTimeout(&request, defaultSeconds: 25)
+        let rawResponse = try await sendOrRender(request)
+        let response = await applyLoginCheckIfNeeded(
+            rawResponse,
+            source: source,
+            book: book,
+            chapter: chapter,
+            variables: templateVars
+        )
+        let body = response.decodedText
+        let ctx = PureReadJSContext(
+            baseUrl: response.finalURL.absoluteString,
+            source: source,
+            book: book,
+            chapter: chapter,
+            variables: templateVars
+        )
+
+        var badges: [PureReadParagraphCommentBadge] = []
+        if let listRule = reviewRule.listRule?.trimmingCharacters(in: .whitespacesAndNewlines), !listRule.isEmpty {
+            let items = (try? await ruleEngine.evaluateList(rule: listRule, input: body, context: ctx)) ?? []
+            for (idx, itemRaw) in items.enumerated() {
+                var itemCtx = ctx
+                let idxStr = try? await evaluateOptional(reviewRule.paragraphIndexRule, input: itemRaw, context: &itemCtx)
+                let cntStr = try? await evaluateOptional(reviewRule.countRule, input: itemRaw, context: &itemCtx)
+                let pIdx = idxStr.flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? idx
+                let count = cntStr.flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 1
+                if count > 0, pIdx >= 0 {
+                    badges.append(PureReadParagraphCommentBadge(
+                        paragraphIndex: pIdx,
+                        paragraphKey: String(pIdx),
+                        count: count,
+                        isHot: count >= 20
+                    ))
+                }
+            }
+        } else if let arrayObjects = Self.extractCandidateJSONObjectArray(from: body) {
+            for (fallbackIdx, dict) in arrayObjects.enumerated() {
+                let pIdx = Self.flexibleInt(dict["paragraphIndex"] ?? dict["idx"] ?? dict["index"] ?? dict["paragraph_id"] ?? dict["segmentId"])
+                let pKey = (dict["paragraphKey"] as? String)
+                    ?? (dict["quoteId"] as? String)
+                    ?? (dict["reviewId"] as? String)
+                    ?? pIdx.map(String.init)
+                    ?? String(fallbackIdx)
+                let count = Self.flexibleInt(dict["count"] ?? dict["commentCount"] ?? dict["reviewCount"] ?? dict["num"]) ?? 1
+                if let resolvedIdx = pIdx, resolvedIdx >= 0, count > 0 {
+                    badges.append(PureReadParagraphCommentBadge(
+                        paragraphIndex: resolvedIdx,
+                        paragraphKey: pKey,
+                        count: count,
+                        isHot: (dict["isHot"] as? Bool) ?? (count >= 20),
+                        hasAuthorComment: (dict["hasAuthorComment"] as? Bool) ?? false,
+                        quotePreview: (dict["quotePreview"] as? String) ?? (dict["quote"] as? String),
+                        topCommentPreview: (dict["topCommentPreview"] as? String) ?? (dict["content"] as? String)
+                    ))
+                }
+            }
+            if badges.isEmpty && !arrayObjects.isEmpty {
+                return PureReadParagraphCommentSummary(
+                    chapterUrl: chapter.url,
+                    items: [],
+                    totalComments: arrayObjects.count
+                )
+            }
+        } else if let contentRule = reviewRule.contentRule, !contentRule.isEmpty {
+            let contents = (try? await ruleEngine.evaluateList(rule: contentRule, input: body, context: ctx)) ?? []
+            if !contents.isEmpty {
+                return PureReadParagraphCommentSummary(
+                    chapterUrl: chapter.url,
+                    items: [],
+                    totalComments: contents.count
+                )
+            }
+        }
+
+        let total = badges.reduce(0) { $0 + $1.count }
+        return PureReadParagraphCommentSummary(
+            chapterUrl: chapter.url,
+            items: badges,
+            totalComments: total > 0 ? total : nil
+        )
+    }
+
+    private func fetchLegadoReviewComments(
+        reviewRule: PureReadLegadoReviewRule,
+        chapter: PureReadChapter,
+        book: PureReadBook,
+        source: PureReadBookSource,
+        paragraphKey: String,
+        sort: PureReadParagraphCommentSort,
+        cursor: String,
+        page: Int
+    ) async throws -> PureReadParagraphCommentPage {
+        let rawTemplate: String? = {
+            if paragraphKey == "__chapter__" {
+                let r = reviewRule.reviewUrl?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let q = reviewRule.reviewQuoteUrl?.trimmingCharacters(in: .whitespacesAndNewlines)
+                return (r?.isEmpty == false) ? r : q
+            } else {
+                let q = reviewRule.reviewQuoteUrl?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let r = reviewRule.reviewUrl?.trimmingCharacters(in: .whitespacesAndNewlines)
+                return (q?.isEmpty == false) ? q : r
+            }
+        }()
+        guard let template = rawTemplate, !template.isEmpty else {
+            return PureReadParagraphCommentPage(paragraphKey: paragraphKey, sort: sort)
+        }
+        let effectiveKey = (paragraphKey == "__chapter__") ? "" : paragraphKey
+        let extraVars: [String: String] = [
+            "paragraphKey": effectiveKey,
+            "quoteId": effectiveKey,
+            "sort": sort.rawValue,
+            "cursor": cursor
+        ]
+        let expanded = Self.expandParaCommentPlaceholders(
+            template,
+            chapterUrl: chapter.url,
+            bookUrl: book.bookUrl,
+            paragraphKey: effectiveKey,
+            sort: sort.rawValue,
+            cursor: cursor,
             page: page
         )
-        Self.applySourceHeaders(source.header, to: &request.urlRequest)
+        .replacingOccurrences(of: "{{quoteId}}", with: effectiveKey)
+        let (resolvedTemplate, templateVars) = try await resolveRequestTemplateWithVariables(
+            expanded,
+            source: source,
+            page: page,
+            book: book,
+            chapter: chapter,
+            extraVariables: extraVars
+        )
+        let sourceHeaders = await resolveSourceHeaders(
+            source.header,
+            source: source,
+            baseUrl: source.bookSourceUrl,
+            page: page,
+            book: book,
+            chapter: chapter,
+            variables: templateVars
+        )
+        var request = try PureReadURLTemplateEngine.buildRequest(
+            template: resolvedTemplate,
+            baseUrl: source.bookSourceUrl,
+            scopeID: source.bookSourceUrl,
+            page: page,
+            defaultHeaders: sourceHeaders
+        )
         Self.applyRequestTimeout(&request, defaultSeconds: 25)
-        let response = try await transport.send(request)
+        let rawResponse = try await sendOrRender(request)
+        let response = await applyLoginCheckIfNeeded(
+            rawResponse,
+            source: source,
+            page: page,
+            book: book,
+            chapter: chapter,
+            variables: templateVars
+        )
+        let body = response.decodedText
+        let baseUrl = response.finalURL.absoluteString
+        let ctx = PureReadJSContext(
+            baseUrl: baseUrl,
+            page: page,
+            source: source,
+            book: book,
+            chapter: chapter,
+            variables: templateVars
+        )
 
-        var jsonText = response.decodedText
-        if let parser = rule.listParser?.trimmingCharacters(in: .whitespacesAndNewlines), !parser.isEmpty {
-            let ctx = PureReadJSContext(
-                baseUrl: response.finalURL.absoluteString,
-                page: page,
-                source: source,
-                book: book,
-                chapter: chapter,
-                variables: [
-                    "paragraphKey": paragraphKey,
-                    "sort": sort.rawValue,
-                    "cursor": normalizedCursor
-                ]
-            )
-            jsonText = try await ruleEngine.evaluateString(rule: parser, input: jsonText, context: ctx)
+        var comments: [PureReadParagraphComment] = []
+        if let listRule = reviewRule.listRule?.trimmingCharacters(in: .whitespacesAndNewlines), !listRule.isEmpty {
+            let items = (try? await ruleEngine.evaluateList(rule: listRule, input: body, context: ctx)) ?? []
+            for (idx, itemRaw) in items.enumerated() {
+                var itemCtx = ctx
+                guard let content = try? await evaluateOptional(reviewRule.contentRule, input: itemRaw, context: &itemCtx),
+                      !content.isEmpty else { continue }
+                let author = (try? await evaluateOptional(reviewRule.authorRule, input: itemRaw, context: &itemCtx)) ?? "书友"
+                let avatarRaw = try? await evaluateFirstOptional(reviewRule.avatarRule, input: itemRaw, context: &itemCtx)
+                let avatar = avatarRaw.map { PureReadURLTemplateEngine.resolveURL($0, relativeTo: baseUrl) }
+                let postTime = try? await evaluateOptional(reviewRule.postTimeRule, input: itemRaw, context: &itemCtx)
+                let likeCount = (try? await evaluateOptional(reviewRule.likeCountRule, input: itemRaw, context: &itemCtx))
+                    .flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 0
+                let replyCount = (try? await evaluateOptional(reviewRule.replyCountRule, input: itemRaw, context: &itemCtx))
+                    .flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 0
+                comments.append(PureReadParagraphComment(
+                    id: "\(page)-\(idx)-\(content.hashValue)",
+                    authorName: author,
+                    authorAvatarURL: avatar,
+                    content: content,
+                    likeCount: likeCount,
+                    replyCount: replyCount,
+                    timeDisplay: postTime
+                ))
+            }
+        } else if let arrayObjects = Self.extractCandidateJSONObjectArray(from: body) {
+            for (idx, dict) in arrayObjects.enumerated() {
+                let content = ((dict["content"] as? String)
+                    ?? (dict["text"] as? String)
+                    ?? (dict["body"] as? String)
+                    ?? (dict["review"] as? String)
+                    ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !content.isEmpty else { continue }
+                let id = (dict["id"] as? String)
+                    ?? Self.flexibleInt(dict["id"] ?? dict["reviewId"] ?? dict["commentId"]).map(String.init)
+                    ?? "\(page)-\(idx)-\(content.hashValue)"
+                let userDict = dict["user"] as? [String: Any] ?? dict["author"] as? [String: Any]
+                let author = (dict["authorName"] as? String)
+                    ?? (dict["nickName"] as? String)
+                    ?? (dict["nickname"] as? String)
+                    ?? (dict["userName"] as? String)
+                    ?? (userDict?["name"] as? String)
+                    ?? (userDict?["nickname"] as? String)
+                    ?? "书友"
+                let avatar = (dict["avatarURL"] as? String)
+                    ?? (dict["avatarUrl"] as? String)
+                    ?? (dict["avatar"] as? String)
+                    ?? (userDict?["avatar"] as? String)
+                let likeCount = Self.flexibleInt(dict["likeCount"] ?? dict["voteCount"] ?? dict["upCount"] ?? dict["likes"]) ?? 0
+                let replyCount = Self.flexibleInt(dict["replyCount"] ?? dict["subCommentCount"] ?? dict["repliesCount"]) ?? 0
+                let timeDisplay = (dict["timeDisplay"] as? String)
+                    ?? (dict["postTime"] as? String)
+                    ?? (dict["createTime"] as? String)
+                let badges = ((dict["isAuthor"] as? Bool) == true) ? ["作者"] : []
+                comments.append(PureReadParagraphComment(
+                    id: id,
+                    authorName: author,
+                    authorAvatarURL: avatar,
+                    authorBadges: badges,
+                    content: content,
+                    likeCount: likeCount,
+                    replyCount: replyCount,
+                    timeDisplay: timeDisplay
+                ))
+            }
+        } else if let contentRule = reviewRule.contentRule, !contentRule.isEmpty {
+            let contents = (try? await ruleEngine.evaluateList(rule: contentRule, input: body, context: ctx)) ?? []
+            let authors: [String] = if let r = reviewRule.authorRule, !r.isEmpty {
+                (try? await ruleEngine.evaluateList(rule: r, input: body, context: ctx)) ?? []
+            } else { [] }
+            let avatars: [String] = if let r = reviewRule.avatarRule, !r.isEmpty {
+                (try? await ruleEngine.evaluateList(rule: r, input: body, context: ctx)) ?? []
+            } else { [] }
+            let times: [String] = if let r = reviewRule.postTimeRule, !r.isEmpty {
+                (try? await ruleEngine.evaluateList(rule: r, input: body, context: ctx)) ?? []
+            } else { [] }
+            for (idx, text) in contents.enumerated() {
+                let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !cleaned.isEmpty else { continue }
+                comments.append(PureReadParagraphComment(
+                    id: "\(page)-\(idx)-\(cleaned.hashValue)",
+                    authorName: idx < authors.count && !authors[idx].isEmpty ? authors[idx] : "书友",
+                    authorAvatarURL: idx < avatars.count && !avatars[idx].isEmpty ? PureReadURLTemplateEngine.resolveURL(avatars[idx], relativeTo: baseUrl) : nil,
+                    content: cleaned,
+                    timeDisplay: idx < times.count ? times[idx] : nil
+                ))
+            }
         }
 
-        let payloadData = try Self.unwrapGenericJSONEnvelope(jsonText)
-        var decoded = try JSONDecoder().decode(PureReadParagraphCommentPage.self, from: payloadData)
-        if decoded.paragraphKey.isEmpty {
-            decoded.paragraphKey = paragraphKey
+        return PureReadParagraphCommentPage(
+            paragraphKey: paragraphKey,
+            totalCount: comments.count,
+            sort: sort,
+            hasMore: false,
+            comments: comments
+        )
+    }
+
+    private static func extractCandidateJSONObjectArray(from raw: String) -> [[String: Any]]? {
+        guard let data = raw.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) else {
+            return nil
         }
-        await paraCommentCache.storePage(decoded, for: cacheKey)
-        return decoded
+        if let arr = json as? [[String: Any]] {
+            return arr
+        }
+        if let dict = json as? [String: Any] {
+            for key in ["items", "comments", "reviews", "list", "data", "records", "rows"] {
+                if let arr = dict[key] as? [[String: Any]] {
+                    return arr
+                }
+                if let inner = dict[key] as? [String: Any] {
+                    for subKey in ["items", "comments", "reviews", "list", "records", "rows"] {
+                        if let arr = inner[subKey] as? [[String: Any]] {
+                            return arr
+                        }
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func flexibleInt(_ raw: Any?) -> Int? {
+        if let i = raw as? Int { return i }
+        if let n = raw as? NSNumber { return n.intValue }
+        if let s = raw as? String { return Int(s.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        return nil
     }
 
     private static func expandParaCommentPlaceholders(
@@ -1500,13 +2462,33 @@ public final class PureReadBookSourceService: Sendable {
         chapter: PureReadChapter? = nil,
         extraVariables: [String: String] = [:]
     ) async throws -> String {
-        let trimmed = template.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return trimmed }
-        let lower = trimmed.lowercased()
-        let hasJS = lower.hasPrefix("@js:") || (lower.contains("<js>") && lower.contains("</js>"))
-        guard hasJS else { return trimmed }
+        let (resolved, _) = try await resolveRequestTemplateWithVariables(
+            template,
+            source: source,
+            baseUrl: baseUrl,
+            key: key,
+            page: page,
+            book: book,
+            chapter: chapter,
+            extraVariables: extraVariables
+        )
+        return resolved
+    }
 
-        let ctx = PureReadJSContext(
+    private func resolveRequestTemplateWithVariables(
+        _ template: String,
+        source: PureReadBookSource,
+        baseUrl: String? = nil,
+        key: String? = nil,
+        page: Int = 1,
+        book: PureReadBook? = nil,
+        chapter: PureReadChapter? = nil,
+        extraVariables: [String: String] = [:]
+    ) async throws -> (String, [String: String]) {
+        let trimmed = template.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return (trimmed, extraVariables) }
+
+        var ctx = PureReadJSContext(
             baseUrl: baseUrl ?? source.bookSourceUrl,
             key: key,
             page: page,
@@ -1515,8 +2497,143 @@ public final class PureReadBookSourceService: Sendable {
             chapter: chapter,
             variables: extraVariables
         )
-        let evaluated = try await ruleEngine.evaluateString(rule: trimmed, input: "", context: ctx)
-        return evaluated.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let lower = trimmed.lowercased()
+
+        // 1. 纯脚本模板（以 `@js:` 或 `<js>` 开头）
+        if lower.hasPrefix("@js:") || lower.hasPrefix("<js>") {
+            let (items, vars) = try await ruleEngine.evaluateListWithVariables(
+                rule: trimmed,
+                input: "",
+                context: ctx,
+                preferStringJSInput: true
+            )
+            return (items.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines), vars)
+        }
+
+        // 2. 尾随 `@js:` 或 `<js>...</js>` 的 URL 模板（如 `https://host/search?q={{key}}\n@js:java.put('k',key);result`）
+        if let atJSRange = trimmed.range(of: "@js:", options: .caseInsensitive) {
+            let prefixURL = String(trimmed[..<atJSRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let script = String(trimmed[atJSRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let (expandedPrefix, prefixVars) = try await expandDynamicMustachesInURL(prefixURL, context: ctx)
+            ctx.variables = prefixVars
+            let (items, vars) = try await ruleEngine.evaluateListWithVariables(
+                rule: "@js:" + script,
+                input: expandedPrefix,
+                context: ctx,
+                preferStringJSInput: true
+            )
+            return (items.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines), vars)
+        }
+        if let jsOpen = trimmed.range(of: "<js>", options: .caseInsensitive),
+           let jsClose = trimmed.range(of: "</js>", options: .caseInsensitive, range: jsOpen.upperBound..<trimmed.endIndex) {
+            let prefixURL = String(trimmed[..<jsOpen.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let script = String(trimmed[jsOpen.upperBound..<jsClose.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let suffix = String(trimmed[jsClose.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let (expandedPrefix, prefixVars) = try await expandDynamicMustachesInURL(prefixURL, context: ctx)
+            ctx.variables = prefixVars
+            let (items, vars) = try await ruleEngine.evaluateListWithVariables(
+                rule: "@js:" + script,
+                input: expandedPrefix,
+                context: ctx,
+                preferStringJSInput: true
+            )
+            let evaluated = items.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            return (suffix.isEmpty ? evaluated : evaluated + suffix, vars)
+        }
+
+        // 3. URL 模板中的动态 `{{...}}`（保留 `{{key}}` 和 `{{page}}` 交给 URLTemplateEngine 按目标字符集编码）
+        return try await expandDynamicMustachesInURL(trimmed, context: ctx)
+    }
+
+    private func expandDynamicMustachesInURL(
+        _ urlTemplate: String,
+        context: PureReadJSContext
+    ) async throws -> (String, [String: String]) {
+        guard urlTemplate.contains("{{") && urlTemplate.contains("}}") else {
+            return (urlTemplate, context.variables)
+        }
+        var mutableContext = context
+        var out = ""
+        var cursor = urlTemplate.startIndex
+        while cursor < urlTemplate.endIndex {
+            guard let open = urlTemplate.range(of: "{{", range: cursor..<urlTemplate.endIndex),
+                  let close = urlTemplate.range(of: "}}", range: open.upperBound..<urlTemplate.endIndex) else {
+                out.append(contentsOf: urlTemplate[cursor...])
+                break
+            }
+            out.append(contentsOf: urlTemplate[cursor..<open.lowerBound])
+            let expr = String(urlTemplate[open.upperBound..<close.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if expr == "key" || expr == "page" {
+                out.append("{{\(expr)}}")
+            } else {
+                let (items, vars) = try await ruleEngine.evaluateListWithVariables(
+                    rule: "@js:" + expr,
+                    input: "",
+                    context: mutableContext,
+                    preferStringJSInput: true
+                )
+                mutableContext.variables = vars
+                out.append(items.joined(separator: "\n"))
+            }
+            cursor = close.upperBound
+        }
+        return (out.trimmingCharacters(in: .whitespacesAndNewlines), mutableContext.variables)
+    }
+
+    private func tryParseDirectBookPage(
+        html: String,
+        finalURL: String,
+        originalURL: String?,
+        source: PureReadBookSource,
+        infoRule: PureReadBookInfoRule,
+        context: PureReadJSContext
+    ) async throws -> PureReadSearchResult? {
+        let redirected = (originalURL != nil && finalURL != originalURL)
+        let matchesPattern: Bool = {
+            guard let pattern = source.bookUrlPattern?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !pattern.isEmpty,
+                  let regex = try? NSRegularExpression(pattern: pattern, options: []) else {
+                return false
+            }
+            let range = NSRange(finalURL.startIndex..., in: finalURL)
+            return regex.firstMatch(in: finalURL, range: range) != nil
+        }()
+        guard redirected || matchesPattern else { return nil }
+
+        var ctx = context
+        var detailInput = html
+        if let initRule = infoRule.initializeRule?.trimmingCharacters(in: .whitespacesAndNewlines), !initRule.isEmpty,
+           let (initItems, initVars) = try? await ruleEngine.evaluateListWithVariables(rule: initRule, input: detailInput, context: ctx),
+           let first = initItems.first, !first.isEmpty {
+            ctx.variables = initVars
+            detailInput = first
+        }
+        guard let title = try await evaluateOptional(infoRule.name, input: detailInput, context: &ctx),
+              !title.isEmpty else {
+            return nil
+        }
+        let author = try await evaluateOptional(infoRule.author, input: detailInput, context: &ctx) ?? ""
+        let rawCover = try await evaluateFirstOptional(infoRule.coverUrl, input: detailInput, context: &ctx)
+        let cover = rawCover.map { PureReadURLTemplateEngine.resolveURL($0, relativeTo: finalURL) }
+        let intro = try await evaluateOptional(infoRule.intro, input: detailInput, context: &ctx)
+            .map { Self.cleanHTMLContentIfNeeded($0) }
+        let latest = try await evaluateOptional(infoRule.lastChapter, input: detailInput, context: &ctx)
+        let category = try await evaluateOptional(infoRule.kind, input: detailInput, context: &ctx)
+        let wordCount = try await evaluateOptional(infoRule.wordCount, input: detailInput, context: &ctx)
+
+        return PureReadSearchResult(
+            bookUrl: finalURL,
+            title: title,
+            author: author,
+            sourceID: source.bookSourceUrl,
+            sourceName: source.bookSourceName,
+            category: category,
+            wordCount: wordCount,
+            coverURL: cover,
+            intro: intro,
+            latestChapter: latest
+        )
     }
 
     private static func usesJavaScriptRules(for source: PureReadBookSource) -> Bool {
@@ -1549,10 +2666,38 @@ public final class PureReadBookSourceService: Sendable {
     private func evaluateOptional(
         _ rule: String?,
         input: String,
-        context: PureReadJSContext
+        context: inout PureReadJSContext
     ) async throws -> String? {
         guard let rule, !rule.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-        let value = try await ruleEngine.evaluateString(rule: rule, input: input, context: context)
+        let (items, vars) = try await ruleEngine.evaluateListWithVariables(
+            rule: rule,
+            input: input,
+            context: context,
+            preferStringJSInput: true
+        )
+        context.variables = vars
+        let value = items.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
         return value.isEmpty ? nil : value
+    }
+
+    /// URL 字段专用求值：取首个非空结果，避免多链接匹配时用 `\n` 拼接成含 `%0A` 的畸形 URL。
+    private func evaluateFirstOptional(
+        _ rule: String?,
+        input: String,
+        context: inout PureReadJSContext
+    ) async throws -> String? {
+        guard let rule, !rule.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        let (items, vars) = try await ruleEngine.evaluateListWithVariables(
+            rule: rule,
+            input: input,
+            context: context,
+            preferStringJSInput: true
+        )
+        context.variables = vars
+        for item in items {
+            let trimmed = item.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        return nil
     }
 }
