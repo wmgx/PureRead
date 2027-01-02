@@ -47,6 +47,7 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
     private static let autoPlayNextBookKey = "pureread.speechAutoPlayNextBook"
 
     private var isApplyingBookSpeechRate = false
+    var isApplyingTemporaryBoostRate = false
     private var engineBalancedVolumeCache: [String: Float] = [:]
 
     @Published var lastSleepTimerMinutes: Int? = {
@@ -171,12 +172,16 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
                 speechRate = clamped
                 return
             }
-            UserDefaults.standard.set(clamped, forKey: "pureread.speechRate")
-            if !isApplyingBookSpeechRate {
-                if rememberPerBookSpeechRate, let book = activeBook {
-                    savePerBookSpeechRate(clamped, for: book)
-                } else {
-                    globalDefaultSpeechRate = clamped
+            if !isApplyingTemporaryBoostRate {
+                UserDefaults.standard.set(clamped, forKey: "pureread.speechRate")
+                if !isApplyingBookSpeechRate {
+                    // 用户手动改语速时，以用户为准并取消水章临时加速恢复。
+                    temporaryRateBoost = nil
+                    if rememberPerBookSpeechRate, let book = activeBook {
+                        savePerBookSpeechRate(clamped, for: book)
+                    } else {
+                        globalDefaultSpeechRate = clamped
+                    }
                 }
             }
             if abs(clamped - oldValue) > 0.001 {
@@ -192,6 +197,14 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
             UserDefaults.standard.set(enableDialoguePitch, forKey: "pureread.enableDialoguePitch")
         }
     }
+    @Published var enableRoleVoices: Bool = PureReadRoleVoiceStorage.loadEnabled() {
+        didSet {
+            guard enableRoleVoices != oldValue else { return }
+            PureReadRoleVoiceStorage.saveEnabled(enableRoleVoices)
+            handleRoleVoiceSettingsChanged(enableChanged: true)
+        }
+    }
+    @Published var roleVoicesByEngine: [String: PureReadRoleVoiceSet] = PureReadRoleVoiceStorage.loadAll()
     @Published var sleepMinutesRemaining: Int? = nil
     @Published var lastError: String? = nil
     /// 按书籍主键（`companionBookKey`）独立保存的精读/精听配置（同书阅读与听书共用，各书互不影响）。
@@ -378,17 +391,17 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
     private var ratePrefetchDebounceTask: Task<Void, Never>?
     var prefetchCache: [Int: Data] = [:]
     var prefetchTasks: [Int: Task<Data?, Never>] = [:]
-    private typealias ChapterAudio = [Int: (text: String, rate: Double, data: Data)]
+    private typealias ChapterAudio = [Int: (text: String, rate: Double, voiceID: String?, data: Data)]
     private var nextChapterAudio: ChapterAudio = [:]
     private var nextChapterTask: Task<Void, Never>?
-    private(set) var originalSegmentTexts: [String] = []
-    private(set) var segmentChapterFractions: [Double] = []
+    var originalSegmentTexts: [String] = []
+    var segmentChapterFractions: [Double] = []
     private var currentSpokenSentenceSpans: [PureReadSentenceSpan] = []
     /// 强持有当前正在播报的系统语音对象，避免 `didFinish` 异步切回 `MainActor` 前已被系统释放导致 `nextSegment()` 失效。
     private var activeUtterance: AVSpeechUtterance?
     private var lastSynthesizerStopAt: CFAbsoluteTime = 0
-    private var activeEngine: PureReadTTSEngineConfig?
-    private var activeAPIKey: String?
+    var activeEngine: PureReadTTSEngineConfig?
+    var activeAPIKey: String?
     private(set) var generation: UInt64 = 0
     private var wasPlayingBeforeInterruption = false
     private var isAppInBackground = UIApplication.shared.applicationState == .background
@@ -404,19 +417,28 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
     var companionPreprocess: ((PureReadBook, Int, Bool, (@Sendable (PureReadChapterInsight) -> Void)?) async -> String?)?
     /// 听书翻到下一章后，在后台为刚听完的上一章生成阅读笔记（独立于 AI 朗读优化，不阻塞朗读标注）。
     var companionNotesPreprocess: ((PureReadBook, Int) async -> Void)?
+    /// 水章提示开启时，进入第 N 章后台前瞻评估 N+1…N+3 密度（独立存储，不剧透）。
+    var companionDensityLookahead: (@MainActor @Sendable (PureReadBook, Int) async -> PureReadLowDensityRun?)?
+    @Published var upcomingLowDensityRun: PureReadLowDensityRun? = nil
+    var temporaryRateBoost: TemporaryRateBoost? = nil
+    var lowDensityTask: Task<Void, Never>? = nil
+    private var lowDensitySkipTask: Task<Void, Never>? = nil
+    var dismissedLowDensityKeys: Set<String> = []
     /// 容器注入的正文替换净化规则提供者，确保所有听书入口（含非阅读页及自动续播）统一净化正文。
     var replaceRulesProvider: (@MainActor () -> [PureReadReplaceRule])?
     let listeningTracker = PureReadListeningTracker()
     /// 保留完整朗读队列，切换精听档位时无需重切正文或重置当前位置。
     var speechEntries: [SpeakableSegmentEntry] = []
     var aiPlans: [Int: PureReadSpeechPlan] = [:]
+    var resolvedSegmentVoices: [Int: String] = [:]
+    var chapterCharacterGenders: [String: PureReadCharacterGender] = [:]
     var insightCache: [String: PureReadChapterInsight] = [:]
     /// 当前章从本书前文继承的一致多音字读音（优先级：手动规则 > 本章 AI > 本书继承 > 内置词典）。
     var bookPronunciations: [PureReadPolyphoneFix] = []
     var insightLoadTask: Task<Void, Never>?
     var insightLoadToken = UUID()
     var listeningNotesTasks: [String: Task<Void, Never>] = [:]
-    private let maxSegmentChars = 160
+    let maxSegmentChars = 160
 
     static let builtInPolyphonesDefaultsKey = "pureread.enableBuiltInPolyphones"
 
@@ -439,6 +461,9 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
         let chapterFraction: Double
         var paragraphIndex: Int = 0
         var breakAfter: PureReadSpeechBreakKind = .paragraphEnd
+        var isContinuation: Bool = false
+        /// 若为超长对白被拆出的续片，记录同一段对白首片原文，供分角色解析稳定对齐。
+        var dialogueOpeningText: String? = nil
 
         var isParagraphEnd: Bool {
             breakAfter == .paragraphEnd || breakAfter == .sceneBreak
@@ -501,7 +526,7 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
             maxChars: maxSegmentChars,
             bookName: book?.name ?? bookTitle,
             sourceUrl: book?.origin,
-            splitDialogue: engine == nil && enableDialoguePitch
+            splitDialogue: shouldSplitDialogue(for: engine)
         )
         guard !entries.isEmpty else {
             UnifiedSpeechAudioEngine.shared.isCoordinatedExternally = false
@@ -524,7 +549,9 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
         currentBookTitle = bookTitle
         activeEngine = engine
         activeAPIKey = apiKey
+        syncTemporaryRateBoost(for: book, chapter: chapterIndex)
         installChapter(entries, title: chapterTitle, body: sanitizedText, index: chapterIndex, start: startIndex, prepared: prepared)
+        scheduleUpcomingLowDensityCheck(for: book, chapter: chapterIndex)
         if hadActiveSession,
            let previousBook,
            let book,
@@ -561,11 +588,15 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
         segmentChapterFractions = entries.map(\.chapterFraction)
         replayingParagraph = nil
         speakingBrief = nil
+        resolvedSegmentVoices = [:]
+        chapterCharacterGenders = [:]
         prepareAIPlansForNewChapter(entries)
         currentSegmentIndex = speechBriefs[start]?.first ?? start
-        // 切章时正文、净化规则或读音标注可能已更新，逐段核对真正送给 TTS 的内容。
+        // 切章时正文、净化规则、读音或角色音色可能已更新，逐段核对真正送给 TTS 的内容。
         for (i, clip) in prepared where i >= currentSegmentIndex && segments.indices.contains(i) && !shouldSkip(i) {
-            if segments[i].text == clip.text && effectiveSpeechRate(for: i) == clip.rate {
+            if segments[i].text == clip.text
+                && effectiveSpeechRate(for: i) == clip.rate
+                && resolvedVoiceID(forSegmentAt: i) == clip.voiceID {
                 prefetchCache[i] = clip.data
             }
         }
@@ -756,11 +787,20 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
             sleepMinutesRemaining = nil
             stopAfterCurrentChapter = false
         }
+        restoreTemporaryRateBoostIfActive()
+        temporaryRateBoost = nil
+        lowDensityTask?.cancel()
+        lowDensityTask = nil
+        lowDensitySkipTask?.cancel()
+        lowDensitySkipTask = nil
+        upcomingLowDensityRun = nil
         segments = []
         originalSegmentTexts = []
         segmentChapterFractions = []
         speechEntries = []
         aiPlans = [:]
+        resolvedSegmentVoices = [:]
+        chapterCharacterGenders = [:]
         bookPronunciations = []
         speechCuts = [:]
         speechBriefs = [:]
@@ -875,15 +915,20 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
         let entries = Self.buildSpeakableEntries(
             from: sanitizedBody, maxChars: maxSegmentChars,
             bookName: activeBook?.name ?? currentBookTitle, sourceUrl: activeBook?.origin,
-            splitDialogue: activeEngine == nil && enableDialoguePitch
+            splitDialogue: shouldSplitDialogue(for: activeEngine)
         )
         guard !entries.isEmpty else { return false }
         let previousBook = activeBook
         let previousChapter = currentChapterIndex
+        let nextIndex = currentChapterIndex.map { max(0, $0 + offset) }
         let prepared = offset == 1 ? nextChapterAudio : [:]
+        lowDensitySkipTask?.cancel()
+        lowDensitySkipTask = nil
         cancelAllPrefetches()
-        installChapter(entries, title: chapter.title, body: sanitizedBody, index: currentChapterIndex.map { max(0, $0 + offset) },
+        syncTemporaryRateBoost(for: activeBook, chapter: nextIndex)
+        installChapter(entries, title: chapter.title, body: sanitizedBody, index: nextIndex,
                        start: 0, prepared: prepared)
+        scheduleUpcomingLowDensityCheck(for: activeBook, chapter: nextIndex)
         if offset == 1, let previousBook, let previousChapter {
             scheduleListeningNotesPreprocess(book: previousBook, completedChapter: previousChapter)
         }
@@ -985,6 +1030,7 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
     func audition(
         engine: PureReadTTSEngineConfig,
         apiKey: String?,
+        voiceOverride: String? = nil,
         sampleText: String = "微风拂过青石巷口，远山暮色正缓缓降临。"
     ) async throws {
         let session = AVAudioSession.sharedInstance()
@@ -1000,11 +1046,12 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
         }
 
         do {
+            let resolvedVoice = voiceOverride?.trimmingCharacters(in: .whitespacesAndNewlines)
             let data = try await httpTTS.synthesize(
                 config: engine,
                 text: sampleText,
                 speechRate: speechRate,
-                voiceOverride: engine.voiceID,
+                voiceOverride: (resolvedVoice?.isEmpty == false) ? resolvedVoice : engine.voiceID,
                 apiKey: apiKey
             )
             let player = try AVAudioPlayer(data: data)
@@ -1093,8 +1140,16 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
         var result: [SpeakableSegmentEntry] = []
         result.reserveCapacity(chunks.count)
         var nextID = 0
+        var activeDialogueHeadDisplay: String? = nil
 
         for chunk in chunks {
+            if chunk.isDialogue {
+                if !chunk.isContinuation {
+                    activeDialogueHeadDisplay = chunk.text
+                }
+            } else {
+                activeDialogueHeadDisplay = nil
+            }
             let normalized = PureReadSpeechTextNormalizer.normalizeForSpeech(chunk.text)
             let spoken = PureReadPronunciationEngine.apply(
                 to: normalized,
@@ -1112,11 +1167,64 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
                 displayText: chunk.text,
                 chapterFraction: chunk.chapterFraction,
                 paragraphIndex: chunk.paragraphIndex,
-                breakAfter: chunk.breakAfter
+                breakAfter: chunk.breakAfter,
+                isContinuation: chunk.isContinuation,
+                dialogueOpeningText: (chunk.isDialogue && chunk.isContinuation) ? activeDialogueHeadDisplay : nil
             ))
             nextID += 1
         }
         return result
+    }
+
+    /// 供水章「跳过」按钮调用：先后台加载并校验目标章，成功后再取消当前播放并切章；
+    /// 失败时保留当前播放并弹出提示；加载期间若用户已手动切章、切书或停止则放弃跳转。
+    func skipToChapterIfUnchanged(
+        target: Int,
+        book: PureReadBook,
+        onSucceeded: @escaping @MainActor @Sendable () -> Void
+    ) {
+        guard let loader = onRequestNextChapter else { return }
+        let expectedBookUrl = book.bookUrl
+        let expectedChapter = currentChapterIndex
+        let wasPlaying = isPlaying
+
+        lowDensitySkipTask?.cancel()
+        lowDensitySkipTask = Task { [weak self] in
+            let payload = await loader(target, .playback)
+            guard !Task.isCancelled, let self else { return }
+            self.lowDensitySkipTask = nil
+            guard self.hasActiveSession,
+                  self.activeBook?.bookUrl == expectedBookUrl,
+                  self.currentChapterIndex == expectedChapter,
+                  (!wasPlaying || self.isPlaying) else { return }
+            guard let payload else {
+                Toast.show("未能加载第 \(target + 1) 章")
+                return
+            }
+            let sanitized = self.sanitizeTextForSpeech(payload.body, book: book, bookTitle: self.currentBookTitle)
+            let previewEntries = Self.buildSpeakableEntries(
+                from: sanitized,
+                maxChars: self.maxSegmentChars,
+                bookName: book.name,
+                sourceUrl: book.origin,
+                splitDialogue: self.shouldSplitDialogue(for: self.activeEngine)
+            )
+            guard !previewEntries.isEmpty else {
+                Toast.show("未能加载第 \(target + 1) 章")
+                return
+            }
+            let offset = target - (expectedChapter ?? target)
+            self.generation &+= 1
+            self.playTask?.cancel()
+            self.playTask = nil
+            self.isSynthesizing = false
+            self.endBackgroundAssertion()
+            if self.switchChapter(to: payload, offset: offset) {
+                onSucceeded()
+            } else {
+                Toast.show("未能加载第 \(target + 1) 章")
+            }
+        }
     }
 
     // MARK: - 滑窗预取缓冲队列与在线 TTS 熔断
@@ -1213,12 +1321,14 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
             if prefetchCache[targetIdx] != nil || prefetchTasks[targetIdx] != nil { continue }
             let text = segments[targetIdx].text
             let rate = effectiveSpeechRate(for: targetIdx)
+            let voiceID = resolvedVoiceID(forSegmentAt: targetIdx)
             prefetchTasks[targetIdx] = Task { [weak self] in
                 let outcome = await Self.synthesizeWithRetry(
                     service: service,
                     engine: engine,
                     text: text,
                     rate: rate,
+                    voiceOverride: voiceID,
                     apiKey: apiKey
                 )
                 let audioData: Data?
@@ -1241,7 +1351,7 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
         }
     }
 
-    /// 标注迟到时只补有变化的片段。已生成且内容、语速一致的片段继续复用。
+    /// 标注迟到时只补有变化的片段。已生成且内容、语速、音色一致的片段继续复用。
     func refreshUpcomingSpeech() {
         nextChapterTask?.cancel()
         nextChapterTask = nil
@@ -1261,35 +1371,56 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
               !isHTTPTTSCircuitOpen(), !PureReadPowerPolicy.shouldPauseBackgroundHeavyWork else { return }
         let next = chapter + 1
         let settings = speechSettings(for: book)
+        let roleEnabled = enableRoleVoices
+        let roleVoicesSnapshot = roleVoicesByEngine
         let waitingForMarks = insightLoadTask != nil
-            && upcomingInsight(book: book, chapter: next)?.hasSpeechPlans(for: settings.mode) != true
+            && upcomingInsight(book: book, chapter: next)?.hasSpeechPlans(for: settings.mode, requiresRoleDialogues: roleEnabled) != true
         let key = activeAPIKey
         nextChapterTask = Task(priority: .utility) { [weak self] in
             // 留时间给本地标注和快速返回的模型。模型超时也不阻塞在线语音。
             if waitingForMarks { try? await Task.sleep(nanoseconds: 2_000_000_000) }
             guard !Task.isCancelled, let payload = await loader(next, .prefetch),
-                  !Task.isCancelled, let self, self.speechSettings(for: book) == settings else { return }
+                  !Task.isCancelled, let self,
+                  self.speechSettings(for: book) == settings,
+                  self.enableRoleVoices == roleEnabled,
+                  self.roleVoicesByEngine == roleVoicesSnapshot else { return }
             let sanitizedBody = self.sanitizeTextForSpeech(payload.body, book: book, bookTitle: book.name)
             guard !sanitizedBody.isEmpty else { return }
             let entries = Self.buildSpeakableEntries(
                 from: sanitizedBody, maxChars: self.maxSegmentChars, bookName: book.name, sourceUrl: book.origin,
-                splitDialogue: false
+                splitDialogue: roleEnabled
             )
             let marks = self.upcomingInsight(book: book, chapter: next).flatMap {
                 $0.matchesSpeechSource(sanitizedBody) ? $0 : nil
             }
             let nextBookPronunciations: [PureReadPolyphoneFix]
-            if settings.aiOptimizationEnabled, let companion = self.companionEngine {
+            let nextCharacterGenders: [String: PureReadCharacterGender]
+            if let companion = self.companionEngine {
                 let store = await companion.store
-                nextBookPronunciations = await store.pronunciations(
-                    bookKey: PureReadAppContainer.companionBookKey(for: book),
-                    before: next,
-                    in: sanitizedBody
-                )
+                let bookKey = PureReadAppContainer.companionBookKey(for: book)
+                if settings.aiOptimizationEnabled {
+                    nextBookPronunciations = await store.pronunciations(
+                        bookKey: bookKey,
+                        before: next,
+                        in: sanitizedBody
+                    )
+                } else {
+                    nextBookPronunciations = []
+                }
+                if roleEnabled {
+                    let priorInsights = await store.insights(bookKey: bookKey, upToChapter: next)
+                    nextCharacterGenders = PureReadRoleVoiceResolver.characterGenderMap(from: priorInsights)
+                } else {
+                    nextCharacterGenders = [:]
+                }
             } else {
                 nextBookPronunciations = []
+                nextCharacterGenders = [:]
             }
-            guard !Task.isCancelled, self.speechSettings(for: book) == settings else { return }
+            guard !Task.isCancelled,
+                  self.speechSettings(for: book) == settings,
+                  self.enableRoleVoices == roleEnabled,
+                  self.roleVoicesByEngine == roleVoicesSnapshot else { return }
             let manualRules = Self.activeManualPronunciationEntries(bookName: book.name, sourceUrl: book.origin)
             let enableBuiltIn = Self.isBuiltInPolyphonesEnabled
             let cuts = PureReadSpeechPlanner.cuts(in: sanitizedBody, insight: marks)
@@ -1297,7 +1428,10 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
                 entries: entries, body: sanitizedBody, insight: marks, cuts: cuts, mode: settings.mode
             )
             for (index, entry) in entries.enumerated() {
-                guard !Task.isCancelled, self.speechSettings(for: book) == settings else { return }
+                guard !Task.isCancelled,
+                      self.speechSettings(for: book) == settings,
+                      self.enableRoleVoices == roleEnabled,
+                      self.roleVoicesByEngine == roleVoicesSnapshot else { return }
                 let brief = briefs[index]
                 if cuts[entry.paragraphIndex].map(settings.mode.skips) == true || (brief?.first ?? index) != index {
                     self.nextChapterAudio.removeValue(forKey: index)
@@ -1311,20 +1445,36 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
                     manualRules: manualRules,
                     enableBuiltInPolyphones: enableBuiltIn
                 ), !plan.text.isEmpty else { continue }
-                let rate = self.effectiveSpeechRate(plan: plan)
-                if let cached = self.nextChapterAudio[index], cached.text == plan.text, cached.rate == rate { continue }
+                let baseRate = self.effectiveBaseRate(forChapter: next, book: book)
+                let rate = self.effectiveSpeechRate(plan: plan, baseRate: baseRate)
+                let voiceID = self.resolvedVoiceID(
+                    for: entry.segment,
+                    displayText: entry.displayText,
+                    dialogueOpeningText: entry.dialogueOpeningText,
+                    isBrief: brief != nil,
+                    insight: marks,
+                    characterGenders: nextCharacterGenders,
+                    engine: engine
+                )
+                if let cached = self.nextChapterAudio[index],
+                   cached.text == plan.text,
+                   cached.rate == rate,
+                   cached.voiceID == voiceID { continue }
                 if PureReadPowerPolicy.shouldPauseBackgroundHeavyWork {
                     self.nextChapterTask = nil
                     return
                 }
                 let result = await Self.synthesizeWithRetry(
-                    service: self.httpTTS, engine: engine, text: plan.text, rate: rate, apiKey: key
+                    service: self.httpTTS, engine: engine, text: plan.text, rate: rate, voiceOverride: voiceID, apiKey: key
                 )
                 // 预生成失败时保留已完成的片段，不影响当前播放的错误计数和降级策略。
                 guard !Task.isCancelled, case .audio(let data) = result,
                       let mapped = await Self.mapChapterAudio(data),
-                      !Task.isCancelled, self.speechSettings(for: book) == settings else { return }
-                self.nextChapterAudio[index] = (plan.text, rate, mapped)
+                      !Task.isCancelled,
+                      self.speechSettings(for: book) == settings,
+                      self.enableRoleVoices == roleEnabled,
+                      self.roleVoicesByEngine == roleVoicesSnapshot else { return }
+                self.nextChapterAudio[index] = (plan.text, rate, voiceID, mapped)
             }
         }
     }
@@ -1387,6 +1537,7 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
         engine: PureReadTTSEngineConfig,
         text: String,
         rate: Double,
+        voiceOverride: String?,
         apiKey: String?
     ) async -> SynthesizeAttemptOutcome {
         for attempt in 0..<2 {
@@ -1396,7 +1547,7 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
                     config: engine,
                     text: text,
                     speechRate: rate,
-                    voiceOverride: engine.voiceID,
+                    voiceOverride: voiceOverride,
                     apiKey: apiKey
                 )
                 return .audio(data)
@@ -1564,6 +1715,7 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
             let service = httpTTS
             let apiKey = activeAPIKey
             let rate = effectiveSpeechRate(for: idx)
+            let voiceID = resolvedVoiceID(forSegmentAt: idx)
 
             playTask = Task { [weak self] in
                 guard let self else { return }
@@ -1582,6 +1734,7 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
                         engine: engine,
                         text: seg.text,
                         rate: rate,
+                        voiceOverride: voiceID,
                         apiKey: apiKey
                     )
                     guard !Task.isCancelled, self.generation == gen, self.isPlaying else { return }
@@ -1671,8 +1824,8 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
     private func speakWithSystemVoice(_ seg: PureReadDialogueSegment) {
         ensurePlaybackAudioSession()
         let utterance = AVSpeechUtterance(string: seg.text)
-        let savedVoiceID = UserDefaults.standard.string(forKey: "pureread.systemTtsVoice") ?? ""
-        if !savedVoiceID.isEmpty, let matched = AVSpeechSynthesisVoice(identifier: savedVoiceID) {
+        let resolvedSystemVoiceID = resolvedVoiceID(forSegmentAt: currentSegmentIndex, engineOverride: .some(nil)) ?? ""
+        if !resolvedSystemVoiceID.isEmpty, let matched = AVSpeechSynthesisVoice(identifier: resolvedSystemVoiceID) {
             utterance.voice = matched
         } else {
             utterance.voice = AVSpeechSynthesisVoice(language: "zh-CN")
@@ -1683,7 +1836,7 @@ final class PureReadAudioPlaybackController: NSObject, ObservableObject, AVSpeec
         if pause > 0.05 {
             utterance.postUtteranceDelay = pause
         }
-        if enableDialoguePitch && seg.isDialogue {
+        if !enableRoleVoices && enableDialoguePitch && seg.isDialogue {
             let hash = abs((seg.inferredSpeaker ?? seg.text).hashValue % 5)
             let pitches: [Float] = [0.92, 1.06, 0.96, 1.12, 1.04]
             utterance.pitchMultiplier = pitches[hash]

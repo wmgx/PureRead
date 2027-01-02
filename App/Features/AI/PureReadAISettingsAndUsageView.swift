@@ -2,7 +2,7 @@ import PureReadAI
 import SwiftUI
 import UIKit
 
-/// AI 设置页：接口（地址 / 密钥 / 模型 / 快速模型 / 推理强度 / 温度 / 测试连接）+ 阅读联动 + 用量报表 + 伴读数据清理。
+/// AI 设置页：接口（地址 / 密钥 / 问答模型 / 笔记模型 / 推理强度 / 温度 / 测试连接）+ 阅读联动 + 用量报表 + 伴读数据清理。
 struct PureReadAISettingsAndUsageView: View {
     @EnvironmentObject private var container: PureReadAppContainer
 
@@ -28,6 +28,7 @@ struct PureReadAISettingsAndUsageView: View {
     // 阅读联动偏好
     @AppStorage("pureread.aiAutomaticNotes") private var automaticNotes = true
     @AppStorage("pureread.aiEntityLinksEnabled") private var aiEntityLinksEnabled = true
+    @AppStorage(PureReadChapterDensityEvaluator.settingDefaultsKey) private var lowDensityHintEnabled = false
     @AppStorage("pureread.aiDailyTokenLimit") private var dailyLimit = 0
     @AppStorage("pureread.aiMonthlyTokenLimit") private var monthlyLimit = 0
 
@@ -320,10 +321,12 @@ struct PureReadAISettingsAndUsageView: View {
                 .tint(ReadingTheme.toggleTint)
             Toggle("标记久别重逢的人物", isOn: $aiEntityLinksEnabled)
                 .tint(ReadingTheme.toggleTint)
+            Toggle("水章提示", isOn: $lowDensityHintEnabled)
+                .tint(ReadingTheme.toggleTint)
         } header: {
             Text("阅读联动").textCase(nil)
         } footer: {
-            Text("切章后只整理上一章已读内容，使用笔记模型。关闭后仍可查书、提问。人物相隔至少 30 章再次出现时，点按虚线名字可查看前情。")
+            Text("切章后只整理上一章已读内容，使用笔记模型。关闭后仍可查书、提问。人物相隔至少 30 章再次出现时，点按虚线名字可查看前情。开启「水章提示」后，进入章节时会在后台提前分析后续 3 章的信息密度（不剧透剧情内容），会增加额外后台 Token 消耗。")
         }
     }
 
@@ -380,7 +383,6 @@ struct PureReadAISettingsAndUsageView: View {
         var normalized = value
         normalized.baseURL = value.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         normalized.model = value.model.trimmingCharacters(in: .whitespacesAndNewlines)
-        normalized.fastModel = value.fastModel.trimmingCharacters(in: .whitespacesAndNewlines)
         normalized.notesModel = value.notesModel.trimmingCharacters(in: .whitespacesAndNewlines)
         normalized.reasoningEffort = value.reasoningEffort.trimmingCharacters(in: .whitespacesAndNewlines)
         return normalized
@@ -619,17 +621,6 @@ struct PureReadAIUsageAndBudgetView: View {
         return map.map { ($0.key, $0.value.0, $0.value.1) }.sorted { $0.tokens > $1.tokens }
     }
 
-    private var byFeatureStats: [(feature: String, count: Int, tokens: Int)] {
-        var map: [String: (Int, Int)] = [:]
-        for r in records {
-            var cur = map[r.taskKind] ?? (0, 0)
-            cur.0 += 1
-            cur.1 += r.totalTokens
-            map[r.taskKind] = cur
-        }
-        return map.map { ($0.key, $0.value.0, $0.value.1) }.sorted { $0.tokens > $1.tokens }
-    }
-
     private var localUsageSection: some View {
         let cutoff = usageCutoff(days: usageDays)
         let rows = PureReadUsageFeature.summarize(
@@ -858,21 +849,6 @@ struct PureReadAIUsageAndBudgetView: View {
                     ForEach(byModelStats, id: \.model) { row in
                         PRValueRow {
                             Text(row.model)
-                                .font(.subheadline)
-                        } value: {
-                            Text("\(row.count) 次 · \(formatTokens(row.tokens)) Token")
-                                .font(.caption)
-                                .foregroundStyle(ReadingTheme.secondaryInk)
-                        }
-                    }
-                }
-            }
-
-            if !byFeatureStats.isEmpty {
-                Section("按功能") {
-                    ForEach(byFeatureStats, id: \.feature) { row in
-                        PRValueRow {
-                            Text(row.feature)
                                 .font(.subheadline)
                         } value: {
                             Text("\(row.count) 次 · \(formatTokens(row.tokens)) Token")

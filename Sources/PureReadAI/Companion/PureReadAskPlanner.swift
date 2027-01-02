@@ -181,8 +181,10 @@ public enum PureReadAskPlanner {
             system += "\n" + PureReadCompanionRules.toolEvidenceRule
             if question == PureReadQuickQuestion.background.prompt {
                 system += "\n围绕当前场景说明最相关的 2～3 个背景要点，回答控制在 300 字以内。"
+            } else if question == PureReadQuickQuestion.settings.prompt {
+                system += "\n请调用 render_settings_table 工具，按 境界/势力/官职/地理/其他 分组整理已读设定表，每条给出名称、简明说明和零基出处章节 chapterIndex，只包含已读内容。表下只写一两句简短说明。"
             } else {
-                system += "\n读者要求画人物关系图或梳理时间线时，按需调用 render_relation_graph 或 render_timeline。涉及多人关系或事件先后时也可用图表，图下只写一两句解读。图表也只能使用已读内容。"
+                system += "\n读者要求画人物关系图、梳理时间线或整理设定表时，按需调用 render_relation_graph、render_timeline 或 render_settings_table。涉及多人关系、事件先后或体系设定时也可用图表，图下只写一两句解读。图表也只能使用已读内容。"
             }
             parts.append("【阅读锚点】章节索引 \(anchor.chapterIndex)，本章已读 \(anchor.charOffset) 字。")
         } else {
@@ -200,7 +202,7 @@ public enum PureReadAskPlanner {
             var seen: Set<String> = []
             for note in readInsights.reversed() {
                 for term in note.terms where seen.insert(term.term).inserted {
-                    let line = "【\(note.chapterTitle)】\(term.term)：\(term.explanation)"
+                    let line = "[C\(note.chapterIndex)] 【\(note.chapterTitle)】\(term.term)：\(term.explanation)"
                     guard line.count <= remaining else { continue }
                     terms.append(line)
                     remaining -= line.count

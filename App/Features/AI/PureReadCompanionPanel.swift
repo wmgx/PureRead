@@ -35,6 +35,7 @@ struct PureReadCompanionPanel: View {
     @State private var showAISettings: Bool = false
     @State private var showRecap = false
     @State private var showArchive = false
+    @State private var showLocator = false
     @State private var recapTier: PureReadRecapTier?
     @State private var showSessions = false
     @State private var showRename = false
@@ -48,7 +49,6 @@ struct PureReadCompanionPanel: View {
     @State private var sessionSearchQuery = ""
     @State private var editingTurn: PureReadAskTurn?
     @State private var pendingRegenerateTurn: PureReadAskTurn?
-    @AppStorage("pureread.companion.webModel") private var webModel = ""
     @State private var reference: PureReadAskTurn.Reference?
     private let onSaveAsHighlight: ((PureReadAskTurn, String) -> Void)?
     @State private var draft: String
@@ -435,7 +435,7 @@ struct PureReadCompanionPanel: View {
                         isLarge = $0 == .large
                     }
                 ))
-                .onChange(of: hasChatContent || isInputFocused || showModelMenu || showRecap || showArchive || showSessions || !isPreview && opening == .explain) {
+                .onChange(of: hasChatContent || isInputFocused || showModelMenu || showRecap || showArchive || showLocator || showSessions || !isPreview && opening == .explain) {
                     if $0 { isLarge = true }
                 }
                 .presentationDragIndicator(.visible)
@@ -605,6 +605,22 @@ struct PureReadCompanionPanel: View {
             else if showArchive {
                 PureReadBookArchive(context: context, onSelect: { graphCharacter = $0 }, onClose: { showArchive = false })
             }
+            else if showLocator {
+                PureReadPassageLocatorView(
+                    context: context,
+                    hasAPIKey: hasAPIKey,
+                    onOpenAISettings: {
+                        showLocator = false
+                        showAISettings = true
+                    },
+                    onJumpAndClose: { chapterIndex, excerpt in
+                        showLocator = false
+                        context.onJumpToText?(chapterIndex, excerpt)
+                        close()
+                    },
+                    onClose: { showLocator = false }
+                )
+            }
             else if isPreview { preview }
             else { chat }
         }
@@ -614,6 +630,7 @@ struct PureReadCompanionPanel: View {
         .accessibilityAction(.escape) {
             if showSessions { showSessions = false }
             else if showModelMenu { showModelMenu = false }
+            else if showLocator { showLocator = false }
             else { close() }
         }
         .task(id: "\(context.anchor.chapterIndex)-\(notesInProgress)") {
@@ -1047,6 +1064,7 @@ struct PureReadCompanionPanel: View {
 
                     HStack(spacing: PRSpacing.xs) {
                         readingAction("续读回顾", icon: "clock.arrow.circlepath") { showRecap = true }
+                        readingAction("书内找位置", icon: "magnifyingglass") { showLocator = true }
                         if !context.isPrivate {
                             readingAction("人物与设定", icon: "person.2") { showArchive = true }
                         }
@@ -1672,7 +1690,7 @@ struct PureReadCompanionPanel: View {
         let dialogue = scene.contains("“") || scene.contains("「")
         let returning = context.lastReadAt.map { Date().timeIntervalSince($0) >= 86_400 } ?? false
         if context.anchor.chapterIndex == 0 { return [.whatJustHappened, .whoIsHere, .background, .settings] }
-        return [.whatJustHappened, dialogue ? .whoIsHere : .background, returning ? .timeline : .settings, .relations]
+        return [.whatJustHappened, dialogue ? .whoIsHere : .background, .settings, returning ? .timeline : .relations]
     }
 
     private var inputBar: some View {
@@ -1765,6 +1783,7 @@ struct PureReadCompanionPanel: View {
         Menu {
             Section {
                 Button { showRecap = true } label: { Label("续读回顾", systemImage: "clock.arrow.circlepath") }
+                Button { showLocator = true } label: { Label("书内找位置", systemImage: "magnifyingglass") }
                 if !context.isPrivate {
                     Button { showArchive = true } label: { Label("人物与设定", systemImage: "person.2") }
                     if !context.readHighlights.isEmpty {
@@ -1847,24 +1866,6 @@ struct PureReadCompanionPanel: View {
                     .accessibilityAddTraits(model == aiConfig.model ? .isSelected : [])
                 }
                 Divider().padding(.vertical, 3)
-                menuSectionTitle("联网模型")
-                HStack {
-                    TextField("跟随问答模型", text: $webModel)
-                        .autocorrectionDisabled().textInputAutocapitalization(.never)
-                    Menu {
-                        Button("跟随问答模型") { webModel = "" }
-                        ForEach(models, id: \.self) { model in
-                            Button(model) { webModel = model }
-                        }
-                    } label: {
-                        Image(systemName: "chevron.up.chevron.down")
-                            .foregroundStyle(ReadingTheme.companionBlue)
-                            .frame(width: 44, height: 44)
-                    }
-                    .accessibilityLabel("选择联网模型")
-                }
-                .padding(.leading, PRSpacing.md).padding(.trailing, PRSpacing.xs)
-                Divider().padding(.vertical, 3)
                 menuSectionTitle("章节分析")
                 notesRow
                 PRValueRow {
@@ -1889,7 +1890,7 @@ struct PureReadCompanionPanel: View {
             }
             .padding(.vertical, 4)
         }
-        .frame(maxWidth: 320, maxHeight: min(400, CGFloat(models.count) * 44 + 288))
+        .frame(maxWidth: 320, maxHeight: min(400, CGFloat(models.count) * 44 + 220))
         .font(.footnote)
         .buttonStyle(.plain)
         .background(ReadingTheme.surface, in: RoundedRectangle(cornerRadius: PRRadius.card, style: .continuous))
@@ -2104,7 +2105,7 @@ struct PureReadCompanionPanel: View {
             selection = nil
             prompt = question
         }
-        let searchModel = webEnabled ? webModel.trimmingCharacters(in: .whitespacesAndNewlines) : nil
+        let useWeb = webEnabled
         let request = PureReadCompanionConversation.PendingRequest(
             prompt: question,
             display: display,
@@ -2122,7 +2123,7 @@ struct PureReadCompanionPanel: View {
             return try await ctx.engine.streamAsk(
                 bookKey: ctx.bookKey, question: prompt, selection: selection, source: ctx.source,
                 anchor: effectiveAnchor, currentChapterText: effectiveContext.currentChapterText,
-                history: priorTurns, allowSpeculation: speculation, usesTools: usesTools, webModel: searchModel,
+                history: priorTurns, allowSpeculation: speculation, usesTools: usesTools, enableWebSearch: useWeb,
                 highlights: highlights, onToolProgress: onToolProgress,
                 onAttachments: { [weak conversation] attachments in
                     guard let conversation, conversation.pendingAsk?.id == turn.id else { return }
@@ -2454,6 +2455,9 @@ private struct PureReadCompanionChart: View {
                 }
                 timelineRows(timeline)
                 caption(timeline.asOfChapter, hint: onChapter == nil ? nil : "点章节跳转")
+            case .settingsTable(let table):
+                PureReadSettingsTableCard(table: table, onChapter: onChapter)
+                caption(table.asOfChapter, hint: onChapter == nil ? nil : "点出处跳转")
             }
         }
         .padding(12)

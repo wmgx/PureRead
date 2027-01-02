@@ -57,6 +57,20 @@ public struct PureReadReadingAnchor: Codable, Hashable, Sendable {
 
 // MARK: - 章节预处理结果
 
+/// 人物性别（仅在正文有明确依据时填写，不明确留空）。
+public enum PureReadCharacterGender: String, Codable, Hashable, Sendable {
+    case male
+    case female
+
+    public init?(loose raw: String) {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "male", "m", "男", "男性": self = .male
+        case "female", "f", "女", "女性": self = .female
+        default: return nil
+        }
+    }
+}
+
 public struct PureReadChapterCharacter: Codable, Hashable, Sendable {
     /// 规范名（同一人物在全书使用同一个名字）。
     public var name: String
@@ -64,29 +78,46 @@ public struct PureReadChapterCharacter: Codable, Hashable, Sendable {
     public var names: [String]
     /// 只在上下文中有指代意义的称谓或描述。
     public var descriptors: [String]
+    /// 仅在正文有明确依据时标注的性别，不明确留空。
+    public var gender: PureReadCharacterGender?
     /// 本章已明确交代的人物身份。
     public var identity: String
     /// 本章中此人做了什么，一两句。
     public var actions: String
 
-    public init(name: String, names: [String] = [], descriptors: [String] = [], identity: String = "", actions: String = "") {
+    public init(
+        name: String,
+        names: [String] = [],
+        descriptors: [String] = [],
+        gender: PureReadCharacterGender? = nil,
+        identity: String = "",
+        actions: String = ""
+    ) {
         self.name = name
         self.names = names
         self.descriptors = descriptors
+        self.gender = gender
         self.identity = identity
         self.actions = actions
     }
 
     private enum CodingKeys: String, CodingKey {
-        case name, names, descriptors, identity, actions
+        case name, names, descriptors, gender, identity, actions
     }
 
     public init(from decoder: Decoder) throws {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedGender: PureReadCharacterGender?
+        if let rawGender = try? fields.decodeIfPresent(String.self, forKey: .gender) {
+            decodedGender = PureReadCharacterGender(loose: rawGender)
+        } else {
+            decodedGender = nil
+        }
         self.init(
             name: try fields.decode(String.self, forKey: .name),
             names: try fields.decodeIfPresent([String].self, forKey: .names) ?? [],
             descriptors: try fields.decodeIfPresent([String].self, forKey: .descriptors) ?? [],
+            gender: decodedGender,
             identity: try fields.decodeIfPresent(String.self, forKey: .identity) ?? "",
             actions: try fields.decode(String.self, forKey: .actions)
         )
@@ -116,14 +147,43 @@ public struct PureReadChapterTerm: Codable, Hashable, Sendable {
 public struct PureReadDialogueSpeaker: Codable, Hashable, Sendable {
     public var quote: String
     public var speaker: String
+    public var gender: PureReadCharacterGender?
     public var confidence: Double
     public var emotion: String
 
-    public init(quote: String, speaker: String, confidence: Double, emotion: String = "") {
+    public init(
+        quote: String,
+        speaker: String,
+        gender: PureReadCharacterGender? = nil,
+        confidence: Double,
+        emotion: String = ""
+    ) {
         self.quote = quote
         self.speaker = speaker
+        self.gender = gender
         self.confidence = confidence
         self.emotion = emotion
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case quote, speaker, gender, confidence, emotion
+    }
+
+    public init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedGender: PureReadCharacterGender?
+        if let rawGender = try? fields.decodeIfPresent(String.self, forKey: .gender) {
+            decodedGender = PureReadCharacterGender(loose: rawGender)
+        } else {
+            decodedGender = nil
+        }
+        self.init(
+            quote: try fields.decode(String.self, forKey: .quote),
+            speaker: try fields.decode(String.self, forKey: .speaker),
+            gender: decodedGender,
+            confidence: try fields.decode(Double.self, forKey: .confidence),
+            emotion: try fields.decodeIfPresent(String.self, forKey: .emotion) ?? ""
+        )
     }
 }
 
@@ -184,9 +244,11 @@ public struct PureReadChapterInsight: Codable, Hashable, Sendable {
         max(1, speechBriefSpans?[paragraphIndex] ?? 1)
     }
 
-    /// 全文档只用到噪声与读音，任何档位的标注都可复用。
-    public func hasSpeechPlans(for mode: PureReadSpeechMode) -> Bool {
-        speechSourceFingerprint != nil && speechCuts != nil && (mode == .full || speechMode == mode)
+    /// 全文档只用到噪声与读音，任何档位的标注都可复用；开启分角色朗读时需已标注完整对白说话人。
+    public func hasSpeechPlans(for mode: PureReadSpeechMode, requiresRoleDialogues: Bool = false) -> Bool {
+        let baseReady = speechSourceFingerprint != nil && speechCuts != nil && (mode == .full || speechMode == mode)
+        guard baseReady else { return false }
+        return !requiresRoleDialogues || roleDialoguesAnalyzed == true
     }
     public var typoFixes: [PureReadTypoFix]
     public var dialogues: [PureReadDialogueSpeaker]
@@ -195,7 +257,15 @@ public struct PureReadChapterInsight: Codable, Hashable, Sendable {
     public var pauseAfterPhrases: [String]?
     /// 旧版笔记同时生成两种结果。新笔记只有听书处理过才设为 true。
     public var speechAnalyzed: Bool?
+    /// 是否已完成覆盖全章对白的说话人标注（分角色朗读开启时要求）。旧缓存为 nil。
+    public var roleDialoguesAnalyzed: Bool?
     public var density: PureReadChapterDensity
+    /// 本章信息密度是否已经过模型评估。旧缓存为 nil（视为未评估）。
+    public var densityEvaluated: Bool?
+    /// 仅当经过评估时返回密度，未评估（含旧缓存）返回 nil。
+    public var evaluatedDensity: PureReadChapterDensity? {
+        densityEvaluated == true ? density : nil
+    }
     /// 源文本指纹，章节内容变化时失效。
     public var sourceFingerprint: String
     /// 朗读预处理所依据的播报文本指纹（已应用替换规则与去插图标记）。旧数据为空时回退至 `sourceFingerprint`。
@@ -220,6 +290,7 @@ public struct PureReadChapterInsight: Codable, Hashable, Sendable {
         dialogues: [PureReadDialogueSpeaker] = [],
         polyphones: [PureReadPolyphoneFix] = [],
         density: PureReadChapterDensity = .normal,
+        densityEvaluated: Bool? = nil,
         sourceFingerprint: String,
         createdAt: Date = Date()
     ) {
@@ -237,6 +308,7 @@ public struct PureReadChapterInsight: Codable, Hashable, Sendable {
         self.polyphones = polyphones
         self.speechAnalyzed = !noiseParagraphs.isEmpty || !typoFixes.isEmpty || !dialogues.isEmpty || !polyphones.isEmpty
         self.density = density
+        self.densityEvaluated = densityEvaluated
         self.sourceFingerprint = sourceFingerprint
         self.createdAt = createdAt
     }

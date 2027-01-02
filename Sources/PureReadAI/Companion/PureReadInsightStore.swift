@@ -17,6 +17,9 @@ public actor PureReadInsightStore {
     /// 内存缓存：bookKey -> (chapterIndex -> insight)
     private var cache: [String: [Int: PureReadChapterInsight]] = [:]
     private var loadedBooks: Set<String> = []
+    /// 独立存储的前瞻章节密度（绝不混入 cache/ch-*.json，不进入回顾、问答、人物、搜索路径）。
+    private var densityCache: [String: [Int: PureReadDensityAssessment]] = [:]
+    private var loadedDensityBooks: Set<String> = []
 
     public init(rootURL: URL? = nil) {
         if let rootURL {
@@ -101,6 +104,7 @@ public actor PureReadInsightStore {
                 let existingSpeechFP = existing.speechSourceFingerprint ?? existing.sourceFingerprint
                 let sameStrategy = existing.speechMode == new.speechMode
                 insight.speechAnalyzed = new.speechAnalyzed
+                insight.roleDialoguesAnalyzed = new.roleDialoguesAnalyzed
                 insight.speechSourceFingerprint = speechFP
                 insight.speechMode = new.speechMode
                 insight.noiseParagraphs = new.noiseParagraphs
@@ -121,6 +125,7 @@ public actor PureReadInsightStore {
                   existing.speechAnalyzed == true,
                   existing.sourceFingerprint == new.sourceFingerprint || existing.speechSourceFingerprint != nil {
             insight.speechAnalyzed = existing.speechAnalyzed
+            insight.roleDialoguesAnalyzed = existing.roleDialoguesAnalyzed
             insight.speechSourceFingerprint = existing.speechSourceFingerprint ?? existing.sourceFingerprint
             insight.speechMode = existing.speechMode
             insight.noiseParagraphs = existing.noiseParagraphs
@@ -267,15 +272,38 @@ public actor PureReadInsightStore {
         try encoder.encode(history).write(to: askSessionsURL(bookKey), options: .atomic)
     }
 
+    // MARK: 前瞻章节密度（与章节笔记完全隔离，防剧透）
+
+    public func densityAssessment(bookKey: String, chapterIndex: Int) -> PureReadDensityAssessment? {
+        loadDensityIfNeeded(bookKey)
+        return densityCache[bookKey]?[chapterIndex]
+    }
+
+    public func saveDensityAssessment(_ assessment: PureReadDensityAssessment, bookKey: String) {
+        loadDensityIfNeeded(bookKey)
+        densityCache[bookKey, default: [:]][assessment.chapterIndex] = assessment
+        persistDensityMap(bookKey)
+    }
+
+    public func removeDensityAssessment(bookKey: String, chapterIndex: Int) {
+        loadDensityIfNeeded(bookKey)
+        guard densityCache[bookKey]?.removeValue(forKey: chapterIndex) != nil else { return }
+        persistDensityMap(bookKey)
+    }
+
     public func deleteBook(bookKey: String) {
         cache[bookKey] = nil
         loadedBooks.remove(bookKey)
+        densityCache[bookKey] = nil
+        loadedDensityBooks.remove(bookKey)
         try? fileManager.removeItem(at: bookDir(bookKey))
     }
 
     public func deleteAll() {
         cache.removeAll()
         loadedBooks.removeAll()
+        densityCache.removeAll()
+        loadedDensityBooks.removeAll()
         try? fileManager.removeItem(at: rootURL)
     }
 
@@ -301,6 +329,32 @@ public actor PureReadInsightStore {
         cache[bookKey] = map
     }
 
+    private func loadDensityIfNeeded(_ bookKey: String) {
+        guard !loadedDensityBooks.contains(bookKey) else { return }
+        loadedDensityBooks.insert(bookKey)
+        guard let data = try? Data(contentsOf: densityLookaheadURL(bookKey)),
+              let items = try? decoder.decode([PureReadDensityAssessment].self, from: data) else {
+            densityCache[bookKey] = [:]
+            return
+        }
+        var map: [Int: PureReadDensityAssessment] = [:]
+        for item in items { map[item.chapterIndex] = item }
+        densityCache[bookKey] = map
+    }
+
+    private func persistDensityMap(_ bookKey: String) {
+        let items = (densityCache[bookKey] ?? [:]).values.sorted { $0.chapterIndex < $1.chapterIndex }
+        let url = densityLookaheadURL(bookKey)
+        if items.isEmpty {
+            try? fileManager.removeItem(at: url)
+            return
+        }
+        ensureDir(bookDir(bookKey))
+        if let data = try? encoder.encode(items) {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
     private func bookDir(_ bookKey: String) -> URL {
         rootURL.appendingPathComponent(Self.safeName(bookKey), isDirectory: true)
     }
@@ -311,6 +365,10 @@ public actor PureReadInsightStore {
 
     private func chapterURL(_ bookKey: String, _ index: Int) -> URL {
         bookDir(bookKey).appendingPathComponent("ch-\(index).json")
+    }
+
+    private func densityLookaheadURL(_ bookKey: String) -> URL {
+        bookDir(bookKey).appendingPathComponent("density-lookahead.json")
     }
 
     private func ensureDir(_ url: URL) {

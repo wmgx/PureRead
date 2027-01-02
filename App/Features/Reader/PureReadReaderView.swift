@@ -139,6 +139,10 @@ final class PureReadReaderSession: ObservableObject {
     var characterIndex = PureReadCharacterIndex(insights: [])
     var characterIndexChapter: Int?
     var companionPreprocessTask: Task<Void, Never>? = nil
+    @Published var upcomingLowDensityRun: PureReadLowDensityRun? = nil
+    var lowDensityLookaheadTask: Task<Void, Never>? = nil
+    var dismissedLowDensityKeys: Set<String> = []
+    var lastLowDensityChapterKey: String? = nil
     @Published var companionAnswerRunning = false
     @Published var companionConversation = PureReadCompanionConversation()
     @Published var companionAnalysisRunning = false
@@ -265,6 +269,7 @@ struct PureReadReaderView: View {
     @State private var speechBrowseActivity = UUID()
     @State private var bottomChromeHeight: CGFloat = 248
     @AppStorage("pureread.aiAutomaticNotes") private var automaticNotes = true
+    @AppStorage(PureReadChapterDensityEvaluator.settingDefaultsKey) private var lowDensityHintEnabled = false
     @State private var didSeedInitialAnchor = false
     @State private var isLowPowerMode: Bool = ProcessInfo.processInfo.isLowPowerModeEnabled
 
@@ -1028,6 +1033,7 @@ struct PureReadReaderView: View {
                     if !session.isBootstrapping {
                         Task { await reloadKnownCharacters() }
                         scheduleCompanionPreprocess()
+                        scheduleLowDensityLookahead(force: true)
                     }
                     evaluateBookCompletionNudge()
                 }
@@ -1036,6 +1042,16 @@ struct PureReadReaderView: View {
                     session.companionGenreTask = nil
                     if enabled { ensureCompanionGenre() }
                     scheduleCompanionPreprocess()
+                }
+                .onChange(of: lowDensityHintEnabled) { enabled in
+                    if !enabled {
+                        session.lowDensityLookaheadTask?.cancel()
+                        session.lowDensityLookaheadTask = nil
+                        session.upcomingLowDensityRun = nil
+                        session.lastLowDensityChapterKey = nil
+                    } else {
+                        scheduleLowDensityLookahead(force: true)
+                    }
                 }
                 .onChange(of: prefs.aiEntityLinksEnabled) { _ in
                     recomputeChapterEntityMarks()
@@ -1485,6 +1501,26 @@ struct PureReadReaderView: View {
                    session.reentryGapDays == nil,
                    !session.showChrome, !session.showTOCDrawer, !session.showSettingsSheet, !session.isLoading {
                     bookCompletionNudgeBanner()
+                }
+
+                // 水章提示：读到章末附近时显示非打断提示（绝不自动跳章）
+                if let run = activeReadingLowDensityRun {
+                    VStack {
+                        PureReadLowDensityHintCard(
+                            run: run,
+                            mode: .reading(onJump: run.hasTargetChapter ? {
+                                dismissReadingLowDensityHint(run)
+                                Task { await goChapter(run.targetChapter) }
+                            } : nil),
+                            onDismiss: {
+                                dismissReadingLowDensityHint(run)
+                            }
+                        )
+                        .padding(.horizontal, 16)
+                        .padding(.top, prefs.showHeader ? 42 : 14)
+                        Spacer()
+                    }
+                    .transition(.move(edge: .top).combined(with: .opacity))
                 }
 
                 // 净化规则生效后 7 秒内一键撤销胶囊
@@ -7383,6 +7419,7 @@ struct PureReadReaderView: View {
         }
         recomputeChapterEntityMarks()
         loadParagraphCommentSummaryIfNeeded()
+        scheduleLowDensityLookahead(force: false)
         evaluateBookCompletionNudge()
     }
 
@@ -7726,6 +7763,73 @@ struct PureReadReaderView: View {
             }
             guard !Task.isCancelled, key == companionBookKey, !produced.isEmpty else { return }
             await reloadKnownCharacters()
+        }
+    }
+
+    private var isNearEndOfChapter: Bool {
+        guard !session.isLoading, !session.chapters.isEmpty else { return false }
+        if pageMode.isPaginated {
+            return !session.pages.isEmpty && session.currentPageIndex >= max(0, session.pages.count - 2)
+        }
+        return session.isScrollAtBottomOrShort
+    }
+
+    private var activeReadingLowDensityRun: PureReadLowDensityRun? {
+        guard lowDensityHintEnabled,
+              !activeBook.isPrivate,
+              isNearEndOfChapter,
+              !session.showBookCompletionNudge,
+              session.reentryGapDays == nil,
+              !session.showChrome, !session.showTOCDrawer, !session.showSettingsSheet, !session.isLoading,
+              let run = session.upcomingLowDensityRun,
+              run.afterChapter == session.currentIndex else { return nil }
+        let dismissKey = "\(companionBookKey)#\(run.dismissalKey)"
+        return session.dismissedLowDensityKeys.contains(dismissKey) ? nil : run
+    }
+
+    private func dismissReadingLowDensityHint(_ run: PureReadLowDensityRun) {
+        session.dismissedLowDensityKeys.insert("\(companionBookKey)#\(run.dismissalKey)")
+        withAnimation(PRMotion.fade) {
+            if session.upcomingLowDensityRun == run {
+                session.upcomingLowDensityRun = nil
+            }
+        }
+    }
+
+    /// 开启「水章提示」后，进入第 N 章时后台评估 N+1…N+3 的密度（仅存密度与指纹，绝不剧透）。
+    private func scheduleLowDensityLookahead(force: Bool) {
+        let current = session.currentIndex
+        let key = companionBookKey
+        let chapterKey = "\(key)#\(current)"
+        if !force, session.lastLowDensityChapterKey == chapterKey {
+            return
+        }
+        session.lowDensityLookaheadTask?.cancel()
+        session.lowDensityLookaheadTask = nil
+        session.upcomingLowDensityRun = nil
+        guard lowDensityHintEnabled, !activeBook.isPrivate, !session.chapters.isEmpty else {
+            session.lastLowDensityChapterKey = nil
+            return
+        }
+        session.lastLowDensityChapterKey = chapterKey
+        let engine = container.companionEngine
+        let ai = container.aiService
+        let source = container.companionChapterSource(book: activeBook, chapters: session.chapters, allowFetch: false)
+        session.lowDensityLookaheadTask = Task(priority: .background) { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            guard !Task.isCancelled,
+                  !(await ai.loadAPIKey()).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            let run = await engine.evaluateUpcomingDensities(
+                bookKey: key,
+                source: source,
+                afterChapter: current
+            )
+            guard !Task.isCancelled, key == companionBookKey, session.currentIndex == current else { return }
+            if let run, !session.dismissedLowDensityKeys.contains("\(key)#\(run.dismissalKey)") {
+                session.upcomingLowDensityRun = run
+            } else {
+                session.upcomingLowDensityRun = nil
+            }
         }
     }
 

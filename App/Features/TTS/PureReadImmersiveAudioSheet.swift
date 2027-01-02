@@ -120,6 +120,28 @@ struct PureReadImmersiveAudioSheet: View {
                 if let record = sleepRecord {
                     sleepRecoveryCard(record)
                         .padding(.horizontal, PRSpacing.page)
+                } else if audio.activeBook?.bookUrl == book.bookUrl,
+                          let run = audio.upcomingLowDensityRun,
+                          run.afterChapter == audio.currentChapterIndex,
+                          !audio.isLowDensityHintDismissed(run, book: book) {
+                    PureReadLowDensityHintCard(
+                        run: run,
+                        mode: .listening(
+                            onSkip: (run.hasTargetChapter && onRequestNextChapter != nil) ? {
+                                audio.skipToLowDensityTarget(run, book: book)
+                            } : nil,
+                            onBoost: audio.recommendedLowDensityBoostRate != nil ? {
+                                audio.armLowDensityBoost(for: run, book: book)
+                            } : nil
+                        ),
+                        onDismiss: {
+                            withAnimation(PRMotion.fade) {
+                                audio.dismissLowDensityHint(run, book: book)
+                            }
+                        }
+                    )
+                    .padding(.horizontal, PRSpacing.page)
+                    .transition(.move(edge: .top).combined(with: .opacity))
                 }
                 if verticalSizeClass == .compact {
                     HStack(spacing: 0) { listeningContent }

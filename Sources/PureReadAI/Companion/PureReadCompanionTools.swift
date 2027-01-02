@@ -3,6 +3,7 @@ import Foundation
 public enum PureReadAnswerAttachment: Codable, Hashable, Sendable {
     case relationGraph(RelationGraph)
     case timeline(Timeline)
+    case settingsTable(SettingsTable)
 
     public struct RelationGraph: Codable, Hashable, Sendable {
         public let center: String
@@ -33,6 +34,50 @@ public enum PureReadAnswerAttachment: Codable, Hashable, Sendable {
         public struct Event: Codable, Hashable, Sendable {
             public let chapterIndex: Int
             public let text: String
+        }
+    }
+
+    public struct SettingsTable: Codable, Hashable, Sendable {
+        public enum Category: String, CaseIterable, Codable, Hashable, Sendable {
+            case realm = "境界"
+            case faction = "势力"
+            case office = "官职"
+            case geography = "地理"
+            case other = "其他"
+
+            public init(loose raw: String) {
+                switch raw.trimmingCharacters(in: .whitespacesAndNewlines) {
+                case "境界", "修炼", "修炼境界", "等级", "功法", "实力", "realm": self = .realm
+                case "势力", "组织", "门派", "宗门", "帮派", "家族", "阵营", "faction": self = .faction
+                case "官职", "制度", "职官", "爵位", "品阶", "军衔", "office": self = .office
+                case "地理", "地点", "地域", "疆域", "城池", "世界观", "geography": self = .geography
+                default: self = .other
+                }
+            }
+        }
+
+        public struct Entry: Codable, Hashable, Sendable {
+            public let category: Category
+            public let name: String
+            public let description: String
+            public let chapterIndex: Int
+
+            public init(category: Category, name: String, description: String, chapterIndex: Int) {
+                self.category = category
+                self.name = name
+                self.description = description
+                self.chapterIndex = chapterIndex
+            }
+        }
+
+        public let title: String?
+        public var entries: [Entry]
+        public let asOfChapter: Int
+
+        public init(title: String? = nil, entries: [Entry], asOfChapter: Int) {
+            self.title = title
+            self.entries = entries
+            self.asOfChapter = asOfChapter
         }
     }
 }
@@ -69,7 +114,8 @@ public struct PureReadCompanionTools: Sendable {
           {"type":"function","function":{"name":"chapter_notes","description":"查已读章节摘要、事件与设定，最多返回最近 12 章。from、to 是包含两端的零基章节索引。笔记只作查书线索。","parameters":{"type":"object","properties":{"from":{"type":"integer"},"to":{"type":"integer"}},"required":["from","to"]}}},
           {"type":"function","function":{"name":"character_trail","description":"查人物出场、动作记录，缺记录时查原文。记录只作查书线索。","parameters":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}},
           {"type":"function","function":{"name":"render_relation_graph","description":"画已读人物关系图，asOfChapter 为零基章节索引。中心人物也放入 nodes，最多 8 人。","parameters":{"type":"object","properties":{"center":{"type":"string"},"nodes":{"type":"array","maxItems":8,"items":{"type":"object","properties":{"name":{"type":"string"},"chapterIndex":{"type":"integer"}},"required":["name"]}},"edges":{"type":"array","items":{"type":"object","properties":{"from":{"type":"string"},"to":{"type":"string"},"label":{"type":"string"},"kind":{"type":"string","enum":["ally","family","hostile","other"]},"chapterIndex":{"type":"integer"}},"required":["from","to","label","kind"]}},"asOfChapter":{"type":"integer"}},"required":["center","nodes","edges","asOfChapter"]}}},
-          {"type":"function","function":{"name":"render_timeline","description":"画已读事件时间线，chapterIndex 为零基章节索引，最多 8 件事。","parameters":{"type":"object","properties":{"title":{"type":"string"},"events":{"type":"array","maxItems":8,"items":{"type":"object","properties":{"chapterIndex":{"type":"integer"},"text":{"type":"string"}},"required":["chapterIndex","text"]}}},"required":["events"]}}}
+          {"type":"function","function":{"name":"render_timeline","description":"画已读事件时间线，chapterIndex 为零基章节索引，最多 8 件事。","parameters":{"type":"object","properties":{"title":{"type":"string"},"events":{"type":"array","maxItems":8,"items":{"type":"object","properties":{"chapterIndex":{"type":"integer"},"text":{"type":"string"}},"required":["chapterIndex","text"]}}},"required":["events"]}}},
+          {"type":"function","function":{"name":"render_settings_table","description":"按 境界/势力/官职/地理/其他 分组整理已读设定表，chapterIndex 为零基出处章节索引，只包含已读内容，最多 30 条。","parameters":{"type":"object","properties":{"title":{"type":"string"},"entries":{"type":"array","maxItems":30,"items":{"type":"object","properties":{"category":{"type":"string","enum":["境界","势力","官职","地理","其他"]},"name":{"type":"string"},"description":{"type":"string"},"chapterIndex":{"type":"integer"}},"required":["category","name","description","chapterIndex"]}}},"required":["entries"]}}}
         ]
         """.utf8)
     }
@@ -113,6 +159,21 @@ public struct PureReadCompanionTools: Sendable {
                 ($0.element.chapterIndex, $0.offset) < ($1.element.chapterIndex, $1.offset)
             }.prefix(8).map(\.element)
             return ordered.isEmpty ? nil : .timeline(.init(title: args.title, events: ordered, asOfChapter: anchor.chapterIndex))
+        case "render_settings_table":
+            guard let args = try? decoder.decode(SettingsTableArguments.self, from: data) else { return nil }
+            var seen: Set<String> = []
+            var entries: [PureReadAnswerAttachment.SettingsTable.Entry] = []
+            for raw in args.entries {
+                guard isReadable(raw.chapterIndex) else { continue }
+                let name = raw.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                let desc = raw.description.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !name.isEmpty, !desc.isEmpty else { continue }
+                let category = PureReadAnswerAttachment.SettingsTable.Category(loose: raw.category)
+                guard seen.insert("\(category.rawValue)\n\(name)").inserted else { continue }
+                entries.append(.init(category: category, name: name, description: desc, chapterIndex: raw.chapterIndex))
+                if entries.count >= 30 { break }
+            }
+            return entries.isEmpty ? nil : .settingsTable(.init(title: args.title, entries: entries, asOfChapter: anchor.chapterIndex))
         default:
             return nil
         }
@@ -123,14 +184,26 @@ public struct PureReadCompanionTools: Sendable {
         let events: [PureReadAnswerAttachment.Timeline.Event]
     }
 
+    private struct SettingsTableArguments: Decodable {
+        struct RawEntry: Decodable {
+            let category: String
+            let name: String
+            let description: String
+            let chapterIndex: Int
+        }
+        let title: String?
+        let entries: [RawEntry]
+    }
+
     func answer(_ call: PureReadAPIToolCall) async -> String {
-        if call.name == "render_relation_graph" || call.name == "render_timeline" {
+        if call.name == "render_relation_graph" || call.name == "render_timeline" || call.name == "render_settings_table" {
             guard let attachment = attachment(for: call) else { return "[]" }
             // 将校验后的数据交还模型，解读以实际绘出的内容为准。
             let data: Data?
             switch attachment {
             case .relationGraph(let graph): data = try? JSONEncoder().encode(graph)
             case .timeline(let timeline): data = try? JSONEncoder().encode(timeline)
+            case .settingsTable(let table): data = try? JSONEncoder().encode(table)
             }
             return data.map { String(decoding: $0, as: UTF8.self) } ?? "[]"
         }

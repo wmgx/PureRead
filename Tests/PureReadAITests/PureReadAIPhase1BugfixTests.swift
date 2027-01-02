@@ -246,21 +246,19 @@ final class PureReadAIPhase1BugfixTests: XCTestCase {
         } catch PureReadAIError.missingWebSources {}
     }
 
-    // MARK: - 1. D-01: sendRawMessages respects fastModel, explicit overrides, reasoningEffortOverride, and transient retry
+    // MARK: - 1. D-01: sendRawMessages respects main model, notesModel, reasoningEffortOverride, and transient retry
 
-    func testD01SendRawMessagesRoutesFastModelIgnoresLegacyOverrideAndEffort() async throws {
+    func testD01SendRawMessagesRoutesMainAndNotesModelWithEffortOverride() async throws {
         let (_, _, ai, mock, cleanup) = try makeTempService(prefix: "PureReadD01Routing")
         defer { cleanup() }
 
         try await ai.saveAPIKey("sk-phase1-d01")
 
-        // 1a. No explicit feature override: useFastModel: true + feature: .characterCard MUST use fastModel
         try await ai.saveConfig(PureReadAIProviderConfig(
             baseURL: mock.baseURL,
             model: "deepseek-reasoner",
-            fastModel: "deepseek-chat",
-            reasoningEffort: "high",
-            featureOverrides: [:]
+            notesModel: "deepseek-chat",
+            reasoningEffort: "high"
         ))
 
         mock.reset()
@@ -270,69 +268,31 @@ final class PureReadAIPhase1BugfixTests: XCTestCase {
             return (resp, Data(body.utf8))
         }
 
+        // 1a. 后台笔记模型 + 显式 reasoningEffortOverride
         _ = try await ai.sendRawMessages(
             system: "sys",
             user: "usr",
-            taskKind: "后台全书增量分析",
-            useFastModel: true,
-            feature: .characterCard,
+            taskKind: "章节笔记",
             isBackground: true,
-            reasoningEffortOverride: "low"
+            reasoningEffortOverride: "low",
+            useNotesModel: true
         )
 
         let firstPayload = try decodeJSONObject(try XCTUnwrap(mock.capturedBodiesBox.value.last))
-        XCTAssertEqual(firstPayload["model"] as? String, "deepseek-chat", "未配置按功能覆盖时 useFastModel: true 必须路由至 fastModel")
-        XCTAssertEqual(firstPayload["reasoning_effort"] as? String, "low", "显式 reasoningEffortOverride 必须生效")
+        XCTAssertEqual(firstPayload["model"] as? String, "deepseek-chat")
+        XCTAssertEqual(firstPayload["reasoning_effort"] as? String, "low")
 
-        // 1b. 旧版按功能覆盖配置必须被忽略
-        try await ai.saveConfig(PureReadAIProviderConfig(
-            baseURL: mock.baseURL,
-            model: "deepseek-reasoner",
-            fastModel: "deepseek-chat",
-            reasoningEffort: "high",
-            featureOverrides: [
-                PureReadAIFeatureKind.characterCard.rawValue: PureReadAIFeatureOverride(
-                    model: "gpt-4.1-mini",
-                    reasoningEffort: "medium"
-                )
-            ]
-        ))
-
-        _ = try await ai.sendRawMessages(
-            system: "sys",
-            user: "usr",
-            taskKind: "后台全书增量分析",
-            useFastModel: true,
-            feature: .characterCard,
-            isBackground: true
-        )
-
-        let secondPayload = try decodeJSONObject(try XCTUnwrap(mock.capturedBodiesBox.value.last))
-        // 已取消按功能单独配置模型：旧数据中的覆盖项被忽略，仍按 useFastModel 路由并沿用全局推理强度。
-        XCTAssertEqual(secondPayload["model"] as? String, "deepseek-chat")
-        XCTAssertEqual(secondPayload["reasoning_effort"] as? String, "high")
-
-        // 1c. useFastModel: false + no explicit override MUST use main model
-        try await ai.saveConfig(PureReadAIProviderConfig(
-            baseURL: mock.baseURL,
-            model: "deepseek-reasoner",
-            fastModel: "deepseek-chat",
-            reasoningEffort: "high",
-            featureOverrides: [:]
-        ))
-
+        // 1b. 默认前台问答模型沿用全局推理强度
         _ = try await ai.sendRawMessages(
             system: "sys",
             user: "usr",
             taskKind: "全书已读回顾汇总",
-            useFastModel: false,
-            feature: .recap,
-            isBackground: true
+            isBackground: false
         )
 
-        let thirdPayload = try decodeJSONObject(try XCTUnwrap(mock.capturedBodiesBox.value.last))
-        XCTAssertEqual(thirdPayload["model"] as? String, "deepseek-reasoner")
-        XCTAssertEqual(thirdPayload["reasoning_effort"] as? String, "high")
+        let secondPayload = try decodeJSONObject(try XCTUnwrap(mock.capturedBodiesBox.value.last))
+        XCTAssertEqual(secondPayload["model"] as? String, "deepseek-reasoner")
+        XCTAssertEqual(secondPayload["reasoning_effort"] as? String, "high")
     }
 
     func testD01SendRawMessagesRetriesTransient429And5xxButNever4xxAuthErrors() async throws {
@@ -343,8 +303,7 @@ final class PureReadAIPhase1BugfixTests: XCTestCase {
 
         try await ai.saveConfig(PureReadAIProviderConfig(
             baseURL: mock.baseURL,
-            model: "deepseek-chat",
-            fastModel: "deepseek-fast"
+            model: "deepseek-chat"
         ))
 
         // 1. Succeeds on 3rd attempt after 429 -> 503 -> 200

@@ -1581,8 +1581,7 @@ final class PureReadAppContainer: ObservableObject {
             defaultTTSEngineID: defaultTTSEngine?.id,
             aiBaseURL: aiCfg.baseURL.isEmpty ? nil : aiCfg.baseURL,
             aiModel: aiCfg.model.isEmpty ? nil : aiCfg.model,
-            aiReasoningEffort: aiCfg.reasoningEffort.isEmpty ? nil : aiCfg.reasoningEffort,
-            aiFeatureOverrides: aiCfg.featureOverrides.isEmpty ? nil : aiCfg.featureOverrides
+            aiReasoningEffort: aiCfg.reasoningEffort.isEmpty ? nil : aiCfg.reasoningEffort
         )
 
         var secrets: [Int64: String] = [:]
@@ -1825,12 +1824,11 @@ final class PureReadAppContainer: ObservableObject {
             if let v = s.pageMode { defaults.set(v, forKey: "pureread.pageMode") }
             if let v = s.volumeKeyEnabled { defaults.set(v, forKey: ReaderVolumeKeyController.enabledStorageKey) }
 
-            if s.aiBaseURL != nil || s.aiModel != nil || s.aiReasoningEffort != nil || s.aiFeatureOverrides != nil {
+            if s.aiBaseURL != nil || s.aiModel != nil || s.aiReasoningEffort != nil {
                 var aiCfg = await aiService.loadConfig()
                 if let url = s.aiBaseURL { aiCfg.baseURL = url }
                 if let model = s.aiModel { aiCfg.model = model }
                 if let effort = s.aiReasoningEffort { aiCfg.reasoningEffort = effort }
-                if let overrides = s.aiFeatureOverrides { aiCfg.featureOverrides = overrides }
                 try? await aiService.saveConfig(aiCfg)
             }
         }

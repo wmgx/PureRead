@@ -321,8 +321,7 @@ final class PureReadAIReviewRegressionTests: XCTestCase {
         try await env.ai.saveAPIKey("sk-reg-retry")
         try await env.ai.saveConfig(PureReadAIProviderConfig(
             baseURL: env.baseURL,
-            model: "deepseek-chat",
-            fastModel: "deepseek-chat"
+            model: "deepseek-chat"
         ))
 
         // 7.1 验证 retryDelaySeconds 上限封顶 12.0s 与 Retry-After 遵循
@@ -473,8 +472,7 @@ final class PureReadAIReviewRegressionTests: XCTestCase {
         try await env.ai.saveAPIKey("sk-reg-sse-keepalive")
         try await env.ai.saveConfig(PureReadAIProviderConfig(
             baseURL: env.baseURL,
-            model: "deepseek-chat",
-            fastModel: "deepseek-chat"
+            model: "deepseek-chat"
         ))
 
         env.mock.streamHandlerBox.value = { req, _, callIdx, _ in
@@ -531,8 +529,7 @@ final class PureReadAIReviewRegressionTests: XCTestCase {
         try await env.ai.saveAPIKey("sk-reg-wrapped-posix")
         try await env.ai.saveConfig(PureReadAIProviderConfig(
             baseURL: env.baseURL,
-            model: "deepseek-chat",
-            fastModel: "deepseek-chat"
+            model: "deepseek-chat"
         ))
 
         env.mock.reset()
@@ -638,7 +635,6 @@ final class PureReadAIReviewRegressionTests: XCTestCase {
         try await env.ai.saveConfig(PureReadAIProviderConfig(
             baseURL: env.baseURL,
             model: "  deepseek-chat \n",
-            fastModel: "  deepseek-fast  ",
             temperature: 0.85
         ))
 
@@ -648,7 +644,7 @@ final class PureReadAIReviewRegressionTests: XCTestCase {
             let url = req.url ?? URL(string: "\(env.baseURL)/chat/completions")!
             return (Self.makeHTTPResponse(url: url), try Self.makeJSONResponseData(content: "ok"))
         }
-        let raw = try await env.ai.sendRawMessages(system: "s", user: "u", taskKind: "trim_raw", useFastModel: false)
+        let raw = try await env.ai.sendRawMessages(system: "s", user: "u", taskKind: "trim_raw")
         XCTAssertEqual(raw, "ok")
         XCTAssertEqual(capturedAuth.value.last, "Bearer sk-trimmed-key")
         let rawPayload = try XCTUnwrap(
@@ -810,7 +806,7 @@ final class PureReadAIReviewRegressionTests: XCTestCase {
 
             let streamB = try await env.ai.streamCustomMessages(
                 system: "sys", user: "唐代科举考什么？", taskKind: "问书",
-                companionTools: tools, initialEvidence: [], webModel: ""
+                companionTools: tools, initialEvidence: [], enableWebSearch: true
             )
             var rawB = ""
             for try await chunk in streamB { rawB += chunk }

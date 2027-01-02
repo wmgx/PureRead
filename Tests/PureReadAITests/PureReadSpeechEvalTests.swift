@@ -79,7 +79,7 @@ final class PureReadSpeechEvalTests: XCTestCase {
             // 参数与 PureReadCompanionEngine.executePrepareSpeech 一致；taskKind 带章号以便取回用量。
             row.raw = try await service.streamRawMessages(
                 system: prompt.system, user: prompt.user, taskKind: "听书优化#\(index)",
-                feature: .dialogue, isBackground: true, temperature: 0,
+                isBackground: true, temperature: 0,
                 reasoningEffortOverride: effort, useNotesModel: true
             )
         } catch {

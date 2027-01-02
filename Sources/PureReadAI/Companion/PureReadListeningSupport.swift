@@ -116,11 +116,32 @@ public enum PureReadTTSShaper {
     }
 
     /// 找出该句对应的对话说话人（基于预处理结果，低置信度回落旁白）。
+    /// 当开启分角色标注（全章对白入库）时，优先在有实际情绪韵律且达阈值的条目中按“开头优先 + 更长 quote 优先”匹配，避免平静条目遮蔽强情绪对白；关闭时行为完全不变。
     public static func dialogue(for sentence: String, insight: PureReadChapterInsight?, minConfidence: Double = 0.75) -> PureReadDialogueSpeaker? {
         guard let dialogues = insight?.dialogues, !dialogues.isEmpty else { return nil }
-        let normalized = sentence.trimmingCharacters(in: CharacterSet(charactersIn: " \u{3000}“”「」\"'"))
-        guard let hit = dialogues.first(where: { normalized.hasPrefix($0.quote) || sentence.contains($0.quote) }) else { return nil }
-        return hit.confidence >= minConfidence && hit.speaker != "旁白" ? hit : nil
+        let normalized = sentence.trimmingCharacters(in: CharacterSet(charactersIn: " \u{3000}“”「」『』\"'"))
+        if insight?.roleDialoguesAnalyzed != true {
+            guard let hit = dialogues.first(where: { normalized.hasPrefix($0.quote) || sentence.contains($0.quote) }) else { return nil }
+            return hit.confidence >= minConfidence && hit.speaker != "旁白" ? hit : nil
+        }
+        var best: (entry: PureReadDialogueSpeaker, isPrefix: Bool, quoteLen: Int)?
+        for entry in dialogues {
+            guard entry.confidence >= minConfidence, entry.speaker != "旁白" else { continue }
+            guard prosody(for: entry.emotion) != (0, 0) else { continue }
+            let normalizedQuote = entry.quote.trimmingCharacters(in: CharacterSet(charactersIn: " \u{3000}“”「」『』\"'"))
+            guard !normalizedQuote.isEmpty else { continue }
+            let isPrefix = normalized.hasPrefix(normalizedQuote)
+            guard isPrefix || sentence.contains(entry.quote) else { continue }
+            let len = normalizedQuote.count
+            if let current = best {
+                if (isPrefix && !current.isPrefix) || (isPrefix == current.isPrefix && len > current.quoteLen) {
+                    best = (entry, isPrefix, len)
+                }
+            } else {
+                best = (entry, isPrefix, len)
+            }
+        }
+        return best?.entry
     }
 
     /// 情绪 → 语速/音调近似（Edge 免费接口不支持情绪风格，只能用韵律近似）。返回 (rate%, pitch%)。

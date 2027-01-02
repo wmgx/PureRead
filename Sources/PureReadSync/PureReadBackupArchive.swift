@@ -72,7 +72,6 @@ public struct PureReadRestoredSettings: Codable, Hashable, Sendable {
     public var aiBaseURL: String?
     public var aiModel: String?
     public var aiReasoningEffort: String?
-    public var aiFeatureOverrides: [String: PureReadAIFeatureOverride]?
 
     public init(
         fontSize: Double? = nil,
@@ -88,8 +87,7 @@ public struct PureReadRestoredSettings: Codable, Hashable, Sendable {
         defaultTTSEngineID: Int64? = nil,
         aiBaseURL: String? = nil,
         aiModel: String? = nil,
-        aiReasoningEffort: String? = nil,
-        aiFeatureOverrides: [String: PureReadAIFeatureOverride]? = nil
+        aiReasoningEffort: String? = nil
     ) {
         self.fontSize = fontSize
         self.lineSpacing = lineSpacing
@@ -105,7 +103,6 @@ public struct PureReadRestoredSettings: Codable, Hashable, Sendable {
         self.aiBaseURL = aiBaseURL
         self.aiModel = aiModel
         self.aiReasoningEffort = aiReasoningEffort
-        self.aiFeatureOverrides = aiFeatureOverrides
     }
 }
 
@@ -1057,18 +1054,6 @@ public enum PureReadBackupArchiver {
         }
         if let effort = values["speechDialogueAIEffort"] as? String {
             settings.aiReasoningEffort = effort.trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        var featureMap: [String: PureReadAIFeatureOverride] = [:]
-        for feature in PureReadAIFeatureKind.allCases {
-            let m = (values["aiFeature.\(feature.rawValue).model"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let eRaw = values["aiFeature.\(feature.rawValue).effort"] as? String
-            let eClean = eRaw?.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !m.isEmpty || (eClean != nil && !eClean!.isEmpty) {
-                featureMap[feature.rawValue] = PureReadAIFeatureOverride(model: m, reasoningEffort: eClean)
-            }
-        }
-        if !featureMap.isEmpty {
-            settings.aiFeatureOverrides = featureMap
         }
         return settings
     }

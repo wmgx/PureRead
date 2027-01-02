@@ -3,37 +3,6 @@ import Foundation
 import PureReadFoundation
 import PureReadStorage
 
-/// AI 按功能细粒度模型与思考深度覆盖键（严格对应 5 项独立功能子项）。
-public enum PureReadAIFeatureKind: String, CaseIterable, Identifiable, Codable, Hashable, Sendable {
-    case dialogue = "dialogue"
-    case recap = "recap"
-    case characterCard = "characterCard"
-    case selectionExplain = "selectionExplain"
-    case askBook = "askBook"
-
-    public var id: String { rawValue }
-
-    public var title: String {
-        switch self {
-        case .dialogue: return "角色分析"
-        case .recap: return "前情提要"
-        case .characterCard: return "人物速查"
-        case .selectionExplain: return "选句释义"
-        case .askBook: return "AI 问书"
-        }
-    }
-
-    public var subtitle: String {
-        switch self {
-        case .dialogue: return "自动识别对话说话人与音色特征"
-        case .recap: return "仅基于已读正文生成防剧透剧情回顾"
-        case .characterCard: return "从已读章节笔记补充一句人物身份"
-        case .selectionExplain: return "解释选中文言、典故、人物或背景"
-        case .askBook: return "基于已读全书检索进行防剧透多轮问答"
-        }
-    }
-}
-
 /// AI 思考深度枚举。
 public enum PureReadAIReasoningEffort: String, CaseIterable, Identifiable, Codable, Hashable, Sendable {
     case unspecified = ""
@@ -53,85 +22,49 @@ public enum PureReadAIReasoningEffort: String, CaseIterable, Identifiable, Codab
     }
 }
 
-/// 单个 AI 功能子项的模型与思考深度覆盖配置。
-public struct PureReadAIFeatureOverride: Codable, Hashable, Sendable {
-    public var model: String
-    /// `nil` = 跟随默认；`""` = 显式不指定；`"low"` / `"medium"` / `"high"` = 覆盖思考深度。
-    public var reasoningEffort: String?
-
-    public init(model: String = "", reasoningEffort: String? = nil) {
-        self.model = model
-        self.reasoningEffort = reasoningEffort
-    }
-
-    public var isOverridden: Bool {
-        !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || reasoningEffort != nil
-    }
-}
-
-/// AI 服务提供方配置（支持全局默认模型/思考深度 + 5 项按功能独立模型/思考深度覆盖）。
+/// AI 服务提供方配置（前台问答模型 + 后台笔记模型两档；兼容解码含已废弃旧字段的配置 JSON）。
 public struct PureReadAIProviderConfig: Codable, Hashable, Sendable {
     public var baseURL: String
     public var model: String
-    public var fastModel: String
     public var notesModel: String
     public var reasoningEffort: String
-    public var featureOverrides: [String: PureReadAIFeatureOverride]
     public var temperature: Double
     public var maxContextChars: Int
 
     public init(
         baseURL: String = "https://api.openai.com/v1",
         model: String = "deepseek-chat",
-        fastModel: String = "",
         notesModel: String = "",
         reasoningEffort: String = "",
-        featureOverrides: [String: PureReadAIFeatureOverride] = [:],
         temperature: Double = 0.4,
         maxContextChars: Int = 6000
     ) {
         self.baseURL = baseURL
         self.model = model
-        self.fastModel = fastModel
         self.notesModel = notesModel
         self.reasoningEffort = reasoningEffort
-        self.featureOverrides = featureOverrides
         self.temperature = temperature
         self.maxContextChars = maxContextChars
     }
 
     private enum CodingKeys: String, CodingKey {
-        case baseURL, model, fastModel, notesModel, reasoningEffort, featureOverrides, temperature, maxContextChars
+        case baseURL, model, notesModel, reasoningEffort, temperature, maxContextChars
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         baseURL = (try? c.decodeIfPresent(String.self, forKey: .baseURL)) ?? "https://api.openai.com/v1"
         model = (try? c.decodeIfPresent(String.self, forKey: .model)) ?? "deepseek-chat"
-        fastModel = (try? c.decodeIfPresent(String.self, forKey: .fastModel)) ?? ""
         notesModel = (try? c.decodeIfPresent(String.self, forKey: .notesModel)) ?? ""
         reasoningEffort = (try? c.decodeIfPresent(String.self, forKey: .reasoningEffort)) ?? ""
-        featureOverrides = (try? c.decodeIfPresent([String: PureReadAIFeatureOverride].self, forKey: .featureOverrides)) ?? [:]
         temperature = (try? c.decodeIfPresent(Double.self, forKey: .temperature)) ?? 0.4
         maxContextChars = (try? c.decodeIfPresent(Int.self, forKey: .maxContextChars)) ?? 6000
-    }
-
-    public var resolvedFastModel: String {
-        let trimmed = fastModel.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? model.trimmingCharacters(in: .whitespacesAndNewlines) : trimmed
     }
 
     public var resolvedNotesModel: String {
         let trimmed = notesModel.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? model.trimmingCharacters(in: .whitespacesAndNewlines) : trimmed
     }
-
-    /// 已取消"按功能单独配置模型"：所有功能统一使用默认模型（旧数据中的覆盖项被忽略）。
-    public func resolvedModel(for feature: PureReadAIFeatureKind) -> String {
-        model.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    public func resolvedEffort(for feature: PureReadAIFeatureKind) -> String { reasoningEffort }
 }
 
 /// 单次 AI 用量账本记录。
@@ -590,15 +523,12 @@ public actor PureReadAIService {
         system: String,
         user: String,
         taskKind: String,
-        useFastModel: Bool = true,
-        feature: PureReadAIFeatureKind? = nil,
         isBackground: Bool = false,
         temperature: Double? = nil,
         bookUrl: String? = nil,
         bookTitle: String? = nil,
         reasoningEffortOverride: String? = nil,
         retryBaseDelaySeconds: TimeInterval? = nil,
-        modelOverride: String? = nil,
         useNotesModel: Bool = false,
         webSearch: Bool = false
     ) async throws -> String {
@@ -609,20 +539,10 @@ public actor PureReadAIService {
         try await enforceTokenBudgetIfNeeded(isBackground: isBackground, estimatedBatchTokens: estTokens)
 
         let url = try resolveCompletionsURL(baseURL: cfg.baseURL)
-        let defaultModel = feature.map { cfg.resolvedModel(for: $0) } ?? cfg.model
-        let configuredModel = useNotesModel ? cfg.resolvedNotesModel : (useFastModel ? cfg.resolvedFastModel : defaultModel)
-        let trimmedOverride = modelOverride?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let activeModel = (trimmedOverride?.isEmpty == false ? trimmedOverride! : configuredModel)
+        let activeModel = (useNotesModel ? cfg.resolvedNotesModel : cfg.model)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !activeModel.isEmpty else { throw PureReadAIError.httpError(400, "请先填写模型名称") }
-        let resolvedEffort = (feature.map { cfg.resolvedEffort(for: $0) } ?? cfg.reasoningEffort)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let effort: String
-        if let reasoningEffortOverride {
-            effort = reasoningEffortOverride.trimmingCharacters(in: .whitespacesAndNewlines)
-        } else {
-            effort = resolvedEffort
-        }
+        let effort = (reasoningEffortOverride ?? cfg.reasoningEffort).trimmingCharacters(in: .whitespacesAndNewlines)
 
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -728,15 +648,12 @@ public actor PureReadAIService {
         system: String,
         user: String,
         taskKind: String,
-        useFastModel: Bool = true,
-        feature: PureReadAIFeatureKind? = nil,
         isBackground: Bool = false,
         temperature: Double? = nil,
         bookUrl: String? = nil,
         bookTitle: String? = nil,
         reasoningEffortOverride: String? = nil,
         retryBaseDelaySeconds: TimeInterval? = nil,
-        modelOverride: String? = nil,
         useNotesModel: Bool = false,
         onContentDelta: (@Sendable (String) -> Void)? = nil
     ) async throws -> String {
@@ -747,20 +664,10 @@ public actor PureReadAIService {
         try await enforceTokenBudgetIfNeeded(isBackground: isBackground, estimatedBatchTokens: estTokens)
 
         let url = try resolveCompletionsURL(baseURL: cfg.baseURL)
-        let defaultModel = feature.map { cfg.resolvedModel(for: $0) } ?? cfg.model
-        let configuredModel = useNotesModel ? cfg.resolvedNotesModel : (useFastModel ? cfg.resolvedFastModel : defaultModel)
-        let trimmedOverride = modelOverride?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let activeModel = (trimmedOverride?.isEmpty == false ? trimmedOverride! : configuredModel)
+        let activeModel = (useNotesModel ? cfg.resolvedNotesModel : cfg.model)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !activeModel.isEmpty else { throw PureReadAIError.httpError(400, "请先填写模型名称") }
-        let resolvedEffort = (feature.map { cfg.resolvedEffort(for: $0) } ?? cfg.reasoningEffort)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let effort: String
-        if let reasoningEffortOverride {
-            effort = reasoningEffortOverride.trimmingCharacters(in: .whitespacesAndNewlines)
-        } else {
-            effort = resolvedEffort
-        }
+        let effort = (reasoningEffortOverride ?? cfg.reasoningEffort).trimmingCharacters(in: .whitespacesAndNewlines)
 
         let normalizedBookUrl = Self.normalizedOptionalText(bookUrl)
         let normalizedBookTitle = Self.normalizedOptionalText(bookTitle)
@@ -910,15 +817,13 @@ public actor PureReadAIService {
         system: String,
         user: String,
         taskKind: String,
-        feature: PureReadAIFeatureKind = .askBook,
-        useFastModel: Bool = false,
         temperature: Double? = nil,
         bookUrl: String? = nil,
         bookTitle: String? = nil,
         retryBaseDelaySeconds: TimeInterval? = nil,
         companionTools: PureReadCompanionTools? = nil,
         initialEvidence: [PureReadAnchoredContext.Segment]? = nil,
-        webModel: String? = nil,
+        enableWebSearch: Bool = false,
         onToolProgress: PureReadCompanionTools.Progress? = nil,
         onAttachments: PureReadCompanionTools.Attachments? = nil
     ) async throws -> AsyncThrowingStream<String, Error> {
@@ -928,10 +833,9 @@ public actor PureReadAIService {
         try await enforceTokenBudgetIfNeeded(isBackground: false)
 
         let url = try resolveCompletionsURL(baseURL: cfg.baseURL)
-        let activeModel = (useFastModel ? cfg.resolvedFastModel : cfg.resolvedModel(for: feature))
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let activeModel = cfg.model.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !activeModel.isEmpty else { throw PureReadAIError.httpError(400, "请先填写模型名称") }
-        let effort = cfg.resolvedEffort(for: feature).trimmingCharacters(in: .whitespacesAndNewlines)
+        let effort = cfg.reasoningEffort.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedTemperature = temperature ?? cfg.temperature
         let normalizedBookUrl = Self.normalizedOptionalText(bookUrl)
         let normalizedBookTitle = Self.normalizedOptionalText(bookTitle)
@@ -987,7 +891,7 @@ public actor PureReadAIService {
                     var allowTools = companionTools != nil
                     while true {
                         try Task.checkCancellation()
-                        let step = try await turn(messages, withTools: allowTools, web: webModel != nil && webFooter == nil)
+                        let step = try await turn(messages, withTools: allowTools, web: enableWebSearch && webFooter == nil)
                         guard allowTools, let companionTools, !step.toolCalls.isEmpty else {
                             outcome = step
                             break
@@ -1007,7 +911,7 @@ public actor PureReadAIService {
                             attachments.append(attachment)
                         }
                         var replies = await companionTools.replies(to: calls)
-                        if let webModel, webFooter == nil, let idx = calls.firstIndex(where: { $0.name == "search_web" }) {
+                        if enableWebSearch, webFooter == nil, let idx = calls.firstIndex(where: { $0.name == "search_web" }) {
                             let call = calls[idx]
                             var material = "没有可核实的网页来源，仅依据已读内容回答。"
                             webFooter = "联网检索 · 未找到可靠来源"
@@ -1017,9 +921,9 @@ public actor PureReadAIService {
                                 do {
                                     let web = try await self.sendRawMessages(
                                         system: "仅查证现实背景、典故或术语，不查询小说情节。简述事实，不输出链接。",
-                                        user: query, taskKind: "联网查资料", useFastModel: false, feature: feature,
+                                        user: query, taskKind: "联网查资料",
                                         bookUrl: bookUrl, bookTitle: bookTitle,
-                                        modelOverride: webModel.isEmpty ? nil : webModel, webSearch: true
+                                        webSearch: true
                                     )
                                     if let marker = web.range(of: "网页来源　", options: .backwards) {
                                         material = String(web[..<marker.lowerBound])

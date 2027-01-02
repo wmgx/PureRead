@@ -73,40 +73,6 @@ public struct PureReadAIBookUsageEntry: Identifiable, Codable, Hashable, Sendabl
     }
 }
 
-/// 按功能（taskKind）维度的 AI 用量与耗时统计条目。
-public struct PureReadAIFeatureUsageEntry: Identifiable, Codable, Hashable, Sendable {
-    public let id: String
-    public let taskKind: String
-    public let requests: Int
-    public let succeededRequests: Int
-    public let promptTokens: Int
-    public let completionTokens: Int
-    public let averageLatencyMs: Int
-
-    public var totalTokens: Int { promptTokens + completionTokens }
-    public var successRate: Double {
-        requests > 0 ? Double(succeededRequests) / Double(requests) : 0
-    }
-
-    public init(
-        id: String,
-        taskKind: String,
-        requests: Int,
-        succeededRequests: Int,
-        promptTokens: Int,
-        completionTokens: Int,
-        averageLatencyMs: Int
-    ) {
-        self.id = id
-        self.taskKind = taskKind
-        self.requests = max(0, requests)
-        self.succeededRequests = max(0, min(requests, succeededRequests))
-        self.promptTokens = max(0, promptTokens)
-        self.completionTokens = max(0, completionTokens)
-        self.averageLatencyMs = max(0, averageLatencyMs)
-    }
-}
-
 /// 按模型维度的 AI 用量与性能统计条目。
 public struct PureReadAIModelUsageEntry: Identifiable, Codable, Hashable, Sendable {
     public let id: String
@@ -158,7 +124,6 @@ public struct PureReadAIAnalyticsSnapshot: Codable, Hashable, Sendable {
     public let estimatedCacheSavingsYuan: Double?
     public let buckets: [PureReadAITokenBucket]
     public let topBooks: [PureReadAIBookUsageEntry]
-    public let byFeature: [PureReadAIFeatureUsageEntry]
     public let byModel: [PureReadAIModelUsageEntry]
 
     public var totalTokens: Int { totalPromptTokens + totalCompletionTokens }
@@ -183,7 +148,6 @@ public struct PureReadAIAnalyticsSnapshot: Codable, Hashable, Sendable {
         estimatedCacheSavingsYuan: Double?,
         buckets: [PureReadAITokenBucket],
         topBooks: [PureReadAIBookUsageEntry],
-        byFeature: [PureReadAIFeatureUsageEntry],
         byModel: [PureReadAIModelUsageEntry]
     ) {
         self.period = period
@@ -199,7 +163,6 @@ public struct PureReadAIAnalyticsSnapshot: Codable, Hashable, Sendable {
         self.estimatedCacheSavingsYuan = estimatedCacheSavingsYuan.flatMap { ($0.isFinite && $0 >= 0) ? $0 : nil }
         self.buckets = buckets
         self.topBooks = topBooks
-        self.byFeature = byFeature
         self.byModel = byModel
     }
 
@@ -218,7 +181,6 @@ public struct PureReadAIAnalyticsSnapshot: Codable, Hashable, Sendable {
             estimatedCacheSavingsYuan: nil,
             buckets: [],
             topBooks: [],
-            byFeature: [],
             byModel: []
         )
     }
@@ -242,7 +204,7 @@ public struct PureReadAIAnalyticsSnapshot: Codable, Hashable, Sendable {
         )
     }
 
-    /// 导出结构化 CSV 用量报告（包含总览、时间趋势、模型分布、功能分布与书籍排行）。
+    /// 导出结构化 CSV 用量报告（包含总览、时间趋势、模型分布与书籍排行）。
     public func buildCSVReport() -> String {
         var lines: [String] = []
         lines.append("section,key,label,requests,succeeded,prompt_tokens,completion_tokens,cached_tokens,total_tokens,avg_latency_ms,extra")
@@ -295,22 +257,6 @@ public struct PureReadAIAnalyticsSnapshot: Codable, Hashable, Sendable {
             ].joined(separator: ","))
         }
 
-        for item in byFeature {
-            lines.append([
-                "feature",
-                csvEscape(item.id),
-                csvEscape(item.taskKind),
-                "\(item.requests)",
-                "\(item.succeededRequests)",
-                "\(item.promptTokens)",
-                "\(item.completionTokens)",
-                "",
-                "\(item.totalTokens)",
-                "\(item.averageLatencyMs)",
-                String(format: "success_rate=%.4f", item.successRate)
-            ].joined(separator: ","))
-        }
-
         for item in topBooks {
             lines.append([
                 "book",
@@ -350,13 +296,6 @@ public struct PureReadAIAnalyticsSnapshot: Codable, Hashable, Sendable {
             lines.append("模型分布：")
             for item in byModel.prefix(5) {
                 lines.append("- \(item.model)：\(item.totalTokens) token（\(item.requests) 次，均耗时 \(item.averageLatencyMs) ms）")
-            }
-        }
-        if !byFeature.isEmpty {
-            lines.append("")
-            lines.append("功能分布：")
-            for item in byFeature.prefix(5) {
-                lines.append("- \(item.taskKind)：\(item.totalTokens) token（\(item.requests) 次）")
             }
         }
         if !topBooks.isEmpty {
@@ -888,36 +827,7 @@ public actor PureReadAIUsageLedgerStore {
                 )
             }
 
-            // 5. 按功能分布
-            let byFeature = try conn.query(
-                """
-                SELECT
-                    task_kind,
-                    COUNT(*) AS reqs,
-                    COALESCE(SUM(CASE WHEN succeeded != 0 THEN 1 ELSE 0 END), 0) AS ok_reqs,
-                    COALESCE(SUM(prompt_tokens), 0) AS p_tok,
-                    COALESCE(SUM(completion_tokens), 0) AS c_tok,
-                    COALESCE(CAST(ROUND(AVG(latency_ms)) AS INTEGER), 0) AS avg_lat
-                FROM pr_ai_usage_ledger
-                \(whereClause)
-                GROUP BY task_kind
-                ORDER BY (p_tok + c_tok) DESC, reqs DESC, task_kind ASC
-                """,
-                bindings: periodBindings
-            ) { row in
-                let kind = row.string(at: 0)
-                return PureReadAIFeatureUsageEntry(
-                    id: kind,
-                    taskKind: kind,
-                    requests: row.int(at: 1),
-                    succeededRequests: row.int(at: 2),
-                    promptTokens: row.int(at: 3),
-                    completionTokens: row.int(at: 4),
-                    averageLatencyMs: row.int(at: 5)
-                )
-            }
-
-            // 6. 按模型分布
+            // 5. 按模型分布
             let byModel = try conn.query(
                 """
                 SELECT
@@ -946,7 +856,7 @@ public actor PureReadAIUsageLedgerStore {
                 )
             }
 
-            // 7. 费用与 Prompt Cache 节省估算（统一入口，严格拦截非有限与负单价）
+            // 6. 费用与 Prompt Cache 节省估算（统一入口，严格拦截非有限与负单价）
             let costEstimate = Self.estimateCostYuan(
                 promptTokens: overview.totalPromptTokens,
                 completionTokens: overview.totalCompletionTokens,
@@ -972,7 +882,6 @@ public actor PureReadAIUsageLedgerStore {
                 estimatedCacheSavingsYuan: cacheSavingsYuan,
                 buckets: buckets,
                 topBooks: topBooks,
-                byFeature: byFeature,
                 byModel: byModel
             )
         }

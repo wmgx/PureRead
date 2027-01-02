@@ -1053,8 +1053,6 @@ extension PureReadAIService {
             system: systemPrompt,
             user: userPrompt,
             taskKind: "AI 净化规则生成",
-            useFastModel: true,
-            feature: nil,
             isBackground: false,
             temperature: 0.1,
             bookUrl: bookUrl,

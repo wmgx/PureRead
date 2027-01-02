@@ -1098,7 +1098,6 @@ struct PureReadStatisticsView: View {
                     aiTokenTrendCard(snap)
                     aiEfficiencyQuadCard(snap)
                     aiTopBooksCard(snap)
-                    if !snap.byFeature.isEmpty { aiFeatureBreakdownCard(snap) }
                     if !snap.byModel.isEmpty { aiModelBreakdownCard(snap) }
                 }
             }
@@ -1303,24 +1302,6 @@ struct PureReadStatisticsView: View {
                     rankingRow(row.title, value: "\(row.requests) 次 · \(formatTokens(row.totalTokens)) Token",
                                ratio: ratio, rank: index + 1, muted: row.isUnattributed)
                 }
-            }
-        }
-        .statisticsSurface()
-    }
-
-    private func aiFeatureBreakdownCard(_ snap: PureReadAIAnalyticsSnapshot) -> some View {
-        let items = snap.byFeature
-        let maxTokens = max(1, items.map(\.totalTokens).max() ?? 1)
-        let maxRequests = max(1, items.map(\.requests).max() ?? 1)
-        return VStack(alignment: .leading, spacing: PRSpacing.md) {
-            rankingHeader("按功能", count: "共 \(items.count) 项")
-            ForEach(items) { item in
-                let ratio = item.totalTokens > 0
-                    ? Double(item.totalTokens) / Double(maxTokens)
-                    : Double(item.requests) / Double(maxRequests)
-                rankingRow(item.taskKind.isEmpty ? "通用对话" : item.taskKind,
-                           value: "\(item.requests) 次 · \(formatTokens(item.totalTokens))\u{00a0}Token · \(item.averageLatencyMs)\u{00a0}ms",
-                           ratio: ratio)
             }
         }
         .statisticsSurface()

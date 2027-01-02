@@ -153,6 +153,26 @@ struct PureReadTTSSettingsView: View {
         Section {
             Toggle("对话自动音高微调", isOn: $container.audioController.enableDialoguePitch)
                 .tint(ReadingTheme.toggleTint)
+            Toggle("分角色朗读", isOn: $container.audioController.enableRoleVoices)
+                .tint(ReadingTheme.toggleTint)
+            if container.audioController.enableRoleVoices {
+                ForEach(PureReadSpeechRole.allCases) { role in
+                    NavigationLink {
+                        PureReadRoleVoicePickerView(role: role, engine: defaultOnlineEngine)
+                            .environmentObject(container)
+                    } label: {
+                        PRValueRow {
+                            Text(role.title)
+                                .foregroundStyle(ReadingTheme.ink)
+                        } value: {
+                            Text(roleVoiceSummary(for: role))
+                                .font(.subheadline)
+                                .foregroundStyle(ReadingTheme.secondaryInk)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+            }
             if let book {
                 SpeechOptimizationToggle(audio: container.audioController, book: book)
             }
@@ -160,11 +180,24 @@ struct PureReadTTSSettingsView: View {
             Text("对话表现").textCase(nil)
         } footer: {
             if let book {
-                Text("系统语音可用音高区分旁白和对话。AI 朗读优化仅对《\(book.name)》生效，开启后会将当前章和下一章交给笔记模型，按语境校正读音、断句和对白语速。私密书籍不发送。")
+                Text("系统语音可用音高区分旁白和对话；开启「分角色朗读」后按旁白/男角/女角分段切音色，不明确时回落旁白。AI 朗读优化仅对《\(book.name)》生效，私密书籍不发送。")
             } else {
-                Text("系统语音可用音高区分旁白和对话。AI 精读、精听与朗读优化均按单书独立生效，请在具体书籍的阅读页或听书页中设置。")
+                Text("系统语音可用音高区分旁白和对话；开启「分角色朗读」后按旁白/男角/女角分段切音色，不明确时回落旁白。AI 精读、精听与朗读优化均按单书独立生效。")
             }
         }
+    }
+
+    private func roleVoiceSummary(for role: PureReadSpeechRole) -> String {
+        let configured = container.audioController.roleVoiceSet(for: defaultOnlineEngine).voiceID(for: role)
+        guard let configured else {
+            return role == .narrator
+                ? (defaultOnlineEngine == nil ? "跟随系统声音" : "跟随当前引擎")
+                : "跟随旁白"
+        }
+        if defaultOnlineEngine == nil, let voice = AVSpeechSynthesisVoice(identifier: configured) {
+            return voice.name
+        }
+        return configured
     }
 
     // MARK: Section 3: 语速
@@ -1398,7 +1431,7 @@ struct PureReadTTSImportPreviewSheet: View {
 // MARK: - 7. 系统离线语音试听辅助器
 
 @MainActor
-private final class PureReadSystemAuditionSpeaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
+final class PureReadSystemAuditionSpeaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     @Published var isSpeaking = false
     private let synth = AVSpeechSynthesizer()
 

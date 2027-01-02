@@ -55,7 +55,7 @@ final class PureReadAIAnalyticsAndRegexTests: XCTestCase {
             } else {
                 XCTAssertTrue(replies.isEmpty)
                 XCTAssertEqual(payload["parallel_tool_calls"] as? Bool, true)
-                XCTAssertEqual((payload["tools"] as? [[String: Any]])?.count, 7)
+                XCTAssertEqual((payload["tools"] as? [[String: Any]])?.count, 8)
                 body = #"""
                 data: {"choices":[{"delta":{"content":"查找中"}}]}
 
@@ -123,7 +123,6 @@ final class PureReadAIAnalyticsAndRegexTests: XCTestCase {
             XCTAssertNil(snap.estimatedCostYuan)
             XCTAssertNil(snap.estimatedCacheSavingsYuan)
             XCTAssertTrue(snap.topBooks.isEmpty)
-            XCTAssertTrue(snap.byFeature.isEmpty)
             XCTAssertTrue(snap.byModel.isEmpty)
 
             switch period {
@@ -327,8 +326,7 @@ final class PureReadAIAnalyticsAndRegexTests: XCTestCase {
         )
         try await ai.saveConfig(PureReadAIProviderConfig(
             baseURL: "https://\(mockHost)/v1",
-            model: "deepseek-chat",
-            fastModel: "deepseek-fast"
+            model: "deepseek-chat"
         ))
         try await ai.saveAPIKey("sk-mock-key")
 
@@ -570,20 +568,15 @@ final class PureReadAIAnalyticsAndRegexTests: XCTestCase {
             XCTAssertEqual(item.totalTokens, gtModelTokensAll[item.model])
         }
 
-        XCTAssertEqual(snapAll.byFeature.count, 5)
-        XCTAssertEqual(snapAll.byFeature.reduce(0) { $0 + $1.totalTokens }, gtAll.prompt + gtAll.completion)
-        for item in snapAll.byFeature {
-            XCTAssertEqual(item.totalTokens, gtFeatureTokensAll[item.taskKind])
-            XCTAssertEqual(item.successRate, Double(item.succeededRequests) / Double(item.requests), accuracy: 1e-9)
-        }
-
         // Export helpers
         let csv = snapAll.buildCSVReport()
         XCTAssertTrue(csv.contains("三体"))
         XCTAssertTrue(csv.contains("deepseek-chat"))
+        XCTAssertFalse(csv.contains("\nfeature,"))
         let summary = snapAll.buildTextSummary()
         XCTAssertTrue(summary.contains("Prompt Cache 节省"))
         XCTAssertTrue(summary.contains("《三体》"))
+        XCTAssertFalse(summary.contains("功能分布："))
     }
 
     // MARK: - 6. Adversarial Regex Safety Guard & AI Suggestion Flow
@@ -695,8 +688,7 @@ final class PureReadAIAnalyticsAndRegexTests: XCTestCase {
         )
         try await ai.saveConfig(PureReadAIProviderConfig(
             baseURL: "https://\(mockHost)/v1",
-            model: "gpt-4o",
-            fastModel: "gpt-4o-mini"
+            model: "gpt-4o"
         ))
         try await ai.saveAPIKey("sk-mock-regex")
 
@@ -745,10 +737,10 @@ final class PureReadAIAnalyticsAndRegexTests: XCTestCase {
         XCTAssertFalse(suggestion.isHighRisk)
         XCTAssertNil(suggestion.validationWarning)
 
-        // Verify request used fastModel + temperature 0.1
+        // Verify request used main model + temperature 0.1
         let reqData = try XCTUnwrap(capturedBox.lastBody)
         let reqObj = try XCTUnwrap(JSONSerialization.jsonObject(with: reqData) as? [String: Any])
-        XCTAssertEqual(reqObj["model"] as? String, "gpt-4o-mini")
+        XCTAssertEqual(reqObj["model"] as? String, "gpt-4o")
         XCTAssertEqual(reqObj["temperature"] as? Double ?? -1, 0.1, accuracy: 1e-6)
 
         // Verify usage ledger captured bookUrl, bookTitle, cachedTokens
@@ -757,7 +749,7 @@ final class PureReadAIAnalyticsAndRegexTests: XCTestCase {
         XCTAssertEqual(ledgerRecords.first?.bookUrl, "book://bamboo")
         XCTAssertEqual(ledgerRecords.first?.bookTitle, "竹林夜话")
         XCTAssertEqual(ledgerRecords.first?.cachedTokens, 200)
-        XCTAssertEqual(ledgerRecords.first?.model, "gpt-4o-mini")
+        XCTAssertEqual(ledgerRecords.first?.model, "gpt-4o")
     }
 
     // MARK: - 7. Red-Team Regression Tests (Single-Flight Migration, ReDoS Progress Abort, Non-Finite Prices)

@@ -79,6 +79,8 @@ public struct PureReadSpeechChunk: Equatable, Hashable, Sendable {
     public let paragraphIndex: Int
     public let chapterFraction: Double
     public let breakAfter: PureReadSpeechBreakKind
+    /// 是否为同一段超长叙述/对白被 `packLongSegment` 拆出的后续片段（pieceIdx > 0）。
+    public let isContinuation: Bool
 
     public var isParagraphEnd: Bool {
         breakAfter == .paragraphEnd || breakAfter == .sceneBreak
@@ -90,7 +92,8 @@ public struct PureReadSpeechChunk: Equatable, Hashable, Sendable {
         inferredSpeaker: String? = nil,
         paragraphIndex: Int,
         chapterFraction: Double,
-        breakAfter: PureReadSpeechBreakKind
+        breakAfter: PureReadSpeechBreakKind,
+        isContinuation: Bool = false
     ) {
         self.text = text
         self.isDialogue = isDialogue
@@ -98,6 +101,7 @@ public struct PureReadSpeechChunk: Equatable, Hashable, Sendable {
         self.paragraphIndex = paragraphIndex
         self.chapterFraction = chapterFraction
         self.breakAfter = breakAfter
+        self.isContinuation = isContinuation
     }
 }
 
@@ -722,7 +726,8 @@ public enum PureReadSpeechChunker {
                         inferredSpeaker: last.inferredSpeaker,
                         paragraphIndex: last.paragraphIndex,
                         chapterFraction: last.chapterFraction,
-                        breakAfter: .sceneBreak
+                        breakAfter: .sceneBreak,
+                        isContinuation: last.isContinuation
                     ))
                 }
                 continue
@@ -784,7 +789,8 @@ public enum PureReadSpeechChunker {
                             inferredSpeaker: seg.inferredSpeaker,
                             paragraphIndex: paraIndex,
                             chapterFraction: min(1, max(0, Double(pieceOffset) / Double(totalRawChars))),
-                            breakAfter: breakKind
+                            breakAfter: breakKind,
+                            isContinuation: pieceIdx > 0
                         ))
                         pieceOffset += piece.count
                     }
